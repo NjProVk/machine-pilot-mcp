@@ -151,7 +151,8 @@ class Calls:
         for index, call in enumerate(finished):
             if index >= KEEP_CALLS or (index and time.time() - call.at > KEEP_SECONDS):
                 del self._calls[call.number]
-                self._told.difference_update(part.job for part in call.parts)
+                for gone in (self._told, self._stopped):
+                    gone.difference_update(part.job for part in call.parts)
                 self._path(call).unlink(missing_ok=True)
 
     # Running ---------------------------------------------------------------------------------------------

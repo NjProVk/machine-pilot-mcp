@@ -401,6 +401,7 @@ class Control:
             "requests": [request.public() for request in pairing.waiting.values()],
             "ended": pairing.ended,
             "window_until": pairing.window_until if pairing.window_open else 0,
+            "closed": pairing.closed,
         }
 
     async def _answer(self, client: Client, params: Params) -> dict[str, Any]:

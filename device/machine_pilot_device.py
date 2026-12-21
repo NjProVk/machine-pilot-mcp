@@ -296,7 +296,10 @@ def encode(message: Dict[str, Any]) -> bytes:
 def decode(line: bytes) -> Dict[str, Any]:
     if len(line) > MAX_LINE:
         raise ValueError("a message longer than %d bytes" % MAX_LINE)
-    value = json.loads(line.decode("utf-8"))
+    try:
+        value = json.loads(line.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("a message nested too deeply") from None
     if not isinstance(value, dict):
         raise ValueError("a message is a JSON object")
     return value

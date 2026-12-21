@@ -1,6 +1,7 @@
 """The command line, as a person uses it: against the real hub and the real device program."""
 
 import asyncio
+import contextlib
 import json
 import re
 import subprocess
@@ -8,7 +9,7 @@ import sys
 
 import machine_pilot_device as device
 import pytest
-from bench import in_thread, paired, until
+from bench import call, in_thread, paired, until
 from helpers import python
 from people import Running, Someone, thinking
 
@@ -87,6 +88,19 @@ async def test_the_question_goes_when_the_machine_says_no_itself(typed, hub, pro
     await until(lambda: command.shown("the answer on laptop was no"))
     await hub.close_window()
     assert await command.end() == 1 and "No machine was added" in command.out
+
+
+async def test_a_window_that_strangers_closed_says_so(typed, hub, monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.pairing.MAX_ATTEMPTS", 0)
+    command = typed("pair", person=Someone())
+    await until(lambda: hub.pairing.window_open)
+
+    def stranger():
+        with call(hub) as link, contextlib.suppress(device.RpcError):
+            link.ask("pair/request", 10, protocols=[1], machine={}, commit="0" * 64)
+
+    await in_thread(stranger)
+    assert await command.end() == 1 and "too many requests" in command.out and "pair --line" in command.out
 
 
 async def test_pairing_by_digits_needs_somebody_to_ask(typed, hub):

@@ -94,7 +94,7 @@ def _read(path: Path) -> dict[str, Any]:
 
 
 # Machines -----------------------------------------------------------------------------------------------
-# What a machine says of itself, and how much of it is believed. A stranger's text is shown to a model.
+# What a machine says of itself, and how much of it is kept.
 _INFO = {
     "hostname": 64,
     "os": 16,
@@ -106,11 +106,19 @@ _INFO = {
     "program": 16,
     "python": 16,
 }
+_ODD = re.compile(r"[^\w .@+\\-]")
 
 
 def clean_info(given: Any) -> dict[str, str]:
     given = given if isinstance(given, dict) else {}
-    info = {key: clean(given.get(key) if isinstance(given.get(key), str) else "", most) for key, most in _INFO.items()}
+    info = {
+        key: device.clean(given.get(key) if isinstance(given.get(key), str) else "", most)
+        for key, most in _INFO.items()
+    }
+    # A person reads these before saying yes to a stranger: without quotes, colons and brackets they cannot be
+    # made to look like words of this program.
+    for key in ("hostname", "system", "user"):
+        info[key] = " ".join(_ODD.sub("", info[key]).split())
     if not re.fullmatch(r"[a-z]+", info["shell"]):
         info["shell"] = "sh"
     try:

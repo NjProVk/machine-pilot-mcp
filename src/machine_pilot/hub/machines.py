@@ -146,8 +146,8 @@ class Machines:
         return row
 
     # The connections -------------------------------------------------------------------------------------
-    async def welcome(self, stream: Stream, number: Any, params: dict[str, Any]) -> tuple[Machine, Link]:
-        """A machine says hello. RpcError when it is not one of ours."""
+    def welcome(self, stream: Stream, params: dict[str, Any]) -> tuple[Machine, Link]:
+        """Who says hello, if it is one of ours. RpcError otherwise."""
         machine_id, secret = params.get("id"), params.get("secret")
         row = self.get(machine_id) if isinstance(machine_id, str) else None
         given = hashlib.sha256(secret.encode() if isinstance(secret, str) else b"").hexdigest()
@@ -156,26 +156,24 @@ class Machines:
                 raise RpcError(device.REVOKED, "this machine was removed from the list")
             raise WrongSecret(device.UNKNOWN_DEVICE, "this is not one of the machines here")
         check_protocol(params)
-        await stream.answer(number, protocol=device.PROTOCOLS[-1])
-        old = self.links.get(row.id)
-        link = self.links[row.id] = Link(stream)
-        if old is not None:
-            try:
-                await old.stream.tell("replaced")
-            except LinkLost:
-                pass  # usual: the machine came back before the hub noticed that it was gone
-            old.close("the machine connected again")
         row.info, row.allows = clean_info(params.get("machine")), _allowed(params)
         row.address, row.via, row.seen = stream.address, stream.via, time.time()
-        self.save()
-        self._arrivals.set()
-        self._arrivals = asyncio.Event()
-        return row, link
+        return row, Link(stream)
 
-    async def stay(self, row: Machine, link: Link) -> None:
-        """Until the connection ends."""
+    async def stay(self, row: Machine, link: Link, number: Any) -> None:
+        """Keep a machine that said hello, until its connection ends."""
+        old = self.links.get(row.id)
+        self.links[row.id] = link  # before the answer: a machine that is removed right now must hear of it
         try:
+            await link.stream.answer(number, protocol=device.PROTOCOLS[-1])
+            if old is not None:
+                await _replace(old)
+            self.save()
+            self._arrivals.set()
+            self._arrivals = asyncio.Event()
             await link.serve()
+        except LinkLost as exc:
+            link.close(str(exc))
         finally:
             if self.links.get(row.id) is link:
                 del self.links[row.id]
@@ -207,6 +205,14 @@ class Machines:
     async def close(self) -> None:
         for link in list(self.links.values()):
             link.close("the hub ended")
+
+
+async def _replace(old: Link) -> None:
+    try:
+        await old.stream.tell("replaced")
+    except LinkLost:
+        pass  # usual: the machine came back before the hub noticed that it was gone
+    old.close("the machine connected again")
 
 
 def _allowed(params: dict[str, Any]) -> list[str]:

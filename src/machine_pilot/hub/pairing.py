@@ -16,7 +16,7 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
-from ..selection import check_labels, check_name
+from ..selection import check_labels, check_name, tidy_name
 from .links import LinkLost, Stream, WrongSecret
 from .machines import Machines, check_protocol
 from .store import Identity, Machine, clean_info
@@ -97,16 +97,12 @@ class Pairing:
         machines: Machines,
         changed: Callable[[str], None],
     ):
-        self.identity, self.hub_name, self.port, self.machines, self.changed = (
-            identity,
-            hub_name,
-            port,
-            machines,
-            changed,
-        )
+        self.identity, self.machines, self.changed = identity, machines, changed
+        self.hub_name, self.port = hub_name, port
         self.waiting: dict[str, Request] = {}
         self.ended: dict[str, str] = {}  # the latest requests that wait no more, and why
         self.window_until = 0.0
+        self.closed = ""  # why the window was closed early, if it was not a person who did it
         self._numbers = itertools.count(1)
         self._attempts = 0
         self._busy: set[str] = set()
@@ -129,7 +125,7 @@ class Pairing:
     def open_window(self, seconds: float = WINDOW_SECONDS) -> float:
         """Add machines: for this long the hub answers those that look for one and takes their requests."""
         self.window_until = time.time() + seconds
-        self._attempts = 0
+        self.closed, self._attempts = "", 0
         self.changed("window")
         return self.window_until
 
@@ -180,10 +176,15 @@ class Pairing:
         self, request_id: str, yes: bool, by: str, name: str = "", labels: list[str] | None = None
     ) -> Machine | None:
         """A person's answer. Gives the machine once it is added; None after a no. NoRequest when the machine does
-        not wait any more, or when its own user says no."""
+        not wait any more, or when its own user says no. The same answer may come twice."""
         request = self.waiting.get(request_id)
-        if request is None or request.answer.done():
-            raise NoRequest("no machine waits under this number any more. Start again on the machine")
+        if request is None:
+            why = self.ended.get(request_id)
+            raise NoRequest(f"it does not wait any more: {why}" if why else f"no machine waits as {request_id}")
+        if request.answer.done():
+            if request.answer.result() != yes:
+                raise NoRequest("this machine has had its answer already")
+            return await asyncio.shield(request.outcome)
         if yes and name:
             request.name = check_name(name, self.machines.names())
         if yes and labels:
@@ -275,7 +276,8 @@ class Pairing:
         self._attempts += 1
         if self._attempts > MAX_ATTEMPTS:
             self.close_window()
-            raise RpcError(device.NOT_PAIRING, "too many requests came: pairing by digits is closed")
+            self.closed = "too many requests came from the network"
+            raise RpcError(device.NOT_PAIRING, f"{self.closed}: pairing by digits is closed")
         self._busy.add(address)
         added = False
         try:
@@ -384,4 +386,4 @@ class Pairing:
 def _described(params: dict[str, Any]) -> dict[str, str]:
     given = params.get("machine")
     name = given.get("name") if isinstance(given, dict) else ""
-    return {"name": device.clean(name if isinstance(name, str) else "", 40), **clean_info(given)}
+    return {"name": tidy_name(name) if isinstance(name, str) and name.strip() else "", **clean_info(given)}

@@ -22,6 +22,7 @@ from .hub import API
 from .hub.links import Link, LinkLost, Progress, Stream
 
 TRIES = 5
+PATIENCE = {"pair/answer": 340.0}  # the person at the other machine has five minutes; other answers come sooner
 
 
 class HubError(Exception):
@@ -101,7 +102,8 @@ class HubClient:
                     params["wait"] = max(0.0, wait - (time.monotonic() - began))
                 link = await self._connected()
                 try:
-                    return await link.ask(method, patience=params.get("wait", 0) + 120, **params)
+                    patience = params.get("wait", 0) + PATIENCE.get(method, 120.0)
+                    return await link.ask(method, patience=patience, **params)
                 except LinkLost:
                     continue  # the hub ended: the next one is asked the same
                 except RpcError as exc:

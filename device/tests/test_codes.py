@@ -112,7 +112,8 @@ def test_a_laptop_looking_for_its_hub_shows_no_lasting_mark():
 def test_messages_are_one_json_object_a_line():
     assert device.encode({"method": "ping", "id": 1}) == b'{"method":"ping","id":1}\n'
     assert device.decode(b'{"id": 2}\n') == {"id": 2}
-    for bad in (b"[1]\n", b"nonsense\n", b"\xff\xfe\n", b'{"a":' + b"1" * device.MAX_LINE + b"}\n"):
+    nested = b"[" * 200000 + b"\n"
+    for bad in (b"[1]\n", b"nonsense\n", b"\xff\xfe\n", nested, b'{"a":' + b"1" * device.MAX_LINE + b"}\n"):
         with pytest.raises(ValueError):
             device.decode(bad)
 

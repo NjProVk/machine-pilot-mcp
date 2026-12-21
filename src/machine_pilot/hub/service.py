@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import fields, replace
@@ -23,6 +24,9 @@ from .store import Config, Identity, Journal, Machine
 FAILURES, FAILURES_FOR = 8, 60.0
 MAX_STRANGERS = 64  # connections that have not said yet who they are
 STRANGERS_MESSAGE = 64 * 1024
+
+
+log = logging.getLogger("machine_pilot")
 
 
 class PortError(OSError):
@@ -133,10 +137,8 @@ class Hub:
         if wanted.bluetooth and not device.bluetooth_available():
             raise ValueError("Bluetooth cannot be used here: Python has it on Linux and Windows only")
         moved = (wanted.port, wanted.listen) != (self.config.port, self.config.listen)
-        switched = (wanted.bluetooth, wanted.bluetooth_channel) != (
-            self.config.bluetooth,
-            self.config.bluetooth_channel,
-        )
+        radio = (self.config.bluetooth, self.config.bluetooth_channel)
+        switched = (wanted.bluetooth, wanted.bluetooth_channel) != radio
         for item in fields(Config):
             setattr(self.config, item.name, getattr(wanted, item.name))
         self.config.save(self.folder / "config.json")
@@ -187,17 +189,21 @@ class Hub:
         if self._guard.blocks(stream.address) or self.strangers >= MAX_STRANGERS:
             stream.close()
             return
-        self.strangers += 1
         try:
-            welcomed = await self._meet(stream)
+            self.strangers += 1
+            try:
+                known = await self._meet(stream)
+            finally:
+                self.strangers -= 1
+            if known is not None:
+                await self.machines.stay(*known)
+        except Exception:
+            log.exception("a call from %s ended in a mistake of the hub", stream.address)
         finally:
-            self.strangers -= 1
-        if welcomed is not None:
-            await self.machines.stay(*welcomed)
-        stream.close()
+            stream.close()
 
-    async def _meet(self, stream: Stream) -> tuple[Machine, Link] | None:
-        """The first words of whoever calls. Gives the machine if it is one of ours."""
+    async def _meet(self, stream: Stream) -> tuple[Machine, Link, Any] | None:
+        """The first words of whoever calls. Gives the machine if it is one of ours, and the number of its hello."""
         number = None
         try:
             message = await stream.read(NEXT_WORD, STRANGERS_MESSAGE)
@@ -205,7 +211,7 @@ class Hub:
             if not isinstance(method, str) or not isinstance(params, dict) or number is None:
                 raise RpcError(device.INVALID_REQUEST, "this is not a request")
             if method == "hello":
-                return await self.machines.welcome(stream, number, params)
+                return *self.machines.welcome(stream, params), number
             await self.pairing.handle(stream, number, method, params)
         except RpcError as exc:
             if isinstance(exc, WrongSecret):

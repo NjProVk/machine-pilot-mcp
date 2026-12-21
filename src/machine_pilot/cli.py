@@ -140,7 +140,9 @@ async def _wait_for_machines(asker: Asker) -> int:
                     return 0
                 say("Waiting for a machine. Ctrl+C ends this.")
         if not state["window_until"]:
-            say("No machine was added: the time is up.")
+            say(f"No machine was added: {state['closed'] or 'the time is up'}.")
+            if state["closed"]:
+                say(f"Some program there may be guessing at the digits. Use a line instead: {PROGRAM} pair --line")
             return 1
         await asyncio.sleep(LOOK_EVERY)
 

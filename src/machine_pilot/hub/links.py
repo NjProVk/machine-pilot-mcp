@@ -12,7 +12,7 @@ from machine_pilot_device import RpcError
 
 PING_EVERY = 20.0
 SILENCE = 60.0
-UNASKED = 1000  # messages that answer nothing: a machine that sends more of them is not one of ours
+UNASKED = 1000  # messages that answer nothing, between two pings: whoever sends more of them is cut off
 LONG_REQUESTS = 32  # of the 64 requests a machine takes at once, those that wait for the end of a command
 
 
@@ -91,7 +91,7 @@ class Link:
         self.stream = stream
         self.why = ""  # it is closed; what happened
         self.long = asyncio.Semaphore(LONG_REQUESTS)
-        self._told, self._keeps = told, keep
+        self._told, self._keeps, self._unasked = told, keep, 0
         self._numbers = itertools.count(1)
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
 
@@ -128,7 +128,6 @@ class Link:
     async def serve(self) -> None:
         """Hand out the answers until the connection ends."""
         keeper = asyncio.create_task(self._keep()) if self._keeps else None
-        unasked = 0
         try:
             while not self.why:
                 message = await self.stream.read(None)
@@ -139,8 +138,8 @@ class Link:
                 if answer is not None and not answer.done():
                     answer.set_result(message)
                 elif self._told is None:
-                    unasked += 1
-                    if unasked > UNASKED:
+                    self._unasked += 1
+                    if self._unasked > UNASKED:
                         raise LinkLost("it went on sending what nobody asked for")
         except LinkLost as exc:
             self.close(str(exc))
@@ -154,6 +153,7 @@ class Link:
             while True:
                 await asyncio.sleep(PING_EVERY)
                 await self.ask("ping", SILENCE - PING_EVERY)
+                self._unasked = 0
         except (LinkLost, RpcError) as exc:
             self.close(str(exc))
 

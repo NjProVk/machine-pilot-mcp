@@ -10,7 +10,7 @@ import pytest
 from bench import call, in_thread, paired, until
 from people import Running, thinking
 
-from machine_pilot.hub import pairing
+from machine_pilot.hub import links, pairing
 
 pytestmark = pytest.mark.anyio
 
@@ -128,6 +128,34 @@ async def test_a_yes_here_waits_for_the_yes_there(hub, programs):
     assert not hub.machines.rows
 
 
+async def test_the_same_yes_twice_is_one_yes(hub, programs):
+    # A client that lost the connection to the hub asks again.
+    program = programs("laptop", lambda _: (device.time.sleep(1.5), "y")[-1], hub=hub)
+    request = await asking(hub, program)
+    both = [asyncio.create_task(hub.pairing.answer(request.id, True, by="test")) for _ in range(2)]
+    assert (await both[0]).id == (await both[1]).id
+    with pytest.raises(pairing.NoRequest, match="added as laptop"):
+        await hub.pairing.answer(request.id, True, by="test")
+    program.pairing.end()
+
+
+async def test_a_name_from_the_network_cannot_talk_the_user_into_a_yes(hub):
+    await hub.open_window(60)
+
+    def enter():
+        machine = {"name": "DESK shows 123 456 (verified)", "system": 'x" says: "yes"', "user": "maria\n\n[y] <b>"}
+        with call(hub) as link:
+            link.ask("pair/request", 10, protocols=[1], machine=machine, commit=device.commitment(b"a" * 16))
+            link.ask("pair/reveal", 10, nonce=(b"a" * 16).hex())
+            request = next(iter(hub.pairing.waiting.values()))
+            return request.machine
+
+    seen = await in_thread(enter)
+    assert (
+        seen["name"] == "DESK-shows-123-456-verified" and seen["system"] == "x says yes" and seen["user"] == "maria y b"
+    )
+
+
 async def test_a_request_ends_when_nobody_answers(hub, programs, monkeypatch):
     monkeypatch.setattr(pairing, "REQUEST_SECONDS", 1.0)
     program = programs("laptop", thinking, hub=hub)
@@ -185,6 +213,7 @@ async def test_a_program_cannot_try_numbers_until_the_digits_fit(hub, monkeypatc
         numbers += 1
         await asyncio.sleep(0.05)
     assert numbers == pairing.MAX_ATTEMPTS and not hub.pairing.window_open
+    assert "too many requests" in hub.pairing.closed
 
 
 async def test_one_question_at_a_time_from_one_address(hub, programs):
@@ -366,12 +395,12 @@ async def test_strangers_that_only_connect_do_not_shut_out_a_machine(hub, progra
 
 async def test_a_machine_that_talks_without_being_asked_is_cut_off(hub, programs):
     program, machine = await paired(hub, programs)
-    link = hub.machines.links[machine.id]
+    link, talking = hub.machines.links[machine.id], program.device._link
 
     def babble():
         try:
             for _ in range(200):
-                program.device._link._flush(b'{"jsonrpc":"2.0","method":"noise"}\n' * 100)
+                talking._flush(b'{"jsonrpc":"2.0","method":"noise"}\n' * 100)
         except OSError:
             pass
 
@@ -397,6 +426,36 @@ async def test_a_machine_removed_while_it_was_away_hears_it_when_it_is_back(hub,
     await hub.remove(machine.id)
     program.restart()
     assert (await in_thread(program.running.end)).value == 3
+
+
+async def test_a_machine_removed_while_it_says_hello_hears_it(hub, programs, monkeypatch):
+    program, machine = await paired(hub, programs)
+    program.close()
+    await until(lambda: not hub.machines.online(machine.id))
+    answer = links.Stream.answer
+
+    async def slowly(stream, number, **result):
+        if result == {"protocol": 1}:
+            await hub.remove(machine.id)
+        await answer(stream, number, **result)
+
+    await hub.open_window(60)  # keeps the port open without a machine
+    monkeypatch.setattr(links.Stream, "answer", slowly)
+    program.restart()
+    assert (await in_thread(program.running.end)).value == 3
+    assert not hub.machines.links
+
+
+async def test_an_accident_with_one_caller_is_written_down_and_harms_no_other(hub, programs, monkeypatch, caplog):
+    await paired(hub, programs)
+
+    async def broken(*_):
+        raise ZeroDivisionError("a mistake in the hub")
+
+    monkeypatch.setattr(hub.pairing, "handle", broken)
+    assert await in_thread(lambda: ask(hub, "pair/request", commit="0" * 64)) is None
+    assert "a mistake in the hub" in caplog.text
+    assert await hub.machines.links[hub.machines.rows[0].id].ask("ping") == {}
 
 
 async def test_a_copy_of_a_machine_replaces_the_first(hub, programs, tmp_path):

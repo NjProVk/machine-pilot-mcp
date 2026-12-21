@@ -1,0 +1,205 @@
+"""A program's side of the hub: finds the hub of this user, starts it when there is none, and comes back to it."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import machine_pilot_device as device
+from machine_pilot_device import RpcError
+
+from . import __version__
+from .hub.calls import Progress
+from .hub.links import Link, LinkLost, Stream
+
+TRIES = 5
+
+
+class HubError(Exception):
+    """The hub refused, or there is no hub to ask. The text is for whoever asked."""
+
+
+def is_newer(one: str, other: str) -> bool:
+    def numbers(version: str) -> tuple[int, ...]:
+        found = [int(number) for number in re.findall(r"\d+", version.partition("+")[0])[:3]]
+        return tuple(found + [0] * (3 - len(found)))
+
+    return numbers(one) > numbers(other)
+
+
+def launch_hub(folder: Path) -> subprocess.Popen[bytes]:
+    """Start a hub that outlives this program. Two at once do no harm: the second finds the lock and leaves."""
+    device.make_private(folder)
+    log = folder / "hub.log"
+    if log.exists() and log.stat().st_size > 1024 * 1024:
+        log.replace(folder / "hub.log.1")
+    # -P: a folder called machine_pilot where the client happens to stand must not be taken for the package.
+    argv = [sys.executable, "-P", "-m", "machine_pilot", "_hub"]
+    environment = dict(os.environ, **{device.HOME_VARIABLE: str(folder.parent)})
+    with log.open("ab") as stream:
+        options: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL, "stdout": stream, "stderr": stream, "cwd": str(Path.home()), "env": environment,
+        }  # fmt: skip
+        if sys.platform != "win32":
+            return subprocess.Popen(argv, start_new_session=True, **options)
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            # A client may end everything it started when it ends, through a job object. Leave that if it lets us.
+            return subprocess.Popen(argv, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **options)
+        except PermissionError:
+            return subprocess.Popen(argv, creationflags=flags, **options)
+
+
+class HubClient:
+    """One program's connection to the hub. A call survives the death of the hub: it is made again to the next
+    one, and a command that has begun is found there by its token and not started again."""
+
+    def __init__(self, name: str, *, version: str = __version__, only: str = "", folder: Path | None = None,
+                 launch: Callable[[Path], subprocess.Popen[bytes] | None] = launch_hub):  # fmt: skip
+        self.name, self.version, self.only = name, version, only
+        self.folder = folder or device.state_folder() / "hub"
+        self.patience = 20.0  # for a hub to be there
+        self._launch = launch
+        self._lock = asyncio.Lock()
+        self._link: Link | None = None
+        self._listening: asyncio.Task[None] | None = None
+        self._progress: dict[str, Progress] = {}
+        self._events: set[asyncio.Queue[str]] = set()
+
+    async def call(self, method: str, on_progress: Progress | None = None, **params: Any) -> dict[str, Any]:
+        """Ask the hub. HubError with the hub's own words when it refuses."""
+        began, wait = time.monotonic(), params.get("wait", 0)
+        if method == "run":
+            params.setdefault("token", secrets.token_hex(8))
+        key = ""
+        if on_progress is not None:
+            key = params["progress"] = secrets.token_hex(4)
+            self._progress[key] = on_progress
+        try:
+            for _ in range(TRIES):
+                if "wait" in params:
+                    params["wait"] = max(0.0, wait - (time.monotonic() - began))
+                link = await self._connected()
+                try:
+                    return await link.ask(method, patience=params.get("wait", 0) + 120, **params)
+                except LinkLost:
+                    continue  # the hub ended: the next one is asked the same
+                except RpcError as exc:
+                    raise HubError(exc.message) from None
+        finally:
+            self._progress.pop(key, None)
+        raise HubError(f"the hub ended {TRIES} times while it was asked. What it wrote is in {self.folder / 'hub.log'}")
+
+    async def watch(self) -> AsyncIterator[str]:
+        """What changes at the hub: machines, request, window, job, config. After a break, "all"."""
+        events: asyncio.Queue[str] = asyncio.Queue()
+        self._events.add(events)
+        try:
+            while True:
+                await self.call("watch")
+                while (what := await events.get()) != "gone":
+                    yield what
+                yield "all"
+        finally:
+            self._events.discard(events)
+
+    async def close(self) -> None:
+        if self._link is not None:
+            self._link.close("this program ended")
+        if self._listening is not None:
+            self._listening.cancel()
+            await asyncio.wait({self._listening}, timeout=2)
+
+    # Finding the hub -------------------------------------------------------------------------------------
+    async def _connected(self) -> Link:
+        async with self._lock:
+            if self._link is not None and not self._link.why:
+                return self._link
+            started: subprocess.Popen[bytes] | None = None
+            asked_to_retire = False
+            until = time.monotonic() + self.patience
+            while time.monotonic() < until:
+                found = await self._enter()
+                if found is not None:
+                    link, version = found
+                    if not asked_to_retire and is_newer(self.version, version):
+                        asked_to_retire = True
+                        if await self._retire(link):
+                            continue
+                    return link
+                if started is None or started.poll() is not None:
+                    if started is not None and started.returncode:
+                        raise HubError(f"the hub did not start: {self._last_words()}")
+                    started = self._launch(self.folder)
+                await asyncio.sleep(0.05)
+            raise HubError(f"the hub does not answer. What it wrote is in {self.folder / 'hub.log'}")
+
+    def _last_words(self) -> str:
+        try:
+            lines = (self.folder / "hub.log").read_text(encoding="utf-8", errors="replace").strip().splitlines()
+        except OSError:
+            lines = []
+        return lines[-1] if lines else "it said nothing"
+
+    async def _enter(self) -> tuple[Link, str] | None:
+        """Connect to the hub that hub.json names, if it is one and lives."""
+        told = device.read_json(self.folder / "hub.json")
+        try:
+            key, port = bytes.fromhex(told["key"]), int(told["port"])
+            async with asyncio.timeout(5):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=16 * device.MAX_LINE)
+        except (KeyError, TypeError, ValueError, OSError):
+            return None
+        link = Link(Stream(reader, writer, "127.0.0.1", "control"), self._heard, keep=False)
+        listening = asyncio.create_task(link.serve())
+        try:
+            mine = secrets.token_bytes(16)
+            about = {"name": self.name, "version": self.version, "pid": os.getpid()}
+            hello = await link.ask("hello", 10, api=[1], nonce=mine.hex(), client=about)
+            theirs = bytes.fromhex(hello["nonce"])
+            if not hmac.compare_digest(hello["proof"], device.proof(key, "hub", mine, theirs).hex()):
+                raise ValueError("not our hub")
+            await link.ask("enter", 10, proof=device.proof(key, "client", theirs, mine).hex(), only=self.only)
+        except (LinkLost, RpcError, KeyError, TypeError, ValueError):
+            link.close("this is not the hub")
+            return None
+        listening.add_done_callback(lambda _: self._gone())
+        self._link, self._listening = link, listening
+        return link, str(hello.get("version") or "0")
+
+    @staticmethod
+    async def _retire(link: Link) -> bool:
+        """Ask an older hub to make room for one of this version. It stays while it is in a rollout."""
+        try:
+            if not (await link.ask("retire", 10)).get("retiring"):
+                return False
+        except LinkLost:
+            return True
+        except RpcError:
+            return False
+        for _ in range(100):
+            if link.why:
+                break
+            await asyncio.sleep(0.05)
+        link.close("a newer hub takes its place")
+        return True
+
+    def _heard(self, method: str, params: dict[str, Any]) -> None:
+        if method == "progress" and params.get("key") in self._progress:
+            self._progress[params["key"]](int(params["done"]), int(params["total"]), str(params["text"]))
+        elif method == "event":
+            for events in self._events:
+                events.put_nowait(str(params.get("what")))
+
+    def _gone(self) -> None:
+        for events in self._events:
+            events.put_nowait("gone")

@@ -1,0 +1,187 @@
+"""The hub as a whole: its parts joined, and the port opened and closed as they need it."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import fields, replace
+from pathlib import Path
+from typing import Any
+
+import machine_pilot_device as device
+from machine_pilot_device import RpcError
+
+from .calls import Calls
+from .links import LinkLost, Stream, WrongSecret
+from .machines import Machines
+from .network import Network
+from .pairing import NEXT_WORD, WINDOW_SECONDS, Pairing, Request
+from .store import Config, Identity, Journal, Machine
+
+FAILURES, FAILURES_FOR = 8, 60.0
+
+
+class PortError(OSError):
+    """The port for machines cannot be opened. The text says what to do."""
+
+
+class Guard:
+    """Addresses that came with wrong secrets. After a few in a minute they are not listened to."""
+
+    def __init__(self) -> None:
+        self._failures: dict[str, list[float]] = {}
+
+    def blocks(self, address: str) -> bool:
+        now = time.monotonic()
+        recent = [moment for moment in self._failures.get(address, []) if now - moment < FAILURES_FOR]
+        if recent:
+            self._failures[address] = recent
+        else:
+            self._failures.pop(address, None)
+        return len(recent) >= FAILURES
+
+    def failed(self, address: str) -> None:
+        self._failures.setdefault(address, []).append(time.monotonic())
+
+
+class Hub:
+    def __init__(self, folder: Path | None = None):
+        self.folder = device.make_private(folder or device.state_folder() / "hub")
+        self.config = Config.load(self.folder / "config.json")
+        self.journal = Journal(self.folder / "journal.jsonl")
+        self.identity = Identity(self.folder)
+        self.machines = Machines(self.folder / "machines.json", self.journal, self.changed)
+        self.pairing = Pairing(
+            self.identity, lambda: self.config.hub_name, lambda: self.config.port, self.machines, self.changed
+        )
+        self.network = Network(self.identity, self.config, self._caller, self.pairing.question)
+        self.calls = Calls(self.folder / "calls", self.machines, self.journal, self.changed)
+        self.port_error = ""
+        self.watchers: list[Callable[[str], None]] = []
+        self._guard = Guard()
+        self._wake = asyncio.Event()
+        self._port = asyncio.Lock()
+        self._keeper: asyncio.Task[None] | None = None
+
+    def changed(self, what: str) -> None:
+        """Something a client may be showing is different now: machines, a request, the window, a job."""
+        self._wake.set()
+        for watcher in list(self.watchers):
+            watcher(what)
+
+    async def start(self) -> None:
+        self._keeper = asyncio.create_task(self._keep_port())
+
+    async def close(self) -> None:
+        if self._keeper is not None:
+            self._keeper.cancel()
+        await self.calls.close()
+        await self.network.close()
+        await self.machines.close()
+
+    # The port --------------------------------------------------------------------------------------------
+    async def _set_port(self) -> None:
+        """Open while a machine may call, closed otherwise: whoever has none is asked nothing by a firewall."""
+        async with self._port:
+            if self.pairing.needed_until() or any(row.kind == "device" for row in self.machines.rows):
+                try:
+                    await self.network.open()
+                    self.port_error = ""
+                except OSError as exc:
+                    self.port_error = (
+                        f"port {self.config.port} cannot be opened ({exc.strerror or exc}). If another program has it, "
+                        f"choose another one: `{device.HUB_PROGRAM} config port NUMBER`"
+                    )
+                    raise PortError(self.port_error) from None
+            else:
+                await self.network.close()
+
+    async def _keep_port(self) -> None:
+        while True:
+            self._wake.clear()
+            try:
+                await self._set_port()
+            except PortError:
+                pass  # shown by status(); tried again below
+            until = self.pairing.needed_until()
+            wait = 10.0 if self.port_error else until - time.time() + 0.05 if until else None
+            try:
+                async with asyncio.timeout(wait):
+                    await self._wake.wait()
+            except TimeoutError:
+                continue
+
+    async def configure(self, changes: dict[str, Any]) -> None:
+        """Change settings, all of them or none, and use them at once."""
+        wanted = replace(self.config)
+        for key, value in changes.items():
+            wanted.change(key, value)
+        moved = (wanted.port, wanted.listen) != (self.config.port, self.config.listen)
+        for item in fields(Config):
+            setattr(self.config, item.name, getattr(wanted, item.name))
+        self.config.save(self.folder / "config.json")
+        if moved:
+            await self.network.close()
+        self.changed("config")
+        await self._set_port()
+
+    # Adding and removing machines ------------------------------------------------------------------------
+    async def open_window(self, seconds: float = WINDOW_SECONDS) -> float:
+        until = self.pairing.open_window(seconds)
+        try:
+            await self._set_port()
+        except PortError:
+            self.pairing.close_window()
+            raise
+        return until
+
+    async def close_window(self) -> None:
+        self.pairing.close_window()
+        await self._set_port()
+
+    async def new_line(self) -> dict[str, Any]:
+        addresses = self.network.addresses()
+        if not addresses:
+            raise PortError("this computer has no address on any network")
+        line, until = self.pairing.new_line(addresses)
+        await self._set_port()
+        return {"line": line, "until": until, "addresses": addresses, "port": self.config.port}
+
+    async def find_code(self, code: str, by: str, name: str = "", labels: list[str] | None = None) -> Request:
+        search = asyncio.create_task(self.pairing.find_code(code, by, name, labels))
+        try:
+            await asyncio.sleep(0)  # it has begun: the port is needed now
+            await self._set_port()
+            return await search
+        finally:
+            search.cancel()
+
+    async def remove(self, machine_id: str, by: str = "") -> Machine:
+        return await self.machines.remove(machine_id, by)
+
+    # A machine calls -------------------------------------------------------------------------------------
+    async def _caller(self, stream: Stream) -> None:
+        number = None
+        try:
+            if self._guard.blocks(stream.address):
+                return
+            message = await stream.read(NEXT_WORD)
+            number, method, params = message.get("id"), message.get("method"), message.get("params", {})
+            if not isinstance(method, str) or not isinstance(params, dict) or number is None:
+                raise RpcError(device.INVALID_REQUEST, "this is not a request")
+            if method == "hello":
+                await self.machines.hello(stream, number, params)
+            else:
+                await self.pairing.handle(stream, number, method, params)
+        except RpcError as exc:
+            if isinstance(exc, WrongSecret):
+                self._guard.failed(stream.address)
+            try:
+                await stream.refuse(number, exc)
+            except LinkLost:
+                pass
+        except LinkLost:
+            pass
+        finally:
+            stream.close()

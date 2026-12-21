@@ -1,0 +1,96 @@
+"""The real device program beside the real hub, everything on 127.0.0.1."""
+
+import asyncio
+import contextlib
+import os
+import socket
+import time
+
+import machine_pilot_device as device
+from people import Running, Someone
+from standin import free_port as free_ports
+
+
+def free_port():
+    tcp, udp = free_ports()
+    port = tcp.getsockname()[1]
+    tcp.close()
+    udp.close()
+    return port
+
+
+@contextlib.contextmanager
+def home(path):
+    """Device() reads where its files are once, when it is made."""
+    before = os.environ[device.HOME_VARIABLE]
+    os.environ[device.HOME_VARIABLE] = str(path)
+    try:
+        yield
+    finally:
+        os.environ[device.HOME_VARIABLE] = before
+
+
+class Program:
+    def __init__(self, folder, name, *answers, hub=None, present=None, bluetooth=""):
+        self.home, self.name, self.hub = folder, name, hub
+        self.person = Someone(*answers, present=bool(answers) if present is None else present)
+        self.bluetooth = bluetooth
+        self.running = None
+        self.device = self._make()
+
+    def _make(self):
+        with home(self.home):
+            return device.Device(person=self.person, hub=f"127.0.0.1:{self.hub.config.port}" if self.hub else "",
+                                 name=self.name, bluetooth=self.bluetooth)
+
+    def pair(self, line):
+        self.device.pair_by_line(line)
+        return self
+
+    def serve(self):
+        self.running = Running(self.device.serve)
+        return self
+
+    def restart(self):
+        """As when the program was ended and started again: only its files are left of it."""
+        self.close(jobs=False)
+        self.device = self._make()
+        return self.serve()
+
+    def close(self, jobs=True):
+        self.device.stop()
+        if self.running is not None:
+            self.running.thread.join(10)
+        if jobs:
+            self.device.machine.jobs.stop_all()
+
+
+async def in_thread(call, *arguments):
+    return await asyncio.to_thread(call, *arguments)
+
+
+async def until(check, seconds=20.0):
+    """Wait for something another task or thread does."""
+    end = time.monotonic() + seconds
+    while True:
+        value = check()
+        if value:
+            return value
+        assert time.monotonic() < end, "it never came"
+        await asyncio.sleep(0.02)
+
+
+async def paired(hub, programs, name="web1", **options):
+    """A machine that was paired by a line and is connected."""
+    program = programs(name, **options)
+    text = (await hub.new_line())["line"]
+    await in_thread(program.pair, text)
+    program.serve()
+    machine = next(row for row in hub.machines.rows if row.id == program.device.pairing.device_id)
+    await until(lambda: hub.machines.online(machine.id))
+    return program, machine
+
+
+def call(hub, wait=10.0):
+    """A bare connection to the hub, for a program that does not keep to the rules."""
+    return device.Connection(socket.create_connection(("127.0.0.1", hub.config.port)), "the hub", wait)

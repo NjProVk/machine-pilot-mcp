@@ -1,0 +1,144 @@
+"""Connections to machines: a stream of messages, and on it the link through which the hub asks."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+from collections.abc import Callable
+from typing import Any
+
+import machine_pilot_device as device
+from machine_pilot_device import RpcError
+
+PING_EVERY = 20.0
+SILENCE = 60.0
+
+
+class LinkLost(ConnectionError):
+    """The connection broke. Whether the last request arrived is not known; the text says what happened."""
+
+
+class WrongSecret(RpcError):
+    """A secret or a proof that does not fit. It counts against the address it came from."""
+
+
+class Stream:
+    """One JSON object a line, over whatever carries the bytes."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, address: str, via: str = "network"):
+        self._reader, self._writer = reader, writer
+        self.address, self.via = address, via
+
+    async def read(self, wait: float | None) -> dict[str, Any]:
+        try:
+            async with asyncio.timeout(wait):
+                line = await self._reader.readline()
+            if not line.endswith(b"\n"):
+                raise LinkLost("the connection was closed")
+            return device.decode(line)
+        except TimeoutError:
+            raise LinkLost(f"it was silent for {wait:.0f} s") from None
+        except ValueError as exc:  # a line that is too long, or not a JSON object
+            raise LinkLost(f"it sent something that is not the protocol: {exc}") from None
+        except OSError as exc:
+            raise LinkLost(str(exc)) from None
+
+    async def send(self, message: dict[str, Any]) -> None:
+        try:
+            self._writer.write(device.encode(message))
+            await self._writer.drain()
+        except (OSError, RuntimeError) as exc:
+            raise LinkLost(str(exc)) from None
+
+    async def tell(self, method: str, **params: Any) -> None:
+        await self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def answer(self, number: Any, **result: Any) -> None:
+        await self.send({"jsonrpc": "2.0", "id": number, "result": result})
+
+    async def refuse(self, number: Any, exc: RpcError) -> None:
+        await self.send({"jsonrpc": "2.0", "id": number, "error": {"code": exc.code, "message": exc.message}})
+
+    def close(self) -> None:
+        try:
+            self._writer.close()
+        except (OSError, RuntimeError):
+            pass
+
+
+class Link:
+    """A connection through which one side asks: the hub a machine, or a client the hub. Many requests may be
+    under way at once."""
+
+    def __init__(self, stream: Stream, told: Callable[[str, dict[str, Any]], None] | None = None, keep: bool = True):
+        self.stream = stream
+        self.why = ""  # it is closed; what happened
+        self._told, self._keeps = told, keep
+        self._numbers = itertools.count(1)
+        self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
+
+    async def ask(self, method: str, patience: float = 30.0, **params: Any) -> dict[str, Any]:
+        """The result of a request. RpcError when the machine refuses it, LinkLost when no answer will come."""
+        if self.why:
+            raise LinkLost(self.why)
+        number = next(self._numbers)
+        answer: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._answers[number] = answer
+        try:
+            await self.stream.send({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
+            async with asyncio.timeout(patience):
+                message = await answer
+        except LinkLost as exc:
+            del self._answers[number]  # nobody waits for it now
+            self.close(str(exc))  # at once: whoever asks again must not get this link again
+            raise
+        except TimeoutError:
+            # A machine that is there answers in time. Starting over is safe: every request can be repeated.
+            self.close(f"it did not answer {method} in {patience:.0f} s")
+            raise LinkLost(self.why) from None
+        finally:
+            self._answers.pop(number, None)
+        error, result = message.get("error"), message.get("result")
+        if isinstance(error, dict):
+            code = error.get("code")
+            text = device.clean(error.get("message"), 500) or "it refused without a word"
+            raise RpcError(code if isinstance(code, int) else device.INTERNAL_ERROR, text)
+        if not isinstance(result, dict):
+            raise RpcError(device.INTERNAL_ERROR, "it answered with something that is not the protocol")
+        return result
+
+    async def serve(self) -> None:
+        """Hand out the answers until the connection ends."""
+        keeper = asyncio.create_task(self._keep()) if self._keeps else None
+        try:
+            while not self.why:
+                message = await self.stream.read(None)
+                method, number, params = message.get("method"), message.get("id"), message.get("params")
+                if isinstance(method, str) and self._told is not None:
+                    self._told(method, params if isinstance(params, dict) else {})
+                answer = self._answers.get(number) if method is None and isinstance(number, int) else None
+                if answer is not None and not answer.done():
+                    answer.set_result(message)
+        except LinkLost as exc:
+            self.close(str(exc))
+        finally:
+            if keeper is not None:
+                keeper.cancel()
+            self.close("the connection was closed")
+
+    async def _keep(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(PING_EVERY)
+                await self.ask("ping", SILENCE - PING_EVERY)
+        except (LinkLost, RpcError) as exc:
+            self.close(str(exc))
+
+    def close(self, why: str) -> None:
+        if self.why:
+            return
+        self.why = why
+        self.stream.close()
+        for answer in self._answers.values():
+            if not answer.done():
+                answer.set_exception(LinkLost(why))

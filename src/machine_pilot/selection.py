@@ -1,0 +1,111 @@
+"""Names and labels of machines, and which machines a call means by them."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Sequence
+from typing import Protocol, TypeVar
+
+NAME_LENGTH = 40
+MAX_LABELS = 16
+RESERVED = ("all", "local")  # every machine; this computer, in machine_copy
+_NAME = re.compile(r"[\w.-]+")
+_LABEL = re.compile(r"[a-z0-9_-]{1,32}")
+_ID = re.compile(r"m-[0-9a-f]{8}")
+_SHOWN = 30
+
+
+class SelectionError(ValueError):
+    """A call names a machine that is not there. The text is for whoever made the call."""
+
+
+class Named(Protocol):
+    @property
+    def id(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def labels(self) -> list[str]: ...
+
+
+Machine = TypeVar("Machine", bound=Named)
+
+
+def tidy_name(text: str) -> str:
+    """A name made of what a machine calls itself, which can be anything."""
+    name = "-".join(_NAME.findall(text))[:NAME_LENGTH].strip("-.") or "machine"
+    return f"{name}-1" if name.casefold() in RESERVED else name
+
+
+def unique_name(wanted: str, taken: Iterable[str]) -> str:
+    """The name, with a number when another machine has it: a command for "web" must reach one machine."""
+    used = {name.casefold() for name in taken}
+    candidate, number = wanted, 1
+    while candidate.casefold() in used:
+        number += 1
+        suffix = f"-{number}"
+        candidate = wanted[: NAME_LENGTH - len(suffix)] + suffix
+    return candidate
+
+
+def check_name(text: str, taken: Iterable[str]) -> str:
+    name = text.strip()
+    if not _NAME.fullmatch(name) or len(name) > NAME_LENGTH:
+        raise ValueError(f"a name has 1 to {NAME_LENGTH} letters, digits, dots, hyphens or underscores: {text!r}")
+    if name.casefold() in RESERVED or _ID.fullmatch(name.casefold()):
+        raise ValueError(f"{name!r} means something else already: choose another name")
+    if name.casefold() in {other.casefold() for other in taken}:
+        raise ValueError(f"another machine is called {name!r}")
+    return name
+
+
+def check_labels(labels: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    for given in labels:
+        label = given.strip().lower()
+        if not _LABEL.fullmatch(label):
+            raise ValueError(f"a label has 1 to 32 letters a-z, digits, hyphens or underscores: {given!r}")
+        if label not in result:
+            result.append(label)
+    if len(result) > MAX_LABELS:
+        raise ValueError(f"a machine has at most {MAX_LABELS} labels")
+    return result
+
+
+def _listed(words: Iterable[str]) -> str:
+    known = list(dict.fromkeys(words))
+    more = f" and {len(known) - _SHOWN} more" if len(known) > _SHOWN else ""
+    return ", ".join(known[:_SHOWN]) + more if known else "none"
+
+
+def select(machines: Sequence[Machine], on: Sequence[str]) -> list[Machine]:
+    """The machines that a call names: by name or id, by "label:web" or "label:web+prod" (both), or "all".
+
+    They add up, in the order of the list. One name that fits nothing is an error for the whole call: running
+    a command on half of the machines somebody meant is worse than on none.
+    """
+    if not machines:
+        raise SelectionError("there are no machines yet. The user adds one with `machine-pilot-mcp pair` in a terminal")
+    chosen: set[str] = set()
+    unknown: list[str] = []
+    wanted = [item.strip() for item in on if item.strip()]
+    for item in wanted:
+        if item.casefold() == "all":
+            found = [machine.id for machine in machines]
+        elif item.casefold().startswith("label:"):
+            labels = {label.strip().casefold() for label in item[len("label:") :].split("+")}
+            found = [machine.id for machine in machines if labels <= set(machine.labels)]
+        else:
+            found = [machine.id for machine in machines if item.casefold() in (machine.id, machine.name.casefold())]
+        chosen.update(found)
+        if not found:
+            unknown.append(item)
+    if unknown or not wanted:
+        problem = f"no machine fits {_listed(unknown)}" if unknown else "name the machines"
+        names = _listed(machine.name for machine in machines)
+        labels_known = _listed(label for machine in machines for label in machine.labels)
+        raise SelectionError(
+            f"{problem}. Machines: {names}. Labels: {labels_known}. "
+            'Name machines, "label:NAME", "label:ONE+TWO" for both labels, or "all"'
+        )
+    return [machine for machine in machines if machine.id in chosen]

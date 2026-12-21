@@ -1,0 +1,381 @@
+"""How programs of this user talk to the hub: on 127.0.0.1, at a port the system picks, with a key from hub.json.
+
+Another user of the computer can reach the port but cannot read the file. Neither side sends the key: each proves
+with it that it has read the file, so a program that got the port of a dead hub learns nothing. After that it is
+JSON-RPC as with machines (docs/PROTOCOL.md, "Messages"). Requests that change something can be repeated safely.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import secrets
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import machine_pilot_device as device
+from machine_pilot_device import RpcError
+
+from .. import __version__
+from ..selection import SelectionError
+from .calls import CallError, Progress
+from .links import LinkLost, Stream
+from .output import BUDGET
+from .pairing import WINDOW_SECONDS, NoRequest
+from .service import Hub, PortError
+from .store import Machine
+
+API = 1  # the version of this channel: a hub works with older clients as long as it stays the same
+REFUSED = 3001
+HANDSHAKE_SECONDS = 10.0
+MOST_WAIT = 3600.0
+
+log = logging.getLogger("machine_pilot")
+
+
+@dataclass(eq=False)
+class Client:
+    stream: Stream
+    name: str = ""
+    version: str = ""
+    pid: int = 0
+    only: str = ""  # the label of the machines it may see; empty for all
+    tasks: set[asyncio.Task[None]] = field(default_factory=set)
+
+    def spawn(self, work: Any) -> None:
+        """Work that ends together with this client."""
+        task = asyncio.create_task(work)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def tell(self, method: str, **params: Any) -> None:
+        try:
+            await self.stream.tell(method, **params)
+        except LinkLost:
+            pass
+
+
+class Params:
+    """The parameters of a request, each checked when it is taken."""
+
+    def __init__(self, given: Any):
+        if not isinstance(given, dict):
+            raise RpcError(device.INVALID_REQUEST, "params is an object")
+        self._given = given
+
+    def has(self, name: str) -> bool:
+        return self._given.get(name) is not None
+
+    def text(self, name: str, default: str | None = None) -> str:
+        value = self._given.get(name, default)
+        if not isinstance(value, str):
+            raise RpcError(device.INVALID_PARAMS, f"{name} is a text")
+        return value
+
+    def texts(self, name: str, default: Sequence[str] | None = None) -> list[str]:
+        value = self._given.get(name, default)
+        if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+            raise RpcError(device.INVALID_PARAMS, f"{name} is a list of texts")
+        return list(value)
+
+    def number(self, name: str, default: float, most: float) -> float:
+        value = self._given.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not value >= 0:
+            raise RpcError(device.INVALID_PARAMS, f"{name} is a number, 0 or more")
+        return min(value, most)
+
+    def flag(self, name: str) -> bool:
+        value = self._given.get(name, False)
+        if not isinstance(value, bool):
+            raise RpcError(device.INVALID_PARAMS, f"{name} is true or false")
+        return value
+
+    def pairs(self, name: str) -> dict[str, Any]:
+        value = self._given.get(name, {})
+        if not isinstance(value, dict):
+            raise RpcError(device.INVALID_PARAMS, f"{name} is an object")
+        return value
+
+
+Method = Callable[[Client, Params], Awaitable[dict[str, Any]]]
+
+
+class Control:
+    def __init__(self, hub: Hub):
+        self.hub = hub
+        self.clients: set[Client] = set()
+        self._key = secrets.token_bytes(32)
+        self._server: asyncio.Server | None = None
+        self._done = asyncio.Event()
+        # What a client may ask that was started with --only: nothing that widens what it sees.
+        self._for_all: dict[str, Method] = {
+            "status": self._status, "machines": self._machines, "run": self._run, "job/read": self._read,
+            "job/stop": self._stop_job, "job/cancel": self._cancel, "jobs": self._jobs, "watch": self._watch,
+            "retire": self._retire,
+        }  # fmt: skip
+        self._for_whole: dict[str, Method] = {
+            "machine/rename": self._rename, "machine/label": self._label, "machine/remove": self._remove,
+            "pair/open": self._open, "pair/close": self._close, "pair/line": self._line, "pair/code": self._code,
+            "pair/answer": self._answer, "requests": self._requests, "journal": self._journal, "config": self._config,
+            "stop": self._stop,
+        }  # fmt: skip
+
+    # Its life --------------------------------------------------------------------------------------------
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0, limit=device.MAX_LINE)
+        told = {"port": self.addresses()[0][1], "key": self._key.hex(), "pid": os.getpid(), "version": __version__, "api": API}
+        device.write_private(self.hub.folder / "hub.json", json.dumps(told))
+        log.info("hub %s started, process %d", __version__, os.getpid())
+
+    def addresses(self) -> list[tuple[str, int]]:
+        return [listening.getsockname()[:2] for listening in self._server.sockets] if self._server else []
+
+    async def until_done(self, idle: float) -> None:
+        """Until it is told to end, or nobody has been here for a while and nothing is left to do."""
+        free_since = time.monotonic()
+        while not self._done.is_set():
+            if self.clients or self.hub.calls.busy or self.hub.pairing.window_open:
+                free_since = time.monotonic()
+            left = free_since + idle - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                async with asyncio.timeout(min(left, 5.0)):
+                    await self._done.wait()
+            except TimeoutError:
+                continue
+
+    def finish(self) -> None:
+        self._done.set()
+
+    def _finish_soon(self) -> None:
+        asyncio.get_running_loop().call_later(0.05, self.finish)  # after the answer to whoever asked for it
+
+    async def close(self) -> None:
+        if self._server is None:
+            return
+        # First the file: from here on, a client that looks for a hub starts the next one.
+        (self.hub.folder / "hub.json").unlink(missing_ok=True)
+        self._server.close()
+        for client in list(self.clients):
+            client.stream.close()
+        log.info("hub ended")
+
+    # A client --------------------------------------------------------------------------------------------
+    async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        stream = Stream(reader, writer, "127.0.0.1", "control")
+        client: Client | None = None
+        try:
+            client = await self._handshake(stream)
+            self.clients.add(client)
+            while True:
+                client.spawn(self._handle(client, await stream.read(None)))
+        except LinkLost:
+            pass
+        finally:
+            stream.close()
+            if client is not None:
+                self.clients.discard(client)
+                for task in list(client.tasks):
+                    task.cancel()  # nobody waits for these answers. The commands on machines go on
+
+    def _proof(self, label: str, *nonces: bytes) -> str:
+        return device.proof(self._key, label, *nonces).hex()
+
+    async def _handshake(self, stream: Stream) -> Client:
+        try:
+            hello = await stream.read(HANDSHAKE_SECONDS)
+            params = Params(hello.get("params"))
+            theirs, about = bytes.fromhex(params.text("nonce")), Params(params.pairs("client"))
+            if hello.get("method") != "hello" or len(theirs) != 16:
+                raise ValueError("not a hello")
+            mine = secrets.token_bytes(16)
+            answer = {"api": API, "version": __version__, "nonce": mine.hex(), "proof": self._proof("hub", theirs, mine)}
+            await stream.answer(hello.get("id"), **answer)
+            enter = await stream.read(HANDSHAKE_SECONDS)
+            params = Params(enter.get("params"))
+            expected = self._proof("client", mine, theirs)
+            if enter.get("method") != "enter" or not hmac.compare_digest(params.text("proof").encode(), expected.encode()):
+                await stream.refuse(enter.get("id"), RpcError(REFUSED, "the proof does not fit"))
+                raise ValueError("no proof")
+            await stream.answer(enter.get("id"))
+        except (RpcError, ValueError):
+            raise LinkLost("this is not a client of the hub") from None
+        name, version = device.clean(about.text("name", ""), 60), device.clean(about.text("version", ""), 20)
+        return Client(stream, name, version, int(about.number("pid", 0, 1 << 32)), params.text("only", "").strip().lower())
+
+    async def _handle(self, client: Client, message: dict[str, Any]) -> None:
+        number, name = message.get("id"), message.get("method")
+        try:
+            result = await self._method(client, name)(client, Params(message.get("params", {})))
+        except LinkLost:
+            return
+        except RpcError as exc:
+            refusal = exc
+        except (SelectionError, CallError, NoRequest, PortError, ValueError) as exc:
+            refusal = RpcError(REFUSED, str(exc))
+        except Exception:
+            log.exception("%s failed", name)
+            refusal = RpcError(device.INTERNAL_ERROR, "the hub made a mistake. What happened is in hub.log")
+        else:
+            try:
+                await client.stream.answer(number, **result)
+            except LinkLost:
+                pass
+            return
+        try:
+            await client.stream.refuse(number, refusal)
+        except LinkLost:
+            pass
+
+    def _method(self, client: Client, name: Any) -> Method:
+        if name in self._for_all:
+            return self._for_all[name]
+        if name not in self._for_whole:
+            raise RpcError(device.METHOD_NOT_FOUND, f"this hub does not know {name}")
+        if client.only:
+            raise RpcError(REFUSED, f"this program was started for the machines labelled {client.only!r} (--only) and "
+                                    "cannot do that")  # fmt: skip
+        return self._for_whole[name]
+
+    # The hub itself --------------------------------------------------------------------------------------
+    async def _status(self, client: Client, _: Params) -> dict[str, Any]:
+        hub = self.hub
+        return {
+            "version": __version__, "pid": os.getpid(), "folder": str(hub.folder), "name": hub.config.hub_name,
+            "port": hub.config.port, "listening": hub.network.addresses() if hub.network.is_open else [],
+            "port_error": hub.port_error, "window_until": hub.pairing.window_until if hub.pairing.window_open else 0,
+            "clients": [{"name": one.name, "version": one.version, "pid": one.pid} for one in self.clients],
+        }  # fmt: skip
+
+    async def _watch(self, client: Client, _: Params) -> dict[str, Any]:
+        """Tell this client of every change with an `event`, until it leaves."""
+        pending: set[str] = set()
+
+        async def tell(what: str) -> None:
+            await asyncio.sleep(0.05)  # many changes at once make one event
+            pending.discard(what)
+            await client.tell("event", what=what)
+
+        def watcher(what: str) -> None:
+            if client not in self.clients:
+                self.hub.watchers.remove(watcher)
+            elif what not in pending:
+                pending.add(what)
+                client.spawn(tell(what))
+
+        self.hub.watchers.append(watcher)
+        return {}
+
+    async def _retire(self, client: Client, _: Params) -> dict[str, Any]:
+        """A newer client starts a newer hub in place of this one. Only a rollout cannot be handed over."""
+        if self.hub.calls.busy:
+            return {"retiring": False}
+        log.info("%s %s starts a newer hub", client.name, client.version)
+        self._finish_soon()
+        return {"retiring": True}
+
+    async def _stop(self, client: Client, _: Params) -> dict[str, Any]:
+        self._finish_soon()
+        return {}
+
+    async def _config(self, client: Client, params: Params) -> dict[str, Any]:
+        changes = params.pairs("set")
+        if changes:
+            await self.hub.configure(changes)
+        return asdict(self.hub.config)
+
+    async def _journal(self, client: Client, params: Params) -> dict[str, Any]:
+        return {"entries": self.hub.journal.tail(int(params.number("count", 50, 10000)))}
+
+    # Machines --------------------------------------------------------------------------------------------
+    async def _machines(self, client: Client, _: Params) -> dict[str, Any]:
+        settling = max(0.0, self.hub.machines.settled_at - time.monotonic())
+        return {"machines": self.hub.machines.public(client.only), "settling": round(settling, 1)}
+
+    def _one(self, client: Client, params: Params) -> Machine:
+        found = self.hub.machines.select([params.text("machine")], client.only)
+        if len(found) != 1:
+            raise SelectionError("name one machine")
+        return found[0]
+
+    async def _rename(self, client: Client, params: Params) -> dict[str, Any]:
+        row = self.hub.machines.rename(self._one(client, params).id, params.text("name"), by=client.name)
+        return {"machine": row.public()}
+
+    async def _label(self, client: Client, params: Params) -> dict[str, Any]:
+        rows = self.hub.machines.select(params.texts("on"), client.only)
+        self.hub.machines.relabel(rows, params.texts("add", []), params.texts("remove", []), by=client.name)
+        return {"machines": [row.public() for row in rows]}
+
+    async def _remove(self, client: Client, params: Params) -> dict[str, Any]:
+        row = await self.hub.remove(self._one(client, params).id, by=client.name)
+        return {"machine": row.public()}
+
+    # Adding machines -------------------------------------------------------------------------------------
+    async def _open(self, client: Client, params: Params) -> dict[str, Any]:
+        until = await self.hub.open_window(params.number("seconds", WINDOW_SECONDS, 3600))
+        return {"until": until, "addresses": self.hub.network.addresses(), "port": self.hub.config.port}
+
+    async def _close(self, client: Client, _: Params) -> dict[str, Any]:
+        await self.hub.close_window()
+        return {}
+
+    async def _line(self, client: Client, _: Params) -> dict[str, Any]:
+        return await self.hub.new_line()
+
+    async def _code(self, client: Client, params: Params) -> dict[str, Any]:
+        name, labels = params.text("name", ""), params.texts("labels", [])
+        found = await self.hub.find_code(params.text("code"), client.name, name, labels)
+        return {"request": found.public()}
+
+    async def _requests(self, client: Client, _: Params) -> dict[str, Any]:
+        return {"requests": [request.public() for request in self.hub.pairing.waiting.values()]}
+
+    async def _answer(self, client: Client, params: Params) -> dict[str, Any]:
+        name, labels = params.text("name", ""), params.texts("labels", [])
+        by = params.text("by", client.name)
+        machine = await self.hub.pairing.answer(params.text("request"), params.flag("yes"), by, name, labels)
+        return {"machine": machine.public() if machine else None}
+
+    # Commands --------------------------------------------------------------------------------------------
+    def _progress(self, client: Client, params: Params) -> Progress | None:
+        key = params.text("progress", "")
+        if not key:
+            return None
+        return lambda done, total, text: client.spawn(client.tell("progress", key=key, done=done, total=total, text=text))
+
+    async def _run(self, client: Client, params: Params) -> dict[str, Any]:
+        command = params.text("command")
+        if not command.strip():
+            raise CallError("the command is empty")
+        if len(command.encode("utf-8", "replace")) > device.MAX_COMMAND:
+            raise CallError(f"the command is longer than {device.MAX_COMMAND} bytes: put it into a file and run that")
+        return await self.hub.calls.run(
+            command, params.texts("on"), cwd=params.text("cwd", ""), wait=params.number("wait", 50, MOST_WAIT),
+            stop_after=params.number("stop_after", device.STOP_AFTER, 1e9), one_by_one=params.flag("one_by_one"),
+            token=params.text("token", ""), client=client.name, only=client.only, progress=self._progress(client, params),
+            budget=int(params.number("budget", BUDGET, device.MAX_READ)),
+        )  # fmt: skip
+
+    async def _read(self, client: Client, params: Params) -> dict[str, Any]:
+        return await self.hub.calls.read(
+            params.text("job"), offset=int(params.number("offset", 0, 1 << 50)) if params.has("offset") else None,
+            wait=params.number("wait", 0, MOST_WAIT), only=client.only, progress=self._progress(client, params),
+            budget=int(params.number("budget", BUDGET, device.MAX_READ)),
+        )  # fmt: skip
+
+    async def _stop_job(self, client: Client, params: Params) -> dict[str, Any]:
+        return await self.hub.calls.stop(params.text("job"), only=client.only, by=client.name)
+
+    async def _cancel(self, client: Client, params: Params) -> dict[str, Any]:
+        await self.hub.calls.cancel(params.text("token"), by=client.name)
+        return {}
+
+    async def _jobs(self, client: Client, params: Params) -> dict[str, Any]:
+        return {"jobs": self.hub.calls.recent(int(params.number("count", 20, 200)), client.only)}

@@ -1,0 +1,301 @@
+"""A paired machine at work: what it tells the hub, what it answers, how it comes back after a break."""
+import asyncio
+import base64
+import os
+import socket
+import threading
+import time
+
+import machine_pilot_device as device
+import pytest
+from helpers import eventually, python
+from people import Running, Someone
+from standin import StandInHub
+
+
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    monkeypatch.setattr(device, "RETRY_FIRST", 0.05)
+    monkeypatch.setattr(device, "SEEK_SECONDS", 0.3)
+
+
+@pytest.fixture
+def program(hub):
+    made = paired_with(hub)
+    yield made
+    made.stop()
+    made.machine.jobs.stop_all()
+
+
+def paired_with(hub, **options):
+    folder = device.make_private(device.state_folder() / "device")
+    device.Pairing(hub.fingerprint, ["127.0.0.1"], hub.port, "m1", "s3cret", "DESK").save(folder / "pairing.json")
+    return device.Device(person=Someone(present=False), **options)
+
+
+def welcome(hub, wait=15):
+    caller = hub.caller(wait)
+    hello = caller.read()
+    assert hello["method"] == "hello"
+    caller.result(hello, protocol=1)
+    return caller, hello["params"]
+
+
+def test_the_machine_says_who_it_is(hub, program):
+    Running(program.serve)
+    _, hello = welcome(hub)
+    assert (hello["id"], hello["secret"], hello["protocols"]) == ("m1", "s3cret", [1])
+    machine = hello["machine"]
+    assert machine["hostname"] == socket.gethostname() and machine["program"] == device.VERSION
+    assert machine["os"] and machine["system"] and machine["user"] and machine["home"]
+    assert machine["shell"] in ("powershell", "pwsh", "bash", "sh")
+    assert machine["encoding"].startswith("cp") if os.name == "nt" else machine["encoding"] == "utf-8"
+    assert hello["allows"] == ["run"] and hello["max_timeout"] == 0
+
+
+def test_a_job_over_the_wire(hub, program):
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    started = caller.ask(1, "job/start", id="job-00000001", command=python("print('hi')"))["result"]
+    assert started["new"] is True
+    ended = caller.ask(2, "job/read", id="job-00000001", offset=0, limit=100, wait=20, until="end")["result"]
+    assert (ended["state"], ended["exit_code"]) == ("ended", 0)
+    assert base64.b64decode(ended["data"]).strip() == b"hi"
+    assert caller.ask(3, "job/list")["result"]["jobs"][0]["id"] == "job-00000001"
+    assert caller.ask(4, "job/stop", id="job-00000001")["result"]["reason"] == "exit"
+    assert "job-00000001" in program.person.text and "exec(" in program.person.text  # its owner sees each command
+    journal = (device.state_folder() / "device" / "journal.log").read_text(encoding="utf-8")
+    assert "job-00000001" in journal and "exec(" in journal
+
+
+def test_waiting_for_one_job_does_not_hold_up_the_rest(hub, program):
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    caller.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(30)"))
+    for number in range(10, 30):
+        caller.write({"jsonrpc": "2.0", "id": number, "method": "job/read",
+                      "params": {"id": "job-00000001", "wait": 20, "until": "end"}})
+    started = time.monotonic()
+    assert caller.ask(2, "ping")["result"] == {}
+    assert caller.ask(3, "job/stop", id="job-00000001")["result"]["reason"] == "stopped"
+    for number in range(10, 30):
+        assert caller.answer(number)["result"]["state"] == "ended"
+    assert time.monotonic() - started < 15
+
+
+def test_the_owner_can_refuse_commands(hub):
+    program = paired_with(hub)
+    program.limits.no_run = True
+    Running(program.serve)
+    caller, hello = welcome(hub)
+    assert hello["allows"] == []
+    refused = caller.ask(1, "job/start", id="job-00000001", command="echo hi")["error"]
+    assert refused["code"] == device.NOT_ALLOWED and "--no-run" in refused["message"]
+    program.stop()
+
+
+@pytest.mark.parametrize(("method", "params", "code"), [
+    ("nothing/here", {}, device.METHOD_NOT_FOUND), ("job/start", {}, device.INVALID_PARAMS),
+    ("job/start", {"id": "job-00000001", "command": 5}, device.INVALID_PARAMS),
+    ("job/start", {"id": "job-00000001", "command": "echo hi", "stop_after": "soon"}, device.INVALID_PARAMS),
+    ("job/start", {"id": "job-00000001", "command": "echo hi", "cwd": 5}, device.INVALID_PARAMS),
+    ("job/start", {"id": "../../00000001", "command": "echo hi"}, device.INVALID_PARAMS),
+    ("job/read", {"id": "job-00000001"}, device.NO_SUCH_JOB),
+    ("job/read", {"id": "job-00000001", "offset": True}, device.INVALID_PARAMS),
+    ("job/read", {"id": "job-00000001", "limit": -1}, device.INVALID_PARAMS),
+    ("job/read", {"id": "job-00000001", "wait": 1e9}, device.NO_SUCH_JOB),
+    ("job/stop", {}, device.INVALID_PARAMS), ("job/stop", [], device.INVALID_REQUEST)])
+def test_a_wrong_request_is_answered_and_harms_nothing(hub, program, method, params, code):
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    caller.write({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    assert caller.answer(1)["error"]["code"] == code
+    assert caller.ask(2, "ping")["result"] == {}
+
+
+@pytest.mark.parametrize("garbage", [b"GET / HTTP/1.1\r\n\r\n", b"[1, 2]\n", b"\x00\xff\xfe\n", b'{"id": 1, "met',
+                                     b"x" * (device.MAX_LINE + 2)], ids=["http", "list", "bytes", "cut", "endless"])
+def test_garbage_ends_the_connection_not_the_program(hub, program, garbage):
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    try:
+        caller.raw(garbage)
+    except OSError:
+        pass  # it was cut off before the end of it
+    caller.close()
+    again, _ = welcome(hub)
+    assert again.ask(1, "ping")["result"] == {}
+
+
+def test_a_job_goes_on_while_the_connection_is_gone(hub, program, tmp_path):
+    count = tmp_path / "count"
+    command = python("import time; open(%r, 'a').write('x'); time.sleep(1.5); print('done')" % str(count))
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    # The connection breaks right after the request: the hub does not know whether it arrived.
+    caller.write({"id": 1, "method": "job/start", "params": {"id": "job-00000001", "command": command}})
+    assert eventually(count.exists)
+    caller.close()
+    again, _ = welcome(hub)
+    assert again.ask(1, "job/start", id="job-00000001", command=command)["result"]["new"] is False
+    ended = again.ask(2, "job/read", id="job-00000001", wait=20, until="end")["result"]
+    assert ended["exit_code"] == 0 and count.read_text() == "x"
+
+
+def test_silence_means_the_connection_is_dead(hub, program, monkeypatch):
+    monkeypatch.setattr(device, "IDLE", 0.5)
+    Running(program.serve)
+    welcome(hub)
+    welcome(hub)
+
+
+def test_another_program_in_the_hubs_place_is_refused(hub, stranger, program):
+    program.pairing.port = stranger.port
+    serving = Running(program.serve)
+    assert eventually(lambda: "another certificate" in program.person.text)
+    assert stranger.learned_nothing()
+    program.stop()
+    serving.end()
+    assert device.Pairing.load(device.state_folder() / "device" / "pairing.json")
+
+
+def test_the_hub_is_found_at_its_new_place(hub):
+    # The address is known, the port behind it is not: the hub answers the question for itself.
+    moved = StandInHub()
+    program = paired_with(hub)
+    hub.deaf()
+    serving = Running(program.serve)
+    asked, source = hub.datagram()
+    assert asked["type"] == "seek" and program.pairing.fingerprint.hex() not in str(asked)
+    assert asked["tag"] == device.seek_tag(hub.fingerprint, bytes.fromhex(asked["nonce"]))
+    hub.tell(source, type="here", port=moved.port)
+    welcome(moved)
+    assert eventually(lambda: program.pairing.port == moved.port)
+    program.stop()
+    serving.end()
+    moved.close()
+
+
+# The end of a pairing -----------------------------------------------------------------------------------
+def test_a_revoked_machine_forgets_the_hub_and_ends_its_jobs(hub, program):
+    program.limits.save(program.folder / "limits.json")
+    serving = Running(program.serve)
+    caller, _ = welcome(hub)
+    caller.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(60)"))
+    caller.write({"jsonrpc": "2.0", "method": "revoked"})
+    assert serving.end().value == 3
+    assert not (program.folder / "pairing.json").exists() and (program.folder / "limits.json").exists()
+    assert eventually(lambda: program.machine.jobs.status("job-00000001")["reason"] == "stopped")
+
+
+@pytest.mark.parametrize("code", [device.UNKNOWN_DEVICE, device.REVOKED])
+def test_a_hub_that_does_not_know_the_machine_ends_the_pairing(hub, program, code):
+    serving = Running(program.serve)
+    caller = hub.caller()
+    caller.error(caller.read(), code, "not one of my machines")
+    assert serving.end().value == 3 and "not one of my machines" in program.person.text
+    assert not (program.folder / "pairing.json").exists()
+
+
+def test_without_a_common_protocol_the_person_reads_what_to_do(hub, program):
+    Running(program.serve)
+    for _ in range(3):
+        caller = hub.caller()
+        caller.error(caller.read(), device.NO_COMMON_PROTOCOL, "this hub speaks 2 and newer")
+    assert eventually(lambda: "machine-pilot-device@latest" in program.person.text)
+    assert program.person.text.count("this hub speaks 2") == 1  # said once, not at every attempt
+    assert (program.folder / "pairing.json").exists()
+
+
+def test_a_copy_of_this_machine_makes_the_program_stop(hub, program):
+    serving = Running(program.serve)
+    caller, _ = welcome(hub)
+    caller.write({"jsonrpc": "2.0", "method": "replaced"})
+    assert serving.end().value == 1 and "another program" in program.person.text.lower()
+    assert (program.folder / "pairing.json").exists()
+
+
+def test_the_program_runs_once_on_a_machine(hub, program):
+    Running(program.serve)
+    welcome(hub)
+    second = device.Device(person=Someone(present=False))
+    assert second.serve() == 1 and "already" in second.person.text
+
+
+# The stream ---------------------------------------------------------------------------------------------
+def test_long_messages_pass_both_ways_at_once(hub):
+    # An echo on asyncio, which reads and writes at once as the real hub does.
+    ready, port, ends = threading.Event(), [], []
+
+    async def echo(reader, writer):
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+        writer.close()
+
+    async def listen():
+        end, loop = asyncio.Event(), asyncio.get_running_loop()
+        ends.append(lambda: loop.call_soon_threadsafe(end.set))
+        server = await asyncio.start_server(echo, "127.0.0.1", 0, ssl=hub.context)
+        port.append(server.sockets[0].getsockname()[1])
+        ready.set()
+        await end.wait()
+        server.close()
+    listening = Running(lambda: asyncio.run(listen()))
+    assert ready.wait(10)
+    link = device.Connection(socket.create_connection(("127.0.0.1", port[0])), "here")
+    texts = [chr(97 + number) * 1000000 for number in range(5)]
+    sending = Running(lambda: [link.send({"text": text}) for text in texts])
+    assert [link.receive(20)["text"] for _ in texts] == texts
+    assert sending.end().error is None
+    link.close()
+    ends[0]()
+    listening.end()
+
+
+def test_a_message_is_sent_while_the_reader_waits(hub):
+    # Reading and writing one SSLSocket from two threads has hung in released versions of Python.
+    link = device.Connection(socket.create_connection(("127.0.0.1", hub.port)), "here")
+    caller = hub.caller()
+    waiting = Running(lambda: link.receive(20))
+    time.sleep(0.3)
+    link.send({"id": 1})
+    assert caller.read(5) == {"id": 1}
+    caller.write({"id": 2})
+    assert waiting.end().value == {"id": 2}
+    link.close()
+
+
+# Bluetooth and iSH --------------------------------------------------------------------------------------
+def test_bluetooth_carries_the_same_connection(hub, monkeypatch):
+    asked = []
+
+    def stand_in(address, channel, timeout):
+        asked.append((address, channel))
+        return socket.create_connection(("127.0.0.1", hub.port), timeout)
+    monkeypatch.setattr(device, "bluetooth_connect", stand_in)
+    folder = device.make_private(device.state_folder() / "device")
+    device.Pairing(hub.fingerprint, [], hub.port, "m1", "s", "DESK", "C0:BF:BE:9B:D7:D7").save(folder / "pairing.json")
+    program = device.Device(person=Someone(present=False))
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    assert caller.ask(1, "ping")["result"] == {} and asked[0] == ("C0:BF:BE:9B:D7:D7", device.BLUETOOTH_CHANNEL)
+    program.stop()
+
+
+def test_a_bluetooth_address_is_checked():
+    assert device.read_bluetooth("c0:bf:be:9b:d7:d7") == ("C0:BF:BE:9B:D7:D7", device.BLUETOOTH_CHANNEL)
+    assert device.read_bluetooth("C0:BF:BE:9B:D7:D7@5") == ("C0:BF:BE:9B:D7:D7", 5)
+    for bad in ("", "C0:BF", "C0:BF:BE:9B:D7:ZZ", "C0:BF:BE:9B:D7:D7@0", "C0:BF:BE:9B:D7:D7@31", "C0:BF:BE:9B:D7:D7@x"):
+        with pytest.raises(ValueError, match="Bluetooth"):
+            device.read_bluetooth(bad)
+
+
+def test_ish_is_told_apart(monkeypatch):
+    monkeypatch.setattr(device.platform, "release", lambda: "4.20.69-ish")
+    assert device.is_ish() and not device.bluetooth_available()
+    monkeypatch.setattr(device.platform, "system", lambda: "Linux")
+    assert device.machine_info("")["os"] == "iOS (iSH)"

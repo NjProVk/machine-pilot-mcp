@@ -5,10 +5,9 @@ import sys
 import threading
 import time
 
+import machine_pilot_device as device
 import pytest
 from helpers import alive, eventually, python
-
-import machine_pilot_device as device
 
 
 @pytest.fixture
@@ -23,6 +22,16 @@ def finish(store, job_id, seconds=30):
     result = store.read(job_id, 0, 1 << 20, wait=seconds, until="end")
     assert result["state"] == "ended", result
     return result
+
+
+def shown(store, text):
+    """The job as it is once this text is in its output."""
+    def look():
+        state = store.read("job-00000001", 0, 1000)
+        return state if text in state["data"] else None
+    state = eventually(look)
+    assert state, "%r was never written" % text
+    return state
 
 
 def run(store, command, job_id="job-00000001", **options):
@@ -194,7 +203,8 @@ def test_the_middle_of_a_long_output_is_dropped_and_counted(jobs):
         assert part["data"][aligned:aligned + 16] in (b"%015d\n" % first, part["data"][aligned:])
         read, skipped, place = read + len(part["data"]), skipped + part["skipped"], part["next"]
     assert read + skipped == result["size"] and skipped > 0
-    assert device.HEAD_SEGMENTS * device.SEGMENT <= read <= (device.HEAD_SEGMENTS + device.TAIL_SEGMENTS) * device.SEGMENT
+    head, tail = device.HEAD_SEGMENTS * device.SEGMENT, device.TAIL_SEGMENTS * device.SEGMENT
+    assert head <= read <= head + tail
     assert jobs.read("job-00000001", -16, 16)["data"] == b"%015d\n" % (count - 1)
 
 
@@ -221,8 +231,7 @@ time.sleep(60)
 def test_a_stop_ends_everything_the_command_started(jobs):
     # The middle process leaves, so its child is an orphan: nothing links it to the command any more.
     jobs.start("job-00000001", python(FAMILY))
-    seen = eventually(lambda: b"ready" in jobs.read("job-00000001", 0, 1000)["data"] and jobs.read("job-00000001", 0, 1000))
-    orphan = int(seen["data"].split()[0])
+    orphan = int(shown(jobs, b"ready")["data"].split()[0])
     assert alive(orphan)
     stopped = jobs.stop("job-00000001")
     assert (stopped["state"], stopped["reason"]) == ("ended", "stopped")
@@ -232,8 +241,8 @@ def test_a_stop_ends_everything_the_command_started(jobs):
 
 def test_a_command_past_its_time_is_ended(jobs):
     started = time.monotonic()
-    result = run(jobs, python("import time; print('on', flush=True); time.sleep(60)"), stop_after=2)
-    assert result["reason"] == "time" and time.monotonic() - started < 20
+    result = run(jobs, "Write-Output on; Start-Sleep 60" if os.name == "nt" else "echo on; sleep 60", stop_after=4)
+    assert result["reason"] == "time" and time.monotonic() - started < 25
     assert result["data"].strip() == b"on"
 
 
@@ -256,8 +265,7 @@ print("main")
     assert result["exit_code"] == 0 and time.monotonic() - started < 15
     assert result["left_running"] is True and result["sha256"]
     # What it writes later is still kept, and the job can still be stopped.
-    grown = eventually(lambda: b"late" in jobs.read("job-00000001", 0, 1000)["data"] and jobs.read("job-00000001", 0, 1000))
-    assert grown and grown["sha256"] == ""
+    assert shown(jobs, b"late")["sha256"] == ""
     jobs.stop("job-00000001")
     assert eventually(lambda: jobs.read("job-00000001")["left_running"] is False)
     assert jobs.read("job-00000001")["reason"] == "exit"
@@ -290,23 +298,26 @@ def test_a_job_whose_supervisor_died_is_lost_not_running(jobs, tmp_path):
 
 
 # The list and what is kept ------------------------------------------------------------------------------
+def finished(jobs, number, age):
+    folder = jobs.folder / ("old-%08d" % number)
+    folder.mkdir(parents=True)
+    (folder / "job.json").write_text(json.dumps({"command": "echo %d" % number, "created": time.time() - age}))
+    (folder / "ended.json").write_text(json.dumps({"reason": "exit", "exit_code": 0}))
+
+
 def test_the_list_has_the_newest_first(jobs):
-    for number in (1, 2, 3):
-        run(jobs, "echo %d" % number, "job-0000000%d" % number)
+    assert jobs.list() == []
+    for number, age in ((1, 300), (3, 100), (2, 200)):
+        finished(jobs, number, age)
     listed = jobs.list()
-    assert [job["id"] for job in listed] == ["job-00000003", "job-00000002", "job-00000001"]
+    assert [job["id"] for job in listed] == ["old-00000003", "old-00000002", "old-00000001"]
     assert listed[0]["command"] == "echo 3" and listed[0]["exit_code"] == 0
 
 
-def test_old_finished_jobs_are_removed(jobs, tmp_path):
-    def finished(number, age):
-        folder = tmp_path / "jobs" / ("old-%08d" % number)
-        folder.mkdir(parents=True)
-        (folder / "job.json").write_text(json.dumps({"command": "x", "created": time.time() - age}))
-        (folder / "ended.json").write_text(json.dumps({"reason": "exit", "exit_code": 0, "at": time.time() - age}))
+def test_old_finished_jobs_are_removed(jobs):
     for number in range(device.KEEP_JOBS + 20):
-        finished(number, 60 + number)
-    finished(9999, device.KEEP_SECONDS + 60)
+        finished(jobs, number, 60 + number)
+    finished(jobs, 9999, device.KEEP_SECONDS + 60)
     run(jobs, "echo hi")
     names = {job["id"] for job in jobs.list()}
     assert "job-00000001" in names and "old-00000000" in names

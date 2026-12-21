@@ -35,22 +35,30 @@ if __name__ == "__main__" and sys.path:
     if os.path.abspath(sys.path[0] or ".") == os.path.dirname(os.path.abspath(__file__)):
         del sys.path[0]
 
+import argparse
+import base64
+import getpass
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
+import platform
+import random
 import re
+import select
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import threading
 import time
 import traceback
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, TypeVar
 
 if sys.platform == "win32":
     import ctypes
@@ -70,8 +78,26 @@ CODE_PREFIX = "MP-"
 HOME_VARIABLE = "MACHINE_PILOT_HOME"
 HOME_FOLDER = ".machine-pilot"
 
+CODE_FILE = "machine-pilot-code.txt"
+RELEASE = "https://github.com/NjProVk/machine-pilot-mcp/releases/latest"
+
 DEFAULT_PORT = 47900
+MULTICAST = "239.255.47.90"  # kept to one network by its TTL of 1, whatever the mask of that network is
 MAX_LINE = 4 * 1024 * 1024
+MAX_READ = 1024 * 1024
+MAX_WAIT = 60.0
+MAX_REQUESTS = 64
+
+CONNECT_SECONDS = 8.0
+ANSWER_SECONDS = 30.0
+IDLE = 75.0  # the hub pings every 20 s: after this long without a word the connection is dead
+RETRY_FIRST, RETRY_MAX = 1.0, 15.0  # a hub that has just started waits 20 s for the machines it knows
+ASK_EVERY = 2.0
+SEEK_SECONDS = 2.0
+SEARCH_SECONDS, SETTLE_SECONDS = 600.0, 2.0
+CODE_SECONDS = 600.0
+CONFIRM_SECONDS = 330.0  # the person at the other computer has five minutes
+BLUETOOTH_CHANNEL = 22
 
 
 # ==========================================================================================================
@@ -274,7 +300,8 @@ def clean(text: Any, limit: int) -> str:
 
 # The errors of the protocol: JSON-RPC's own, and what a hub or a device can refuse.
 INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32600, -32601, -32602, -32603
-UNKNOWN_DEVICE, REVOKED, NO_COMMON_PROTOCOL, PAIRING_REFUSED, PAIRING_EXPIRED = 1001, 1002, 1003, 1004, 1005
+UNKNOWN_DEVICE, REVOKED, NO_COMMON_PROTOCOL = 1001, 1002, 1003
+PAIRING_REFUSED, PAIRING_EXPIRED, NOT_PAIRING = 1004, 1005, 1006
 NOT_ALLOWED, NO_SUCH_JOB, BUSY = 2001, 2002, 2003
 
 
@@ -552,14 +579,12 @@ class JobStore:
 
     def _folders(self) -> List[Tuple[float, Path]]:
         """The newest first."""
-        found = []
         try:
-            for folder in self.folder.iterdir():
-                if folder.is_dir() and _JOB_ID.fullmatch(folder.name):
-                    found.append((float(read_json(folder / "job.json").get("created") or _modified(folder)), folder))
+            folders = [path for path in self.folder.iterdir() if path.is_dir() and _JOB_ID.fullmatch(path.name)]
         except OSError:
-            pass
-        return sorted(found, key=lambda item: item[0], reverse=True)
+            return []
+        dated = [(float(read_json(path / "job.json").get("created") or _modified(path)), path) for path in folders]
+        return sorted(dated, key=lambda item: item[0], reverse=True)
 
     def list(self) -> List[Dict[str, Any]]:
         result = []
@@ -802,7 +827,8 @@ def _supervise(folder: Path) -> None:
     except (OSError, ValueError) as exc:
         _write_end(folder, "failed", None, "the command could not start: %s" % exc)
         return
-    write_private(folder / "started.json", json.dumps({"pid": process.pid, "supervisor": os.getpid(), "at": time.time()}))
+    write_private(folder / "started.json", json.dumps({
+        "pid": process.pid, "supervisor": os.getpid(), "at": time.time()}))
     assert process.stdout is not None
     pump = threading.Thread(target=output.pump, args=(process.stdout.fileno(),), daemon=True)
     pump.start()
@@ -843,13 +869,1149 @@ def _supervise(folder: Path) -> None:
 
 
 # ==========================================================================================================
+# This machine
+# ==========================================================================================================
+def is_ish() -> bool:
+    """iSH: a Linux in an iPhone or iPad app. iOS lets it send no broadcasts and pauses it in the background."""
+    return "-ish" in platform.release().lower() or os.path.isdir("/proc/ish")
+
+
+def _user() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:  # some Android builds have no login name
+        return ""
+
+
+def _system() -> Tuple[str, str]:
+    """The family of the operating system, and its name as people say it."""
+    name = platform.system()
+    if is_ish():
+        return "iOS (iSH)", "iOS (iSH)"
+    if "ANDROID_ROOT" in os.environ or "com.termux" in sys.prefix:
+        return "Android", "Android"
+    if sys.platform == "win32":
+        return "Windows", "Windows %s" % ("11" if sys.getwindowsversion().build >= 22000 else platform.release())
+    if name == "Darwin":
+        return "macOS", "macOS " + platform.mac_ver()[0]
+    try:
+        release = Path("/etc/os-release").read_text(encoding="utf-8")
+        pretty = re.search(r'^PRETTY_NAME="?([^"\n]+)', release, re.MULTILINE)
+    except (OSError, ValueError):
+        pretty = None
+    return name or "unknown", pretty.group(1) if pretty else "%s %s" % (name, platform.release())
+
+
+def machine_info(name: str = "") -> Dict[str, str]:
+    family, system = _system()
+    host = socket.gethostname()
+    encoding = "utf-8"
+    if sys.platform == "win32":  # what programs write that do not know UTF-8: the console's code page
+        encoding = "cp%d" % ctypes.windll.kernel32.GetOEMCP()
+    return {"name": name or host, "hostname": host, "os": family, "system": system, "user": _user(),
+            "home": str(Path.home()), "shell": Path(shell()).stem.lower(), "encoding": encoding, "program": VERSION,
+            "python": platform.python_version()}
+
+
+@dataclass
+class Limits:
+    """What the owner of this machine allows. Kept apart from the pairing, so that pairing again does not
+    quietly allow what was refused before."""
+    no_run: bool = False
+    max_timeout: int = 0
+
+    @classmethod
+    def load(cls, path: Path) -> "Limits":
+        data = read_json(path)
+        limit = data.get("max_timeout")
+        return cls(bool(data.get("no_run")), limit if isinstance(limit, int) and limit > 0 else 0)
+
+    def save(self, path: Path) -> None:
+        write_private(path, json.dumps(asdict(self), indent=2))
+
+
+Number = TypeVar("Number", int, float)
+
+
+def _number(params: Dict[str, Any], name: str, default: Number, least: float, most: float) -> Number:
+    value = params.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value < least:
+        raise RpcError(INVALID_PARAMS, "%s is a number, not less than %d" % (name, least))
+    return type(default)(min(value, most))
+
+
+class Machine:
+    """What a hub can ask of this machine."""
+
+    def __init__(self, folder: Path, limits: Limits, name: str = "", say: Callable[[str], None] = print):
+        self.folder, self.limits, self.name, self.say = folder, limits, name, say
+        self.jobs = JobStore(folder / "jobs", limits.max_timeout)
+        self._journal = threading.Lock()
+
+    def introduction(self) -> Dict[str, Any]:
+        return {"protocols": list(PROTOCOLS), "machine": machine_info(self.name),
+                "allows": [] if self.limits.no_run else ["run"], "max_timeout": self.limits.max_timeout}
+
+    def answer(self, method: str, params: Dict[str, Any], gone: threading.Event) -> Dict[str, Any]:
+        if method == "ping":
+            return {}
+        if method == "job/start":
+            return self._start(params)
+        if method == "job/read":
+            until = params.get("until", "output")
+            if until not in ("output", "end"):
+                raise RpcError(INVALID_PARAMS, 'until is "output" or "end"')
+            offset = _number(params, "offset", 0, -(1 << 50), 1 << 50)
+            limit, wait = _number(params, "limit", 65536, 0, MAX_READ), _number(params, "wait", 0.0, 0, MAX_WAIT)
+            result = self.jobs.read(params.get("id"), offset, limit, wait, until, gone)
+            result["data"] = base64.b64encode(result["data"]).decode("ascii")
+            return result
+        if method == "job/stop":
+            self.log("stop", str(params.get("id")))
+            return self.jobs.stop(params.get("id"))
+        if method == "job/list":
+            return {"jobs": self.jobs.list()}
+        raise RpcError(METHOD_NOT_FOUND, "this program does not know %s" % method)
+
+    def _start(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        command, cwd = params.get("command"), params.get("cwd", "")
+        if self.limits.no_run:
+            self.log("refused", str(command))
+            raise RpcError(NOT_ALLOWED, "the owner of this machine does not let it run commands (--no-run)")
+        if not isinstance(cwd, str):
+            raise RpcError(INVALID_PARAMS, "cwd is the path of a folder")
+        stop_after = _number(params, "stop_after", float(STOP_AFTER), 0, 1e9)
+        result = self.jobs.start(params.get("id"), command, cwd, stop_after)
+        if result["new"]:
+            self.log("run", "%s  %s" % (params["id"], command))
+        return result
+
+    def log(self, action: str, detail: str) -> None:
+        self.say("%s  %-7s  %s" % (time.strftime("%H:%M:%S"), action, clean(detail, 300)))
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = json.dumps({"at": now, "action": action, "detail": detail}, ensure_ascii=False)
+        path = self.folder / "journal.log"
+        with self._journal:
+            try:
+                if path.exists() and path.stat().st_size > 1024 * 1024:
+                    os.replace(str(path), str(path) + ".1")
+                handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(handle, "a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(line + "\n")
+            except OSError:
+                pass
+
+
+# ==========================================================================================================
+# The connection
+# ==========================================================================================================
+class PinError(ConnectionError):
+    """Another program answers in the place of the paired computer: it has another certificate."""
+
+
+class Connection:
+    """TLS to a hub over any stream socket, one JSON object a line. One thread reads, any may write.
+
+    The TLS state lives in memory and is touched under a lock; the socket is waited on outside it. Reading
+    and writing one SSLSocket from two threads is not promised by OpenSSL and has hung in released versions
+    of Python, and RFCOMM sockets cannot be wrapped everywhere."""
+
+    def __init__(self, raw: socket.socket, place: str, timeout: float = 15.0):
+        self.place, self._raw = place, raw
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE  # the pin or the six digits are the check here, not an authority
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._in, self._out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self._tls = context.wrap_bio(self._in, self._out)
+        self._state, self._wire = threading.Lock(), threading.Lock()
+        self._buffer, self._searched = bytearray(), 0
+        self._number = 0
+        try:
+            raw.settimeout(timeout)
+            while True:
+                try:
+                    self._tls.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    self._flush()
+                    if not self._fill():
+                        raise ConnectionError("%s closed the connection" % place) from None
+            self._flush()
+        except BaseException:
+            raw.close()
+            raise
+        self.fingerprint = hashlib.sha256(self._tls.getpeercert(binary_form=True) or b"").digest()
+
+    def _flush(self, data: bytes = b"") -> None:
+        # What TLS has made is taken out only under the lock of the wire: records must leave in their order.
+        with self._wire:
+            with self._state:
+                if data:
+                    self._tls.write(data)
+                out = self._out.read()
+            if out:
+                self._raw.sendall(out)
+
+    def _fill(self) -> bool:
+        data = self._raw.recv(65536)
+        with self._state:
+            if data:
+                self._in.write(data)
+            else:
+                self._in.write_eof()
+        return bool(data)
+
+    def _more(self) -> bytes:
+        while True:
+            with self._state:
+                try:
+                    data: Optional[bytes] = self._tls.read(65536)
+                except ssl.SSLWantReadError:
+                    data = None
+                except ssl.SSLError:
+                    data = b""
+                answers = self._out.pending
+            if answers:
+                self._flush()
+            if data is not None:
+                return data
+            self._fill()
+
+    def send(self, message: Dict[str, Any]) -> None:
+        self._flush(encode(message))
+
+    def receive(self, wait: float) -> Dict[str, Any]:
+        """The next message. ConnectionError when there will be none: closed, silent for too long, or
+        something that is not the protocol."""
+        try:
+            self._raw.settimeout(wait)
+            while True:
+                end = self._buffer.find(b"\n", self._searched)
+                if end >= 0:
+                    line = bytes(self._buffer[:end + 1])
+                    del self._buffer[:end + 1]
+                    self._searched = 0
+                    return decode(line)
+                self._searched = len(self._buffer)
+                if self._searched > MAX_LINE:
+                    raise ValueError("too long")
+                data = self._more()
+                if not data:
+                    raise ConnectionError("%s closed the connection" % self.place)
+                self._buffer += data
+        except socket.timeout:
+            raise ConnectionError("%s was silent for %d s" % (self.place, wait)) from None
+        except ValueError as exc:
+            raise ConnectionError("%s sent something that is not the protocol (%s)" % (self.place, exc)) from None
+
+    def notify(self, method: str, **params: Any) -> None:
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def request(self, method: str, **params: Any) -> int:
+        self._number += 1
+        self.send({"jsonrpc": "2.0", "id": self._number, "method": method, "params": params})
+        return self._number
+
+    def result(self, message: Dict[str, Any], number: int) -> Dict[str, Any]:
+        """What a message gives as the answer to our request; RpcError when the hub refused it."""
+        error, result = message.get("error"), message.get("result")
+        if message.get("id") != number or "method" in message or not isinstance(result or error or {}, dict):
+            raise ConnectionError("%s sent something else than an answer" % self.place)
+        if isinstance(error, dict):
+            code, message_text = error.get("code"), clean(error.get("message"), 300)
+            raise RpcError(code if isinstance(code, int) else INTERNAL_ERROR, message_text or "refused")
+        return result or {}
+
+    def ask(self, method: str, wait: float = ANSWER_SECONDS, **params: Any) -> Dict[str, Any]:
+        """Send a request and read its answer: for the beginning, while the hub asks nothing itself."""
+        number = self.request(method, **params)
+        return self.result(self.receive(wait), number)
+
+    def close(self) -> None:
+        try:
+            self._raw.shutdown(socket.SHUT_RDWR)  # wakes a thread that waits in recv()
+        except OSError:
+            pass
+        self._raw.close()
+
+    def __enter__(self) -> "Connection":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class Ear:
+    """The next message of a connection, heard while a person thinks. Nobody else reads meanwhile."""
+
+    def __init__(self, link: Connection, wait: float):
+        self.message: Dict[str, Any] = {}
+        self.error: Optional[OSError] = None
+        self._link, self._wait = link, wait
+        self._thread = threading.Thread(target=self._listen, daemon=True)
+        self._thread.start()
+
+    def _listen(self) -> None:
+        try:
+            self.message = self._link.receive(self._wait)
+        except OSError as exc:
+            self.error = exc
+
+    @property
+    def heard(self) -> bool:
+        return not self._thread.is_alive()
+
+    def wait(self) -> Dict[str, Any]:
+        self._thread.join()
+        if self.error is not None:
+            raise self.error
+        return self.message
+
+
+Place = Tuple[str, int]
+
+
+def read_place(text: str) -> Place:
+    """HOST, HOST:PORT, an IPv6 address, or [IPv6]:PORT."""
+    text = text.strip()
+    host, port = text, str(DEFAULT_PORT)
+    bracketed = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", text)
+    if bracketed:
+        host, port = bracketed.group(1), bracketed.group(2) or port
+    elif text.count(":") == 1:
+        host, port = text.split(":")
+    if not re.fullmatch(r"[A-Za-z0-9._:%-]+", host) or not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError("%r is not an address: write HOST or HOST:PORT" % text)
+    return host, int(port)
+
+
+def connect_first(places: Iterator[Place], pin: Optional[bytes]) -> Tuple[Connection, Place]:
+    """A connection to the first of the places that answers and has the right certificate, all tried at once:
+    a line can name six addresses of which one leads anywhere. Places may keep coming while others are tried."""
+    changed = threading.Condition()
+    winners: List[Tuple[Connection, Place]] = []
+    errors: List[Exception] = []
+    asked: Set[Place] = set()
+    running = [0]
+
+    def attempt(place: Place) -> None:
+        link: Optional[Connection] = None
+        try:
+            raw = socket.create_connection(place, timeout=CONNECT_SECONDS)
+            link = Connection(raw, "%s:%d" % place, CONNECT_SECONDS)
+            if pin is not None and not hmac.compare_digest(link.fingerprint, pin):
+                raise PinError("%s:%d has another certificate: it is not the computer this machine means" % place)
+        except (OSError, ValueError) as exc:  # ValueError: a host name that cannot be written in DNS
+            if link is not None:
+                link.close()
+                link = None
+            errors.append(exc)
+        with changed:
+            running[0] -= 1
+            if link is not None and winners:
+                link.close()
+            elif link is not None:
+                winners.append((link, place))
+            changed.notify()
+
+    for place in places:
+        with changed:
+            if winners:
+                break
+            if place in asked:
+                continue
+            asked.add(place)
+            running[0] += 1
+        threading.Thread(target=attempt, args=(place,), daemon=True).start()
+    with changed:
+        changed.wait_for(lambda: bool(winners) or not running[0])
+        if winners:
+            return winners[0]
+    for error in errors:
+        if isinstance(error, PinError):
+            raise error
+    raise ConnectionError("; ".join("%s" % error for error in errors[-3:]) or "nothing answered")
+
+
+# Asking the network --------------------------------------------------------------------------------------
+def own_addresses() -> List[Tuple[str, str]]:
+    """This machine's addresses on its networks, each with its broadcast address where that is known."""
+    found: List[Tuple[str, str]] = []
+    if sys.platform != "win32":
+        try:
+            found = _interface_addresses()
+        except Exception:  # no ctypes, or an Android that does not let a program ask
+            found = []
+    if not found:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(("10.255.255.255", 1))  # sends nothing: only the route is looked up
+                found.append((probe.getsockname()[0], ""))
+        except OSError:
+            pass
+        try:
+            found += [(str(row[4][0]).split("%")[0], "") for row in socket.getaddrinfo(socket.gethostname(), None)]
+        except OSError:
+            pass
+    result: Dict[str, str] = {}
+    for address, broadcast in found:
+        parsed = ipaddress.ip_address(address)
+        if not parsed.is_loopback and not parsed.is_link_local and not parsed.is_unspecified:
+            result.setdefault(address, broadcast)
+    return list(result.items())
+
+
+def _interface_addresses() -> List[Tuple[str, str]]:
+    import ctypes as c
+
+    class Interface(c.Structure):
+        pass
+    Interface._fields_ = [("next", c.POINTER(Interface)), ("name", c.c_char_p), ("flags", c.c_uint),
+                          ("address", c.c_void_p), ("mask", c.c_void_p), ("broadcast", c.c_void_p),
+                          ("data", c.c_void_p)]
+
+    def read(pointer: Optional[int]) -> str:
+        if not pointer:
+            return ""
+        start = c.string_at(pointer, 2)
+        family = start[1] if sys.platform == "darwin" or "bsd" in sys.platform else int.from_bytes(start, "little")
+        if family == socket.AF_INET:
+            return socket.inet_ntop(socket.AF_INET, c.string_at(pointer + 4, 4))
+        if family == socket.AF_INET6:
+            return socket.inet_ntop(socket.AF_INET6, c.string_at(pointer + 8, 16))
+        return ""
+    library = c.CDLL(None, use_errno=True)
+    first = c.POINTER(Interface)()
+    if library.getifaddrs(c.byref(first)) != 0:
+        raise OSError(c.get_errno(), "getifaddrs")
+    found, item = [], first
+    try:
+        while item:
+            row = item.contents
+            address = read(row.address)
+            if address and row.flags & 1:  # IFF_UP
+                broadcast = read(row.broadcast) if row.flags & 2 and ":" not in address else ""  # IFF_BROADCAST
+                found.append((address, broadcast))
+            item = row.next
+    finally:
+        library.freeifaddrs(first)
+    return found
+
+
+class Shout:
+    """A question to the computers around and their answers. It goes from each of this machine's addresses as
+    a broadcast and as a multicast, and to the places named; with everywhere=False only to those."""
+
+    def __init__(self, places: List[Place], port: int, everywhere: bool = True):
+        self.places, self.port, self.everywhere = places, port, everywhere
+
+    def _open(self) -> List[Tuple[socket.socket, List[Place]]]:
+        opened: List[Tuple[socket.socket, List[Place]]] = []
+        for host, port in self.places:
+            try:
+                family, kind, protocol, _, target = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)[0]
+                udp = socket.socket(family, kind, protocol)
+                udp.connect(target)  # bound to the one address that leads there, and deaf to others
+                opened.append((udp, []))
+            except (OSError, ValueError):
+                continue
+        for address, broadcast in own_addresses() if self.everywhere else []:
+            if ":" in address:
+                continue
+            targets = {"255.255.255.255", broadcast or address.rpartition(".")[0] + ".255", MULTICAST}
+            try:
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+                udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(address))
+                udp.bind((address, 0))
+                opened.append((udp, [(target, self.port) for target in sorted(targets)]))
+            except OSError:
+                continue
+        return opened
+
+    @staticmethod
+    def _send(opened: List[Tuple[socket.socket, List[Place]]], data: bytes) -> None:
+        for udp, targets in opened:
+            try:
+                if not targets:
+                    udp.send(data)
+            except OSError:
+                pass
+            for target in targets:
+                try:
+                    udp.sendto(data, target)
+                except OSError:
+                    pass  # this network does not take it
+
+    def ask(self, message: Dict[str, Any], wait: float, stop: Optional[threading.Event] = None
+            ) -> Iterator[Tuple[Dict[str, Any], str]]:
+        data = encode(dict(message, mp=1))
+        opened = self._open()
+        end, turn = time.monotonic() + wait, 0.0
+        try:
+            while time.monotonic() < end and not (stop is not None and stop.is_set()):
+                if time.monotonic() >= turn:
+                    turn = time.monotonic() + ASK_EVERY
+                    self._send(opened, data)
+                pause = min(0.2, max(0.0, end - time.monotonic()))
+                if not opened:
+                    time.sleep(pause)
+                    continue
+                for udp in select.select([udp for udp, _ in opened], [], [], pause)[0]:
+                    try:
+                        answer, source = udp.recvfrom(4096)
+                        value = decode(answer)
+                    except (OSError, ValueError):  # Windows tells of a closed port this way
+                        continue
+                    if value.get("mp") == 1:
+                        yield value, str(source[0])
+        finally:
+            for udp, _ in opened:
+                udp.close()
+
+
+# Bluetooth -----------------------------------------------------------------------------------------------
+def bluetooth_available() -> bool:
+    """RFCOMM sockets: Python has them on Linux and Windows, not on macOS or in the apps of a phone."""
+    return hasattr(socket, "AF_BLUETOOTH") and hasattr(socket, "BTPROTO_RFCOMM") and not is_ish()
+
+
+def read_bluetooth(text: str) -> Tuple[str, int]:
+    match = re.fullmatch(r"((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})(?:@(\d{1,2}))?", text.strip())
+    channel = int(match.group(2) or BLUETOOTH_CHANNEL) if match else 0
+    if not match or not 1 <= channel <= 30:
+        raise ValueError("%r is not a Bluetooth address: write AA:BB:CC:DD:EE:FF or AA:BB:CC:DD:EE:FF@CHANNEL" % text)
+    return match.group(1).upper(), channel
+
+
+def bluetooth_connect(address: str, channel: int, timeout: float) -> socket.socket:
+    if sys.platform == "darwin" or not bluetooth_available():
+        raise ConnectionError("this Python has no Bluetooth (RFCOMM) sockets")
+    raw = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+    try:
+        raw.settimeout(timeout)
+        raw.connect((address, channel))
+    except BaseException:
+        raw.close()
+        raise
+    return raw
+
+
+# ==========================================================================================================
+# The person at this machine
+# ==========================================================================================================
+class Interrupted(Exception):
+    """The question no longer stands: its text says why."""
+
+
+def forget_typed() -> None:
+    """Drop what was typed before there was a question to answer."""
+    try:
+        if sys.platform == "win32":
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        else:
+            import termios
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:  # not a terminal that can do it
+        pass
+
+
+class Person:
+    def present(self) -> bool:
+        return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+
+    def say(self, text: str = "") -> None:
+        try:
+            print(text, flush=True)
+        except (OSError, ValueError):
+            pass  # no output (a service), or a console that cannot show the text
+
+    def ask(self, question: str, interrupted: Callable[[], str]) -> str:
+        """The line typed as an answer. Asks interrupted() meanwhile whether the question still stands."""
+        forget_typed()
+        sys.stdout.write(question)
+        sys.stdout.flush()
+        typed: List[bytes] = []
+        # os.read and not input(): a thread left waiting in input() makes Python crash at its exit.
+        reader = threading.Thread(target=lambda: typed.append(os.read(sys.stdin.fileno(), 1024)), daemon=True)
+        reader.start()
+        while reader.is_alive():
+            why = interrupted()
+            if why:
+                self.say()
+                raise Interrupted(why)
+            reader.join(0.1)
+        return typed[0].decode("utf-8", "replace").strip() if typed else ""
+
+
+# ==========================================================================================================
+# The device
+# ==========================================================================================================
+class PairError(Exception):
+    """This machine was not paired: the text says why and what to do."""
+
+
+@dataclass
+class Pairing:
+    """What a machine keeps of its hub. The fingerprint tells it that it talks to that hub; the secret tells
+    the hub that it is this machine."""
+    fingerprint: bytes
+    addresses: List[str]
+    port: int
+    device_id: str
+    secret: str
+    hub_name: str = ""
+    bluetooth: str = ""
+
+    @classmethod
+    def load(cls, path: Path) -> Optional["Pairing"]:
+        data = read_json(path)
+        try:
+            found = cls(bytes.fromhex(data["fingerprint"]), [str(address) for address in data["addresses"]],
+                        int(data["port"]), str(data["device_id"]), str(data["secret"]), str(data.get("hub_name") or ""),
+                        str(data.get("bluetooth") or ""))
+        except (KeyError, TypeError, ValueError):
+            return None
+        return found if len(found.fingerprint) == 32 and found.device_id and found.secret else None
+
+    def save(self, path: Path) -> None:
+        fields = dict(asdict(self), fingerprint=self.fingerprint.hex())
+        write_private(path, json.dumps(fields, indent=2, ensure_ascii=False))
+
+    @property
+    def name(self) -> str:
+        return self.hub_name or "the hub"
+
+
+@dataclass
+class Offer:
+    """A computer that says it adds machines. Nothing of this is trusted: the six digits are."""
+    name: str
+    addresses: List[str]
+    port: int
+    tag: str
+
+
+class Device:
+    """This machine towards its hub: pairing, and staying connected."""
+
+    def __init__(self, person: Optional[Person] = None, hub: str = "", name: str = "", bluetooth: str = ""):
+        self.person = person or Person()
+        self.hub, self.name, self.bluetooth = hub, name, bluetooth
+        self.folder = make_private(state_folder() / "device")
+        self.pairing = Pairing.load(self.folder / "pairing.json")
+        self.limits = Limits.load(self.folder / "limits.json")
+        self.machine = Machine(self.folder, self.limits, name, self.person.say)
+        self.stopping = threading.Event()
+        self._link: Optional[Connection] = None
+
+    def stop(self) -> None:
+        self.stopping.set()
+        link = self._link
+        if link is not None:
+            link.close()
+
+    def forget(self) -> None:
+        self.pairing = None
+        try:
+            (self.folder / "pairing.json").unlink()
+        except FileNotFoundError:
+            pass
+
+    # Pairing ---------------------------------------------------------------------------------------------
+    def _enroll(self, result: Dict[str, Any], link: Connection, port: int, addresses: List[str], name: str) -> None:
+        device_id, secret, hub = result.get("id"), result.get("secret"), result.get("hub")
+        if not isinstance(device_id, str) or not isinstance(secret, str) or not device_id or not secret:
+            raise PairError("the other computer said yes but sent no credentials")
+        if isinstance(hub, dict) and hub.get("name"):
+            name = clean(hub["name"], 40)
+        self.pairing = Pairing(link.fingerprint, addresses, port, device_id, secret, name, self.bluetooth)
+        self.pairing.save(self.folder / "pairing.json")
+        self.person.say("Paired with %s. From now on it can run commands here as %s."
+                        % (self.pairing.name, _user() or "this user"))
+
+    def pair_by_digits(self) -> None:
+        """Both people compare six digits, and both say yes. Without the question on this side any program on
+        the network could answer in the hub's place, say yes to itself and get a command line here."""
+        if not self.person.present():
+            raise PairError("there is no terminal to ask in, and the six digits need a yes from a person here. Pair "
+                            "by a line instead: run `%s pair --line` on the other computer and start this program "
+                            "with what it shows" % HUB_PROGRAM)
+        link, offer = self._reach_a_hub()
+        with link:
+            nonce = os.urandom(16)
+            try:
+                first = link.ask("pair/request", commit=commitment(nonce), **self.machine.introduction())
+                name, hub_nonce = self._read_offer(first, offer)
+                if {"id", "secret"} & set(link.ask("pair/reveal", nonce=nonce.hex())):
+                    raise PairError(self._too_early(name))
+                ear = Ear(link, CONFIRM_SECONDS)
+                if not self._confirmed(ear, name, check_digits(link.fingerprint, nonce, hub_nonce)):
+                    link.notify("pair/refuse")
+                    raise PairError("the answer here was no")
+                self.person.say("Waiting for the yes on %s." % name)
+                number = link.request("pair/confirm")
+                message = ear.wait()
+                if message.get("method") == "pair/refused":
+                    raise PairError(self._refusal(message, name))
+                result = link.result(message, number)
+            except RpcError as exc:
+                raise PairError("the other computer refused: %s" % exc) from None
+            except OSError as exc:
+                raise PairError("%s" % exc) from None
+            self._enroll(result, link, offer.port, offer.addresses, name)
+
+    @staticmethod
+    def _too_early(name: str) -> str:
+        return ("%s sent credentials before anybody here said yes. A hub never does that, so the connection was "
+                "closed and nothing was kept" % name)
+
+    @staticmethod
+    def _read_offer(answer: Dict[str, Any], offer: Offer) -> Tuple[str, bytes]:
+        try:
+            nonce = bytes.fromhex(answer["nonce"])
+        except (KeyError, TypeError, ValueError):
+            nonce = b""
+        if len(nonce) != 16:
+            raise PairError("the other computer sent a wrong number: it is not a hub this program understands")
+        hub = answer.get("hub")
+        return clean(hub.get("name") if isinstance(hub, dict) else "", 40) or offer.name or "the other computer", nonce
+
+    @staticmethod
+    def _refusal(message: Dict[str, Any], name: str) -> str:
+        params = message.get("params")
+        return clean(params.get("message") if isinstance(params, dict) else "", 200) or "%s refused this machine" % name
+
+    def _confirmed(self, ear: Ear, name: str, digits: str) -> bool:
+        say = self.person.say
+        say()
+        say("    %s" % digits)
+        say()
+        say("%s should now show a request from this machine (%s) with the same six digits."
+            % (name, self.name or socket.gethostname()))
+        say("Answer y only if it does. No request there, or other digits, means that some other program on this "
+            "network answered in its place: then answer n.")
+
+        def interrupted() -> str:
+            # Until the answer here, the hub has only one thing to say: that its person refused.
+            if not ear.heard:
+                return ""
+            if ear.error is not None:
+                return "%s" % ear.error
+            refused = ear.message.get("method") == "pair/refused"
+            return self._refusal(ear.message, name) if refused else self._too_early(name)
+        try:
+            answer = self.person.ask("Does %s show %s? [y/N] " % (name, digits), interrupted)
+        except Interrupted as exc:
+            raise PairError("%s" % exc) from None
+        if interrupted():  # in the same moment as the answer
+            raise PairError(interrupted())
+        return answer.lower() in ("y", "yes")
+
+    def _reach_a_hub(self) -> Tuple[Connection, Offer]:
+        say = self.person.say
+        if self.bluetooth:
+            address, channel = read_bluetooth(self.bluetooth)
+            try:
+                return self._open_bluetooth(address, channel), Offer("", [], DEFAULT_PORT, "")
+            except OSError as exc:
+                raise PairError("%s" % exc) from None
+        say("Looking for a computer that adds machines. On that computer run:  %s pair" % HUB_PROGRAM)
+        if is_ish() and not self.hub:
+            say("iOS lets iSH send no broadcasts. If nothing is found, start this program again with --hub and the "
+                "address which that command shows.")
+        end, said = time.monotonic() + SEARCH_SECONDS, ""
+        while True:
+            offer = self._choose(end)
+            try:
+                link, (address, _) = connect_first(iter([(address, offer.port) for address in offer.addresses]), None)
+            except OSError as exc:
+                if "%s" % exc != said:
+                    said = "%s" % exc
+                    say("Not reachable yet: %s" % said)
+                if time.monotonic() > end or self.stopping.wait(3.0):
+                    raise PairError("the computer could not be reached (%s). Run `%s pair` on it"
+                                    % (said, HUB_PROGRAM)) from None
+                continue
+            if offer.tag and hub_tag(link.fingerprint) != offer.tag:
+                link.close()
+                raise PairError("%s has another certificate than the one it announced" % link.place)
+            offer.addresses = [address] + [other for other in offer.addresses if other != address]
+            return link, offer
+
+    def _offers(self, wait: float) -> Iterator[Offer]:
+        for answer, address in Shout([], DEFAULT_PORT).ask({"type": "find"}, wait, self.stopping):
+            tag, port = answer.get("tag"), answer.get("port")
+            if answer.get("type") == "hub" and isinstance(tag, str) and isinstance(port, int) and 0 < port < 65536:
+                yield Offer(clean(answer.get("name"), 40) or address, [address], port, tag)
+
+    def _choose(self, end: float) -> Offer:
+        if self.hub:
+            host, port = read_place(self.hub)
+            return Offer("", [host], port, "")
+        first = next(self._offers(max(0.0, end - time.monotonic())), None)
+        if first is None:
+            raise PairError("no computer on this network adds machines now. Run `%s pair` on it, or start this program "
+                            "with --hub and its address" % HUB_PROGRAM)
+        found = {first.tag: first}
+        for offer in self._offers(SETTLE_SECONDS):
+            known = found.setdefault(offer.tag, offer)
+            known.addresses += [address for address in offer.addresses if address not in known.addresses]
+        offers = list(found.values())
+        if len(offers) == 1:
+            self.person.say("Found %s (%s)." % (offers[0].name, ", ".join(offers[0].addresses)))
+            return offers[0]
+        self.person.say("Several computers here add machines:")
+        for number, offer in enumerate(offers, 1):
+            self.person.say("  %d. %s (%s)" % (number, offer.name, ", ".join(offer.addresses)))
+        chosen = self.person.ask("Which one? [1-%d, Enter for none] " % len(offers), lambda: "")
+        if chosen not in [str(number) for number in range(1, len(offers) + 1)]:
+            raise PairError("no computer was chosen")
+        return offers[int(chosen) - 1]
+
+    def _prove(self, link: Connection, method: str, key: bytes, wait: float, **more: Any) -> Dict[str, Any]:
+        nonce = os.urandom(16)
+        try:
+            return link.ask(method, wait, nonce=nonce.hex(), proof=proof(key, "device", link.fingerprint, nonce).hex(),
+                            **more, **self.machine.introduction())
+        except RpcError as exc:
+            raise PairError("the other computer refused: %s" % exc) from None
+
+    def pair_by_line(self, text: str) -> None:
+        """The line proves both sides by itself: the hub by its fingerprint, this machine by the key."""
+        line = read_line(text)
+        places = [(address, line.port) for address in line.addresses]
+        if self.hub:
+            places.insert(0, read_place(self.hub))
+        try:
+            link, (address, port) = connect_first(iter(places), line.fingerprint)
+            with link:
+                result = self._prove(link, "pair/line", line.key, ANSWER_SECONDS)
+                addresses = [address] + [other for other in line.addresses if other != address]
+                self._enroll(result, link, port, addresses, "")
+        except OSError as exc:
+            late = ""
+            if line.until < time.time():
+                late = ". The line was good until %s" % time.strftime("%H:%M", time.localtime(line.until))
+            raise PairError("the other computer could not be reached: %s%s" % (exc, late)) from None
+
+    def pair_by_code(self) -> None:
+        """This machine shows a code. Whoever answers proves that it was given the code, so there is nothing to
+        ask here: a stranger cannot make that proof."""
+        key = os.urandom(16)
+        code, tag = make_code(key), code_tag(key)
+        say = self.person.say
+        say("To add this machine, type this code on the other computer (`%s pair --code CODE`) or give the agent "
+            "there a screenshot of it:" % HUB_PROGRAM)
+        say()
+        say("    %s" % code)
+        say()
+        say("It is good for %d minutes and for one computer." % round(CODE_SECONDS / 60))
+        file = self._write_code(code)
+        if file is not None:
+            say("It is also in the file %s" % file)
+        places = [read_place(self.hub)] if self.hub else []
+        shout = Shout(places, DEFAULT_PORT, everywhere=not places)
+        try:
+            for invite, address in shout.ask({"type": "announce", "tag": tag}, CODE_SECONDS, self.stopping):
+                invited = self._read_invite(invite, key, tag)
+                if invited is None:
+                    continue
+                port, fingerprint = invited
+                try:
+                    link, _ = connect_first(iter([(address, port)]), fingerprint)
+                    say("The other computer has the code. Waiting for the yes there.")
+                    with link:
+                        result = self._prove(link, "pair/code", key, CONFIRM_SECONDS, tag=tag)
+                        self._enroll(result, link, port, [address], "")
+                    return
+                except OSError as exc:
+                    say("The computer at %s:%d could not be reached: %s" % (address, port, exc))
+            raise PairError("stopped" if self.stopping.is_set() else "the code has expired: start again for a new one")
+        finally:
+            if file is not None:
+                try:
+                    file.unlink()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _read_invite(invite: Dict[str, Any], key: bytes, tag: str) -> Optional[Tuple[int, bytes]]:
+        try:
+            fingerprint, given = bytes.fromhex(invite["fingerprint"]), bytes.fromhex(invite["proof"])
+            port = int(invite["port"])
+            expected = proof(key, "invite", fingerprint, port.to_bytes(2, "big"))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        # Only a computer that was given the code can make this proof: any other invite is dropped.
+        if invite.get("type") != "invite" or invite.get("tag") != tag or not hmac.compare_digest(given, expected):
+            return None
+        return port, fingerprint
+
+    def _write_code(self, code: str) -> Optional[Path]:
+        text = ("%s\n\nThis code adds the machine %s to %s on another computer. It is good for %d minutes.\n"
+                % (code, self.name or socket.gethostname(), HUB_PROGRAM, round(CODE_SECONDS / 60)))
+        for folder in (Path.cwd(), self.folder):
+            try:
+                write_private(folder / CODE_FILE, text)
+                return folder / CODE_FILE
+            except OSError:
+                continue
+        return None
+
+    # Work ------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _open_bluetooth(address: str, channel: int) -> Connection:
+        try:
+            return Connection(bluetooth_connect(address, channel, 2 * CONNECT_SECONDS), "Bluetooth %s" % address, 30.0)
+        except OSError as exc:
+            raise ConnectionError(
+                "Bluetooth to %s failed: %s. The two computers must be paired in the system's own Bluetooth settings "
+                "and be near each other, and Bluetooth must be switched on in the hub" % (address, exc)) from None
+
+    def _dial(self, pairing: Pairing) -> Connection:
+        """The hub this machine is paired with, wherever it is by now."""
+        if pairing.bluetooth:
+            link = self._open_bluetooth(*read_bluetooth(pairing.bluetooth))
+            if not hmac.compare_digest(link.fingerprint, pairing.fingerprint):
+                link.close()
+                raise PinError("%s has another certificate: it is not %s" % (link.place, pairing.name))
+            return link
+        known = [read_place(self.hub)] if self.hub else []
+        known += [(address, pairing.port) for address in pairing.addresses]
+
+        def places() -> Iterator[Place]:
+            yield from known
+            nonce = os.urandom(16)
+            question = {"type": "seek", "nonce": nonce.hex(), "tag": seek_tag(pairing.fingerprint, nonce)}
+            for answer, address in Shout(known, pairing.port).ask(question, SEEK_SECONDS, self.stopping):
+                port = answer.get("port")
+                if answer.get("type") == "here" and isinstance(port, int) and 0 < port < 65536:
+                    yield address, port
+        link, (address, port) = connect_first(places(), pairing.fingerprint)
+        addresses = ([address] + [other for other in pairing.addresses if other != address])[:8]
+        if (addresses, port) != (pairing.addresses, pairing.port):
+            pairing.addresses, pairing.port = addresses, port
+            pairing.save(self.folder / "pairing.json")
+        return link
+
+    def serve(self) -> int:
+        """Stay connected to the hub until stopped. Gives the exit code: 3 when the pairing has ended."""
+        if self.pairing is None:
+            raise PairError("this machine is not paired")
+        alone = FileLock(self.folder / "running.lock")
+        if not alone.acquire():
+            self.person.say("%s is already running on this machine." % PROGRAM)
+            return 1
+        try:
+            return self._serve(self.pairing)
+        finally:
+            alone.release()
+
+    def _serve(self, pairing: Pairing) -> int:
+        pause, said = RETRY_FIRST, ""
+        while not self.stopping.is_set():
+            problem = ""
+            try:
+                with self._dial(pairing) as link:
+                    self._link = link
+                    if self.stopping.is_set():
+                        break
+                    link.ask("hello", id=pairing.device_id, secret=pairing.secret, **self.machine.introduction())
+                    pause, said = RETRY_FIRST, ""
+                    self._greet(link, pairing)
+                    code = self._session(link, pairing)
+                    if code is not None:
+                        return code
+            except RpcError as exc:
+                if exc.code in (UNKNOWN_DEVICE, REVOKED):
+                    return self._ended(pairing, "%s" % exc)  # the pinned hub itself says so
+                problem = "%s" % exc
+                if exc.code == NO_COMMON_PROTOCOL:
+                    problem += ". Update this program: `uvx %s@latest`, or the file from %s" % (PROGRAM, RELEASE)
+            except OSError as exc:
+                problem = "%s" % exc
+            finally:
+                self._link = None
+            if self.stopping.is_set():
+                break
+            if problem and problem != said:
+                said = problem
+                self.person.say("%s  Not connected to %s: %s" % (time.strftime("%H:%M:%S"), pairing.name, problem))
+            self.stopping.wait(pause * random.uniform(0.8, 1.2))
+            pause = min(pause * 2, RETRY_MAX)
+        return 0
+
+    def _greet(self, link: Connection, pairing: Pairing) -> None:
+        self.person.say("%s  Connected to %s (%s). Ctrl+C ends this program."
+                        % (time.strftime("%H:%M:%S"), pairing.name, link.place))
+        if is_ish():
+            self.person.say("iOS pauses iSH while another app is in front: this machine goes offline then and comes "
+                            "back by itself.")
+
+    def _ended(self, pairing: Pairing, why: str) -> int:
+        self.machine.jobs.stop_all()
+        self.forget()
+        self.person.say("%s ended the pairing (%s). It is erased here too; to come back, pair again."
+                        % (pairing.name, why))
+        return 3
+
+    def _session(self, link: Connection, pairing: Pairing) -> Optional[int]:
+        """Answer the hub until the connection breaks (an exception) or the hub says goodbye (an exit code)."""
+        gone, slots = threading.Event(), threading.BoundedSemaphore(MAX_REQUESTS)
+
+        def answer(number: Any, method: str, params: Any) -> None:
+            reply: Dict[str, Any] = {"jsonrpc": "2.0", "id": number}
+            try:
+                if not isinstance(params, dict):
+                    raise RpcError(INVALID_REQUEST, "params is an object")
+                reply["result"] = self.machine.answer(method, params, gone)
+            except RpcError as exc:
+                reply["error"] = {"code": exc.code, "message": exc.message}
+            except Exception as exc:  # one bad request must not end the others
+                reply["error"] = {"code": INTERNAL_ERROR, "message": "%s: %s" % (type(exc).__name__, exc)}
+            try:
+                link.send(reply)
+            except (OSError, ValueError):
+                pass  # the connection went first: the hub asks again when this machine is back
+
+        def answer_and_free(number: Any, method: str, params: Any) -> None:
+            try:
+                answer(number, method, params)
+            finally:
+                slots.release()
+        try:
+            while True:
+                message = link.receive(IDLE)
+                method, number, params = message.get("method"), message.get("id"), message.get("params", {})
+                if method == "revoked":
+                    return self._ended(pairing, "this machine was removed there")
+                if method == "replaced":
+                    self.person.say("Another program connected to %s as this machine: its pairing was copied to "
+                                    "another computer. This program ends." % pairing.name)
+                    return 1
+                if not isinstance(method, str) or number is None:
+                    continue
+                if method == "ping":  # at once, however many requests are waiting
+                    answer(number, method, params)
+                elif slots.acquire(blocking=False):
+                    threading.Thread(target=answer_and_free, args=(number, method, params), daemon=True).start()
+                else:
+                    link.send({"jsonrpc": "2.0", "id": number,
+                               "error": {"code": BUSY, "message": "%d requests are waiting already" % MAX_REQUESTS}})
+        finally:
+            gone.set()
+
+
+# ==========================================================================================================
 # The command line
 # ==========================================================================================================
+def _describe(device: Device) -> str:
+    info, limits, pairing = machine_info(device.name), device.limits, device.pairing
+    lines = ["%s %s on %s (%s, %s)" % (PROGRAM, VERSION, info["name"], info["system"], info["user"])]
+    if pairing is None:
+        lines.append("This machine is not paired.")
+    else:
+        places = ["%s:%d" % (address, pairing.port) for address in pairing.addresses]
+        where = "Bluetooth " + pairing.bluetooth if pairing.bluetooth else ", ".join(places)
+        lines.append("Paired with %s (%s)." % (pairing.name, where))
+    allowed = "Commands run as %s." % (info["user"] or "this user")
+    lines.append("Commands are refused (--no-run)." if limits.no_run else allowed)
+    if limits.max_timeout:
+        lines.append("A command may run for at most %d s (--max-timeout)." % limits.max_timeout)
+    lines.append("Its files are in %s" % device.folder)
+    return "\n".join(lines)
+
+
+def _checked(read: Callable[[str], Any]) -> Callable[[str], str]:
+    def check(text: str) -> str:
+        try:
+            read(text)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("%s" % exc) from None
+        return text
+    return check
+
+
+def _seconds(text: str) -> int:
+    if not text.isdigit():
+        raise argparse.ArgumentTypeError("%r is not a number of seconds" % text)
+    return int(text)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM, description="Lets %s on another computer work on this machine. Without a command: connect, "
+                                  "or pair first when this machine is not paired yet." % HUB_PROGRAM)
+    parser.add_argument("--version", action="version", version="%s %s" % (PROGRAM, VERSION))
+    parser.add_argument("--hub", metavar="HOST[:PORT]", type=_checked(read_place),
+                        help="where the other computer is, when it is not found by itself (a VPN, iSH)")
+    parser.add_argument("--name", default="", help="what this machine calls itself")
+    parser.add_argument("--bluetooth", metavar="ADDRESS[@CHANNEL]", type=_checked(read_bluetooth),
+                        help="pair over Bluetooth, after the two computers were paired in the system's settings")
+    limits = parser.add_argument_group("limits", "kept until changed; the other computer cannot change them")
+    runs = limits.add_mutually_exclusive_group()
+    runs.add_argument("--no-run", dest="no_run", action="store_true", default=None, help="refuse every command")
+    runs.add_argument("--run", dest="no_run", action="store_false", default=None, help="run commands again")
+    limits.add_argument("--max-timeout", type=_seconds, metavar="SECONDS",
+                        help="the longest that one command may run; 0 for no limit")
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    commands.add_parser("pair", help="pair with the line the other computer shows").add_argument("line")
+    commands.add_parser("code", help="show a code to pair by")
+    commands.add_parser("status", help="what this machine is paired with and what it allows")
+    commands.add_parser("forget", help="erase the pairing")
+    return parser
+
+
+def _work(device: Device, args: argparse.Namespace) -> int:
+    try:
+        if args.command == "pair":
+            device.pair_by_line(args.line)
+        elif args.command == "code":
+            device.pair_by_code()
+        elif device.pairing is None:
+            device.pair_by_digits()
+        return device.serve()
+    except (PairError, ValueError) as exc:
+        device.person.say("Not paired: %s." % ("%s" % exc).rstrip("."))
+        return 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if arguments[:1] == ["_job"] and len(arguments) == 2:
         return supervise(Path(arguments[1]))
-    return 2
+    args = _parser().parse_args(arguments)
+    device = Device(hub=args.hub or "", name=args.name, bluetooth=args.bluetooth or "")
+    if args.no_run is not None or args.max_timeout is not None:
+        if args.no_run is not None:
+            device.limits.no_run = args.no_run
+        if args.max_timeout is not None:
+            device.limits.max_timeout = device.machine.jobs.max_timeout = args.max_timeout
+        device.limits.save(device.folder / "limits.json")
+    if args.command == "status":
+        print(_describe(device))
+        return 0
+    if args.command == "forget":
+        device.forget()
+        print("This machine is not paired any more. The other computer still lists it: remove it there too.")
+        return 0
+    # In a thread of its own: on Windows, Ctrl+C does not wake a program that waits for the network.
+    outcome: List[int] = []
+    worker = threading.Thread(target=lambda: outcome.append(_work(device, args)), daemon=True)
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(0.2)
+    except KeyboardInterrupt:
+        device.stop()
+        worker.join(2.0)
+        print("\nStopped. A job that was running goes on.")
+        return 0
+    return outcome[0] if outcome else 1
 
 
 if __name__ == "__main__":

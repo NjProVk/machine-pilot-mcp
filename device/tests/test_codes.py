@@ -1,7 +1,6 @@
 """What people and models carry between two machines: the pairing line, the code, the six digits."""
-import pytest
-
 import machine_pilot_device as device
+import pytest
 
 FINGERPRINT, KEY = bytes(range(32)), bytes(range(100, 116))
 

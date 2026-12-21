@@ -45,6 +45,7 @@ def programs(tmp_path):
     def make(name, *answers, **options):
         made.append(Program(tmp_path / name, name, *answers, **options))
         return made[-1]
+
     yield make
     for program in made:
         program.close()

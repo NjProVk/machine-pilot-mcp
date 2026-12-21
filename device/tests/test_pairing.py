@@ -1,4 +1,5 @@
 """Pairing: nobody becomes the paired computer without a yes given on this machine."""
+
 import socket
 import threading
 import time
@@ -165,6 +166,7 @@ class Network:
         def listen(_shout, message, wait, stop=None):
             self.sent.append(message)
             yield from ((dict(answer, mp=1), "127.0.0.1") for answer in answers)
+
         monkeypatch.setattr(device.Shout, "ask", listen)
 
 
@@ -208,8 +210,11 @@ def test_a_device_asks_the_network_until_somebody_adds_machines(monkeypatch, hub
 
 # The line -----------------------------------------------------------------------------------------------
 def line_for(hub, addresses=("127.0.0.1",), key=b"k" * 16, port=None, fingerprint=None):
-    return device.make_line(device.PairingLine(list(addresses), port or hub.port, fingerprint or hub.fingerprint, key,
-                                               int(time.time()) + 600))
+    return device.make_line(
+        device.PairingLine(
+            list(addresses), port or hub.port, fingerprint or hub.fingerprint, key, int(time.time()) + 600
+        )
+    )
 
 
 def test_a_line_pairs_without_a_question(hub):
@@ -261,8 +266,14 @@ def test_a_code_pairs_with_the_hub_that_knows_it(hub, stranger, tmp_path, monkey
 
     def invite(from_hub, with_key):
         fingerprint, port = from_hub.fingerprint, from_hub.port
-        return {"type": "invite", "tag": announced["tag"], "port": port, "fingerprint": fingerprint.hex(),
-                "proof": standin.proof(with_key, b"invite", fingerprint, port.to_bytes(2, "big")).hex()}
+        return {
+            "type": "invite",
+            "tag": announced["tag"],
+            "port": port,
+            "fingerprint": fingerprint.hex(),
+            "proof": standin.proof(with_key, b"invite", fingerprint, port.to_bytes(2, "big")).hex(),
+        }
+
     hub.tell(source, **invite(stranger, b"guess" * 4))  # does not know the code
     hub.tell(source, **dict(invite(hub, key), port=stranger.port))  # changed on the way
     hub.tell(source, type="invite")
@@ -303,6 +314,7 @@ def test_the_owners_limits_outlive_a_pairing(hub):
 
 def test_a_pairing_is_for_this_user_only(tmp_path):
     import os
+
     path = tmp_path / "pairing.json"
     device.Pairing(b"f" * 32, ["10.0.0.2"], 47900, "m1", "s", "DESK").save(path)
     assert device.Pairing.load(path) == device.Pairing(b"f" * 32, ["10.0.0.2"], 47900, "m1", "s", "DESK")
@@ -315,6 +327,7 @@ def test_a_pairing_is_for_this_user_only(tmp_path):
 def test_a_persons_answer_comes_from_the_terminal(monkeypatch):
     """The real Person reads the terminal beside watching the connection, and drops what was typed too early."""
     import os
+
     reading, writing = os.pipe()
 
     class Terminal:
@@ -323,6 +336,7 @@ def test_a_persons_answer_comes_from_the_terminal(monkeypatch):
 
         def isatty(self):
             return True
+
     monkeypatch.setattr(device.sys, "stdin", Terminal())
     monkeypatch.setattr(device, "forget_typed", lambda: None)
     person = device.Person()

@@ -47,8 +47,12 @@ def launch_hub(folder: Path) -> subprocess.Popen[bytes]:
     environment = dict(os.environ, **{device.HOME_VARIABLE: str(folder.parent)})
     with log.open("ab") as stream:
         options: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL, "stdout": stream, "stderr": stream, "cwd": str(Path.home()), "env": environment,
-        }  # fmt: skip
+            "stdin": subprocess.DEVNULL,
+            "stdout": stream,
+            "stderr": stream,
+            "cwd": str(Path.home()),
+            "env": environment,
+        }
         if sys.platform != "win32":
             return subprocess.Popen(argv, start_new_session=True, **options)
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -63,8 +67,15 @@ class HubClient:
     """One program's connection to the hub. A call survives the death of the hub: it is made again to the next
     one, and a command that has begun is found there by its token and not started again."""
 
-    def __init__(self, name: str, *, version: str = __version__, only: str = "", folder: Path | None = None,
-                 launch: Callable[[Path], subprocess.Popen[bytes] | None] = launch_hub):  # fmt: skip
+    def __init__(
+        self,
+        name: str,
+        *,
+        version: str = __version__,
+        only: str = "",
+        folder: Path | None = None,
+        launch: Callable[[Path], subprocess.Popen[bytes] | None] = launch_hub,
+    ):
         self.name, self.version, self.only = name, version, only
         self.folder = folder or device.state_folder() / "hub"
         self.patience = 20.0  # for a hub to be there

@@ -40,8 +40,12 @@ class Program:
 
     def _make(self):
         with home(self.home):
-            return device.Device(person=self.person, hub=f"127.0.0.1:{self.hub.config.port}" if self.hub else "",
-                                 name=self.name, bluetooth=self.bluetooth)
+            return device.Device(
+                person=self.person,
+                hub=f"127.0.0.1:{self.hub.config.port}" if self.hub else "",
+                name=self.name,
+                bluetooth=self.bluetooth,
+            )
 
     def pair(self, line):
         self.device.pair_by_line(line)

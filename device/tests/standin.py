@@ -1,5 +1,6 @@
 """A hub as docs/PROTOCOL.md describes it, moved step by step by a test. It is written from the document and
 not from the real hub, so the tests also show that the document is enough."""
+
 import hashlib
 import hmac
 import json
@@ -81,7 +82,7 @@ class StandInHub:
         self.context.load_cert_chain(path)
         with open(path, encoding="ascii") as stream:
             pem = stream.read()
-        pem = pem[pem.index("-----BEGIN CERT"):pem.index("-----END CERTIFICATE-----") + 25]
+        pem = pem[pem.index("-----BEGIN CERT") : pem.index("-----END CERTIFICATE-----") + 25]
         self.fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).digest()
         self.tcp, self.udp = free_port()
         self.tcp.listen(8)

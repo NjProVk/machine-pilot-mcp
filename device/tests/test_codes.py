@@ -1,4 +1,5 @@
 """What people and models carry between two machines: the pairing line, the code, the six digits."""
+
 import machine_pilot_device as device
 import pytest
 
@@ -6,8 +7,13 @@ FINGERPRINT, KEY = bytes(range(32)), bytes(range(100, 116))
 
 
 def line(**changes):
-    fields = {"addresses": ["192.168.1.10", "100.64.0.2"], "port": 47900, "fingerprint": FINGERPRINT, "key": KEY,
-              "until": 1_900_000_000}
+    fields = {
+        "addresses": ["192.168.1.10", "100.64.0.2"],
+        "port": 47900,
+        "fingerprint": FINGERPRINT,
+        "key": KEY,
+        "until": 1_900_000_000,
+    }
     fields.update(changes)
     return device.PairingLine(**fields)
 
@@ -42,7 +48,7 @@ def test_a_line_without_a_needed_record_is_refused(missing):
 def test_a_changed_or_shortened_line_is_noticed():
     text = device.make_line(line())
     place = len(text) // 2
-    changed = text[:place] + ("A" if text[place] != "A" else "B") + text[place + 1:]
+    changed = text[:place] + ("A" if text[place] != "A" else "B") + text[place + 1 :]
     for bad in (changed, text[:-3], text[:20], "mp1:", "hello", ""):
         with pytest.raises(ValueError, match="pairing line"):
             device.read_line(bad)
@@ -77,8 +83,12 @@ def test_the_digits_depend_on_the_certificate_and_both_numbers():
     digits = device.check_digits(FINGERPRINT, theirs, ours)
     assert len(digits) == 7 and digits[3] == " " and digits.replace(" ", "").isdigit()
     assert digits == device.check_digits(FINGERPRINT, theirs, ours)
-    others = {device.check_digits(b"x" * 32, theirs, ours), device.check_digits(FINGERPRINT, b"e" * 16, ours),
-              device.check_digits(FINGERPRINT, theirs, b"i" * 16), device.check_digits(FINGERPRINT, ours, theirs)}
+    others = {
+        device.check_digits(b"x" * 32, theirs, ours),
+        device.check_digits(FINGERPRINT, b"e" * 16, ours),
+        device.check_digits(FINGERPRINT, theirs, b"i" * 16),
+        device.check_digits(FINGERPRINT, ours, theirs),
+    }
     assert digits not in others and len(others) == 4
 
 

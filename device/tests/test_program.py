@@ -1,4 +1,5 @@
 """The program as a file people download: what it needs, what its commands say, what it finds out itself."""
+
 import ast
 import ipaddress
 import os
@@ -14,8 +15,16 @@ own_addresses = device.own_addresses  # the real one: conftest.py puts an empty 
 
 
 def command(*arguments, **options):
-    return subprocess.run([sys.executable, str(PROGRAM), *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, universal_newlines=True, timeout=60, encoding="utf-8", **options)
+    return subprocess.run(
+        [sys.executable, str(PROGRAM), *arguments],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+        timeout=60,
+        encoding="utf-8",
+        **options,
+    )
 
 
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="the list of standard modules came with Python 3.10")
@@ -42,8 +51,13 @@ def test_a_module_beside_the_file_is_not_imported(tmp_path):
     copy = tmp_path / PROGRAM.name
     copy.write_bytes(PROGRAM.read_bytes())
     (tmp_path / "json.py").write_text("raise SystemExit('the wrong json')")
-    done = subprocess.run([sys.executable, str(copy), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          universal_newlines=True, timeout=60)
+    done = subprocess.run(
+        [sys.executable, str(copy), "--version"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+        timeout=60,
+    )
     assert done.returncode == 0 and device.VERSION in done.stdout
 
 
@@ -75,16 +89,27 @@ def test_without_a_terminal_it_says_how_to_pair():
 def test_a_wrong_line_and_wrong_options_are_explained():
     done = command("pair", "mp1:nonsense")
     assert done.returncode == 1 and "pairing line" in done.stdout and "Traceback" not in done.stdout
-    for wrong in (("--hub", "a b", "status"), ("--hub", "host:99999", "status"), ("--max-timeout", "-1", "status"),
-                  ("--bluetooth", "nonsense", "status"), ("no-such-command",)):
+    for wrong in (
+        ("--hub", "a b", "status"),
+        ("--hub", "host:99999", "status"),
+        ("--max-timeout", "-1", "status"),
+        ("--bluetooth", "nonsense", "status"),
+        ("no-such-command",),
+    ):
         done = command(*wrong)
         assert done.returncode == 2 and "Traceback" not in done.stdout, done.stdout
 
 
-@pytest.mark.parametrize(("text", "place"), [
-    ("192.168.1.5", ("192.168.1.5", 47900)), ("192.168.1.5:1234", ("192.168.1.5", 1234)),
-    ("desk.local", ("desk.local", 47900)),
-    ("[2001:db8::7]:1234", ("2001:db8::7", 1234)), ("2001:db8::7", ("2001:db8::7", 47900))])
+@pytest.mark.parametrize(
+    ("text", "place"),
+    [
+        ("192.168.1.5", ("192.168.1.5", 47900)),
+        ("192.168.1.5:1234", ("192.168.1.5", 1234)),
+        ("desk.local", ("desk.local", 47900)),
+        ("[2001:db8::7]:1234", ("2001:db8::7", 1234)),
+        ("2001:db8::7", ("2001:db8::7", 47900)),
+    ],
+)
 def test_where_the_hub_is(text, place):
     assert device.read_place(text) == place
 

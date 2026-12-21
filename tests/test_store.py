@@ -12,15 +12,31 @@ def test_settings_have_defaults_and_can_be_changed(tmp_path):
     path = tmp_path / "config.json"
     config = store.Config.load(path)
     assert (config.port, config.listen, config.bluetooth) == (47900, "", False) and config.hub_name
-    for key, value in {"port": "48000", "listen": "100.64.0.1", "bluetooth": "on", "bluetooth_channel": "5", "name": "DESK"}.items():
+    for key, value in {
+        "port": "48000",
+        "listen": "100.64.0.1",
+        "bluetooth": "on",
+        "bluetooth_channel": "5",
+        "name": "DESK",
+    }.items():
         config.change(key, value)
     config.save(path)
     again = store.Config.load(path)
     assert again == config and again.port == 48000 and again.bluetooth is True and again.hub_name == "DESK"
 
 
-@pytest.mark.parametrize(("key", "value"), [("port", "0"), ("port", "x"), ("port", "70000"), ("listen", "localhost"),
-                                            ("bluetooth", "maybe"), ("bluetooth_channel", "31"), ("colour", "red")])  # fmt: skip
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("port", "0"),
+        ("port", "x"),
+        ("port", "70000"),
+        ("listen", "localhost"),
+        ("bluetooth", "maybe"),
+        ("bluetooth_channel", "31"),
+        ("colour", "red"),
+    ],
+)
 def test_a_wrong_setting_is_refused(key, value):
     with pytest.raises(ValueError, match=key):
         store.Config().change(key, value)

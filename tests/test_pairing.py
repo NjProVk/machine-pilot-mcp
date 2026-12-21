@@ -82,11 +82,11 @@ async def asking(hub, program):
 @pytest.mark.parametrize("first", ["machine", "hub"])
 async def test_both_yes_add_the_machine_in_any_order(hub, programs, first):
     pressed = []
-    program = programs("laptop", lambda _: (device.time.sleep(0 if first == "machine" else 1.5), pressed.append(1), "y")[-1],
-                       hub=hub)
+    program = programs(
+        "laptop", lambda _: (device.time.sleep(0 if first == "machine" else 1.5), pressed.append(1), "y")[-1], hub=hub
+    )
     request = await asking(hub, program)
-    if first == "machine":
-        await until(lambda: "Waiting for the yes" in program.person.text)
+    await until(lambda: ("Waiting for the yes" if first == "machine" else "same six digits") in program.person.text)
     assert request.digits in program.person.text and program.device.pairing is None
     assert request.machine["hostname"] == socket.gethostname() and request.address == "127.0.0.1"
     added = await hub.pairing.answer(request.id, True, by="test")
@@ -143,8 +143,13 @@ async def test_requests_are_taken_only_while_the_window_is_open(hub):
     assert await in_thread(lambda: ask(hub, "pair/request", commit="0" * 64)) == device.NOT_PAIRING
     await hub.open_window(60)
     found = await in_thread(lambda: knock(hub, type="find"))
-    assert found == {"mp": 1, "type": "hub", "name": "DESK", "port": hub.config.port,
-                     "tag": device.hub_tag(hub.identity.fingerprint)}
+    assert found == {
+        "mp": 1,
+        "type": "hub",
+        "name": "DESK",
+        "port": hub.config.port,
+        "tag": device.hub_tag(hub.identity.fingerprint),
+    }
 
 
 def half(hub, reveal=None):
@@ -215,7 +220,10 @@ async def test_a_line_ends_after_five_wrong_keys(hub, programs):
 
     def wrong():
         nonce = b"n" * 16
-        return ask(hub, "pair/line", nonce=nonce.hex(), proof=device.proof(b"x" * 16, "device", line.fingerprint, nonce).hex())
+        return ask(
+            hub, "pair/line", nonce=nonce.hex(), proof=device.proof(b"x" * 16, "device", line.fingerprint, nonce).hex()
+        )
+
     for _ in range(pairing.LINE_TRIES):
         assert await in_thread(wrong) == device.PAIRING_REFUSED
     with pytest.raises(device.PairError, match="new one"):
@@ -251,7 +259,7 @@ async def test_a_code_nobody_shows_is_not_found(hub, monkeypatch):
     monkeypatch.setattr(pairing, "CODE_SECONDS", 0.5)
     with pytest.raises(pairing.NoRequest, match="not heard"):
         await hub.find_code(device.make_code(b"z" * 16), by="test")
-    with pytest.raises(ValueError, match="misread|characters"):
+    with pytest.raises(ValueError, match="27 characters"):
         await hub.find_code("MP-NONSENSE", by="test")
     assert not hub.pairing.waiting and not hub.network.is_open
 
@@ -265,8 +273,10 @@ async def test_a_stranger_who_heard_the_announcement_cannot_pretend_to_be_the_ma
     assert invite["type"] == "invite" and key.hex() not in str(invite)
     nonce = b"n" * 16
     proof = device.proof(b"guess" * 4, "device", hub.identity.fingerprint, nonce).hex()
-    assert await in_thread(lambda: ask(hub, "pair/code", tag=invite["tag"], nonce=nonce.hex(), proof=proof)) \
+    assert (
+        await in_thread(lambda: ask(hub, "pair/code", tag=invite["tag"], nonce=nonce.hex(), proof=proof))
         == device.PAIRING_REFUSED
+    )
     with pytest.raises(pairing.NoRequest):
         await looking
 
@@ -286,13 +296,24 @@ async def test_a_machine_of_a_later_protocol_is_told_so(hub, programs):
     def hello():
         with call(hub) as link:
             return link.ask("hello", 10, protocols=[7], id=machine.id, secret=program.device.pairing.secret, machine={})
+
     with pytest.raises(device.RpcError) as refused:
         await in_thread(hello)
     assert refused.value.code == device.NO_COMMON_PROTOCOL
 
 
-@pytest.mark.parametrize("words", [b"GET / HTTP/1.1\r\n\r\n", b"\n", b"[]\n", b'{"id":1,"method":"job/start"}\n',
-                                   b'{"id":1,"method":"hello","params":[]}\n', b'{"id":1,"method":["x"]}\n', b"\xff" * 5000])
+@pytest.mark.parametrize(
+    "words",
+    [
+        b"GET / HTTP/1.1\r\n\r\n",
+        b"\n",
+        b"[]\n",
+        b'{"id":1,"method":"job/start"}\n',
+        b'{"id":1,"method":"hello","params":[]}\n',
+        b'{"id":1,"method":["x"]}\n',
+        b"\xff" * 5000,
+    ],
+)
 async def test_nonsense_harms_nothing(hub, programs, words):
     await paired(hub, programs)
 
@@ -305,6 +326,7 @@ async def test_nonsense_harms_nothing(hub, programs, words):
             return None
         finally:
             link.close()
+
     answer = await in_thread(shout)
     assert answer is None or "error" in answer
     assert (await hub.machines.links[hub.machines.rows[0].id].ask("ping")) == {}
@@ -329,9 +351,11 @@ async def test_a_machine_removed_while_it_was_away_hears_it_when_it_is_back(hub,
 
 async def test_a_copy_of_a_machine_replaces_the_first(hub, programs, tmp_path):
     import shutil
+
     program, machine = await paired(hub, programs)
-    shutil.copytree(tmp_path / "web1" / "device", tmp_path / "copy" / "device",
-                    ignore=shutil.ignore_patterns("running.lock"))
+    shutil.copytree(
+        tmp_path / "web1" / "device", tmp_path / "copy" / "device", ignore=shutil.ignore_patterns("running.lock")
+    )
     copy = programs("copy").serve()
     assert (await in_thread(program.running.end)).value == 1
     await until(lambda: hub.machines.online(machine.id))
@@ -341,12 +365,18 @@ async def test_a_copy_of_a_machine_replaces_the_first(hub, programs, tmp_path):
 async def test_the_hub_answers_only_its_own_machines_question(hub):
     await hub.open_window(60)
     nonce = b"n" * 16
-    mine = await in_thread(lambda: knock(hub, type="seek", nonce=nonce.hex(),
-                                         tag=device.seek_tag(hub.identity.fingerprint, nonce)))
+    mine = await in_thread(
+        lambda: knock(hub, type="seek", nonce=nonce.hex(), tag=device.seek_tag(hub.identity.fingerprint, nonce))
+    )
     assert mine == {"mp": 1, "type": "here", "port": hub.config.port}
     other = await in_thread(lambda: knock(hub, type="seek", nonce=nonce.hex(), tag=device.seek_tag(b"x" * 32, nonce)))
     assert other is None
-    for wrong in ({"type": "seek"}, {"type": "seek", "nonce": 5, "tag": 5}, {"type": 7}, {"type": "announce", "tag": []}):
+    for wrong in (
+        {"type": "seek"},
+        {"type": "seek", "nonce": 5, "tag": 5},
+        {"type": 7},
+        {"type": "announce", "tag": []},
+    ):
         assert await in_thread(lambda wrong=wrong: knock(hub, **wrong)) is None
 
 
@@ -357,10 +387,23 @@ async def test_what_a_machine_says_of_itself_is_cleaned(hub, programs):
 
     def enter():
         with call(hub) as link:
-            return link.ask("pair/line", 10, protocols=[1], nonce=nonce.hex(),
-                            proof=device.proof(line.key, "device", line.fingerprint, nonce).hex(),
-                            machine={"name": "a\x1b[2J\nb" * 50, "user": "x" * 500, "system": ["not", "text"], "extra": "y",
-                                     "shell": "bash; rm", "encoding": "no-such-codec"}, allows="everything")
+            return link.ask(
+                "pair/line",
+                10,
+                protocols=[1],
+                nonce=nonce.hex(),
+                proof=device.proof(line.key, "device", line.fingerprint, nonce).hex(),
+                machine={
+                    "name": "a\x1b[2J\nb" * 50,
+                    "user": "x" * 500,
+                    "system": ["not", "text"],
+                    "extra": "y",
+                    "shell": "bash; rm",
+                    "encoding": "no-such-codec",
+                },
+                allows="everything",
+            )
+
     await in_thread(enter)
     row = hub.machines.rows[0]
     assert len(row.name) <= 40 and "\x1b" not in row.name and "\n" not in row.name
@@ -370,6 +413,7 @@ async def test_what_a_machine_says_of_itself_is_cleaned(hub, programs):
 
 async def test_machines_and_the_certificate_outlive_the_hub(hub, programs, folder):
     from machine_pilot.hub.service import Hub
+
     program, machine = await paired(hub, programs)
     await hub.close()
     again = Hub(folder)

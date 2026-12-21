@@ -12,6 +12,7 @@ from machine_pilot_device import RpcError
 
 PING_EVERY = 20.0
 SILENCE = 60.0
+LONG_REQUESTS = 32  # of the 64 requests a machine takes at once, those that wait for the end of a command
 
 
 class LinkLost(ConnectionError):
@@ -73,6 +74,7 @@ class Link:
     def __init__(self, stream: Stream, told: Callable[[str, dict[str, Any]], None] | None = None, keep: bool = True):
         self.stream = stream
         self.why = ""  # it is closed; what happened
+        self.long = asyncio.Semaphore(LONG_REQUESTS)
         self._told, self._keeps = told, keep
         self._numbers = itertools.count(1)
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}

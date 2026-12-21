@@ -18,7 +18,7 @@ from .. import selection
 from .links import Link, LinkLost, Stream, WrongSecret
 from .store import Journal, Machine, clean_info, load_machines, save_machines
 
-SETTLING = 20.0  # machines call again at least every 15 s: a hub that has just started waits for them
+SETTLING = 20.0  # machines call again at least every 15 s: for so long one that is away may be on its way back
 
 
 class NotConnected(ConnectionError):
@@ -31,6 +31,7 @@ class Machines:
         self.rows = load_machines(path)
         self.links: dict[str, Link] = {}
         self.began = time.monotonic()
+        self._lost: dict[str, float] = {}  # when a connection ended
         self._removed: set[str] = set()
         self._arrivals = asyncio.Event()
 
@@ -55,13 +56,28 @@ class Machines:
     def online(self, machine_id: str) -> bool:
         return self.link(machine_id) is not None
 
-    @property
-    def settled_at(self) -> float:
-        """Until then (of time.monotonic) a machine that is on may not have called this young hub yet."""
-        return self.began + SETTLING
+    def back_by(self, machine_id: str) -> float:
+        """Until then (of time.monotonic) a machine that is away may just be on its way: the hub has only started,
+        or the network blinked."""
+        return max(self.began, self._lost.get(machine_id, self.began)) + SETTLING
+
+    def expected(self, machine_id: str) -> bool:
+        return not self.online(machine_id) and time.monotonic() < self.back_by(machine_id)
+
+    async def settle(self, wait: float) -> None:
+        """Give machines that are on their way back a moment to arrive."""
+        until = time.monotonic() + wait
+        while any(self.expected(row.id) for row in self.rows) and time.monotonic() < until:
+            try:
+                async with asyncio.timeout(min(1.0, until - time.monotonic())):
+                    await self._arrivals.wait()
+            except TimeoutError:
+                continue
 
     def public(self, only: str = "") -> list[dict[str, Any]]:
-        return [dict(row.public(), online=self.online(row.id)) for row in self.seen_by(only)]
+        return [
+            dict(row.public(), online=self.online(row.id), expected=self.expected(row.id)) for row in self.seen_by(only)
+        ]
 
     def save(self) -> None:
         save_machines(self.path, self.rows)
@@ -98,7 +114,9 @@ class Machines:
 
     def relabel(self, rows: Sequence[Machine], add: Sequence[str], remove: Sequence[str], by: str) -> None:
         gone = {label.strip().lower() for label in remove}
-        wanted = [selection.check_labels([label for label in row.labels if label not in gone] + list(add)) for row in rows]
+        wanted = [
+            selection.check_labels([label for label in row.labels if label not in gone] + list(add)) for row in rows
+        ]
         for row, labels in zip(rows, wanted, strict=True):
             row.labels = labels
             self.journal.write("label", machine=row.name, id=row.id, labels=labels, by=by)
@@ -146,7 +164,12 @@ class Machines:
             except LinkLost:
                 pass  # usual: the machine came back before the hub noticed that it was gone
             old.close("the machine connected again")
-        row.info, row.allows, row.address, row.seen = clean_info(params.get("machine")), _allowed(params), stream.address, time.time()
+        row.info, row.allows, row.address, row.seen = (
+            clean_info(params.get("machine")),
+            _allowed(params),
+            stream.address,
+            time.time(),
+        )
         self.save()
         self._arrivals.set()
         self._arrivals = asyncio.Event()
@@ -155,7 +178,7 @@ class Machines:
         finally:
             if self.links.get(row.id) is link:
                 del self.links[row.id]
-                row.seen = time.time()
+                self._lost[row.id], row.seen = time.monotonic(), time.time()
                 self.save()
 
     async def reach(self, row: Machine, until: float) -> Link:

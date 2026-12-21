@@ -72,6 +72,7 @@ class Hub:
 
     async def start(self) -> None:
         self._keeper = asyncio.create_task(self._keep_port())
+        self.calls.resume()
 
     async def close(self) -> None:
         if self._keeper is not None:

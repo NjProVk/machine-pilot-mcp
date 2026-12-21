@@ -1,4 +1,5 @@
 """Commands as jobs: started once, read from any place, stopped whole, alive without the program."""
+
 import json
 import os
 import sys
@@ -26,9 +27,11 @@ def finish(store, job_id, seconds=30):
 
 def shown(store, text):
     """The job as it is once this text is in its output."""
+
     def look():
         state = store.read("job-00000001", 0, 1000)
         return state if text in state["data"] else None
+
     state = eventually(look)
     assert state, "%r was never written" % text
     return state
@@ -59,10 +62,19 @@ def test_a_failing_last_command_is_a_failure(jobs):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="PowerShell")
-@pytest.mark.parametrize(("command", "code"), [
-    ("Get-Item C:/no-such-thing", 1), ("throw 'boom'", 1), ("cmd /c exit 3; Write-Output hi", 0),
-    ("param($a = 1)\nWrite-Output $a", 0), ("using namespace System.IO\n[Path]::GetFileName('C:/a/b')", 0),
-    ("cmd /c exit 4 # a note", 4), ("if (", 1), ("$x = @'\nhere\n'@\n$x", 0)])
+@pytest.mark.parametrize(
+    ("command", "code"),
+    [
+        ("Get-Item C:/no-such-thing", 1),
+        ("throw 'boom'", 1),
+        ("cmd /c exit 3; Write-Output hi", 0),
+        ("param($a = 1)\nWrite-Output $a", 0),
+        ("using namespace System.IO\n[Path]::GetFileName('C:/a/b')", 0),
+        ("cmd /c exit 4 # a note", 4),
+        ("if (", 1),
+        ("$x = @'\nhere\n'@\n$x", 0),
+    ],
+)
 def test_powershell_tells_how_a_command_ended(jobs, command, code):
     assert run(jobs, command)["exit_code"] == code
 
@@ -113,8 +125,10 @@ def test_one_of_many_simultaneous_starts_runs_it(tmp_path):
     count = tmp_path / "count"
     stores = [device.JobStore(tmp_path / "jobs") for _ in range(8)]
     answers = []
-    threads = [threading.Thread(target=lambda store=store: answers.append(
-        store.start("job-00000001", counting(count)))) for store in stores]
+    threads = [
+        threading.Thread(target=lambda store=store: answers.append(store.start("job-00000001", counting(count))))
+        for store in stores
+    ]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -191,8 +205,7 @@ def test_a_wait_ends_when_nobody_waits_any_more(jobs):
 def test_the_middle_of_a_long_output_is_dropped_and_counted(jobs):
     # Lines of 16 bytes that say where they are: whatever is read can be checked against its place.
     count = 16 * device.SEGMENT // 16
-    result = run(jobs, python(
-        "import sys\nfor i in range(%d): sys.stdout.buffer.write(b'%%015d\\n' %% i)" % count))
+    result = run(jobs, python("import sys\nfor i in range(%d): sys.stdout.buffer.write(b'%%015d\\n' %% i)" % count))
     assert result["size"] == count * 16 and result["exit_code"] == 0
     place, read, skipped = 0, 0, 0
     while place < result["size"]:
@@ -200,7 +213,7 @@ def test_the_middle_of_a_long_output_is_dropped_and_counted(jobs):
         assert part["offset"] == place + part["skipped"] and part["data"]
         first = part["offset"] // 16 + (1 if part["offset"] % 16 else 0)
         aligned = first * 16 - part["offset"]
-        assert part["data"][aligned:aligned + 16] in (b"%015d\n" % first, part["data"][aligned:])
+        assert part["data"][aligned : aligned + 16] in (b"%015d\n" % first, part["data"][aligned:])
         read, skipped, place = read + len(part["data"]), skipped + part["skipped"], part["next"]
     assert read + skipped == result["size"] and skipped > 0
     head, tail = device.HEAD_SEGMENTS * device.SEGMENT, device.TAIL_SEGMENTS * device.SEGMENT
@@ -210,6 +223,7 @@ def test_the_middle_of_a_long_output_is_dropped_and_counted(jobs):
 
 def test_a_finished_output_has_a_digest(jobs):
     import hashlib
+
     result = run(jobs, python("import sys; sys.stdout.write('same')"))
     assert result["sha256"] == hashlib.sha256(b"same").hexdigest()
 
@@ -274,10 +288,12 @@ print("main")
 # Outliving the program ----------------------------------------------------------------------------------
 def test_a_job_outlives_the_program_that_started_it(tmp_path):
     folder = tmp_path / "jobs"
-    code = ("import sys; sys.path.insert(0, %r); import machine_pilot_device as d; "
-            "d.JobStore(d.Path(%r)).start('job-00000001', %r)") % (
-        os.path.dirname(device.__file__), str(folder), python("import time; time.sleep(2); print('done')"))
+    code = (
+        "import sys; sys.path.insert(0, %r); import machine_pilot_device as d; "
+        "d.JobStore(d.Path(%r)).start('job-00000001', %r)"
+    ) % (os.path.dirname(device.__file__), str(folder), python("import time; time.sleep(2); print('done')"))
     import subprocess
+
     subprocess.run([sys.executable, "-c", code], check=True)
     result = finish(device.JobStore(folder), "job-00000001")
     assert result["exit_code"] == 0 and result["data"].strip() == b"done"
@@ -289,6 +305,7 @@ def test_a_job_whose_supervisor_died_is_lost_not_running(jobs, tmp_path):
     assert jobs.read("job-00000001")["state"] == "running"
     if os.name == "nt":
         import subprocess
+
         subprocess.run(["taskkill", "/F", "/PID", str(started["supervisor"])], capture_output=True)
     else:
         os.kill(started["supervisor"], 9)

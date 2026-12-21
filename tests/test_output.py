@@ -37,9 +37,19 @@ def test_bytes_are_read_as_utf8_or_as_the_machine_says():
     assert output.decode("ж".encode() * 2000 + b"\xff", "cp866").startswith("жж")
 
 
-@pytest.mark.parametrize(("raw", "plain"), [
-    ("\x1b[1;31mred\x1b[0m text", "red text"), ("\x1b]0;title\x07after", "after"), ("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\", "link"),
-    ("one\r\ntwo\r\n", "one\ntwo\n"), ("10%\r55%\r100%\ndone\r", "100%\ndone"), ("a\x08b\x00c\x7f", "abc"),
-    ("tab\there", "tab\there"), ("up\u202edown", "updown"), ("", "")])  # fmt: skip
+@pytest.mark.parametrize(
+    ("raw", "plain"),
+    [
+        ("\x1b[1;31mred\x1b[0m text", "red text"),
+        ("\x1b]0;title\x07after", "after"),
+        ("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\", "link"),
+        ("one\r\ntwo\r\n", "one\ntwo\n"),
+        ("10%\r55%\r100%\ndone\r", "100%\ndone"),
+        ("a\x08b\x00c\x7f", "abc"),
+        ("tab\there", "tab\there"),
+        ("up\u202edown", "updown"),
+        ("", ""),
+    ],
+)
 def test_what_only_a_terminal_understands_is_left_out(raw, plain):
     assert output.plain(raw) == plain

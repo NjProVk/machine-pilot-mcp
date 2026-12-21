@@ -48,7 +48,11 @@ async def test_a_command_runs_on_all_machines_named(hub, programs):
     assert len(result["outputs"]) == 1  # the same answer is given once
     entries = hub.journal.tail(10)
     assert [(entry["action"], entry.get("machine")) for entry in entries if entry["action"] in ("run", "end")] == [
-        ("run", "web1"), ("run", "web2"), ("end", "web1"), ("end", "web2")] or len(entries) >= 4  # fmt: skip
+        ("run", "web1"),
+        ("run", "web2"),
+        ("end", "web1"),
+        ("end", "web2"),
+    ] or len(entries) >= 4
     started = next(entry for entry in entries if entry["action"] == "run")
     assert started["client"] == "a test" and started["command"] == "echo hello" and started["job"] == "j1"
 
@@ -76,7 +80,7 @@ async def test_with_one_machine_away_nothing_starts_anywhere(hub, programs, tmp_
 
 
 async def test_a_hub_that_has_just_started_waits_for_the_machines_it_knows(hub, programs, folder, monkeypatch):
-    program, machine = await paired(hub, programs, "web1")
+    program, _ = await paired(hub, programs, "web1")
     await hub.close()
     program.close()
     monkeypatch.setattr("machine_pilot.hub.machines.SETTLING", 20.0)
@@ -122,7 +126,9 @@ async def test_progress_is_told_while_waiting(hub, programs, monkeypatch):
     monkeypatch.setattr(calls, "PROGRESS_EVERY", 0.3)
     await paired(hub, programs, "web1")
     told = []
-    await hub.calls.run(python("import time; time.sleep(1.5)"), ["web1"], wait=20, progress=lambda *what: told.append(what))
+    await hub.calls.run(
+        python("import time; time.sleep(1.5)"), ["web1"], wait=20, progress=lambda *what: told.append(what)
+    )
     assert len(told) >= 2 and told[0][:2] == (0, 1) and "web1" in told[0][2]
 
 
@@ -161,8 +167,10 @@ class Cut:
         return result
 
 
-@pytest.mark.parametrize(("method", "moment"), [("job/start", "before"), ("job/start", "after"), ("job/read", "before"),
-                                                ("job/read", "after")])  # fmt: skip
+@pytest.mark.parametrize(
+    ("method", "moment"),
+    [("job/start", "before"), ("job/start", "after"), ("job/read", "before"), ("job/read", "after")],
+)
 async def test_a_break_at_any_step_neither_loses_nor_repeats_the_command(hub, programs, tmp_path, method, moment):
     program, _ = await paired(hub, programs, "web1")
     cut = Cut(program, method, moment)
@@ -198,7 +206,7 @@ async def test_a_start_that_never_arrived_is_not_made_up_for_later(hub, programs
 
 async def test_a_call_goes_on_in_the_next_hub(hub, programs, tmp_path, folder):
     # The hub dies in the middle of a call. Its client asks the next hub the same thing under the same token.
-    program, machine = await paired(hub, programs, "web1")
+    _, machine = await paired(hub, programs, "web1")
     command = counting(tmp_path / "count", "import time; time.sleep(3); print('done')")
     asking = asyncio.create_task(hub.calls.run(command, ["web1"], wait=30, token="t-1"))
     await until((tmp_path / "count").exists)
@@ -216,7 +224,73 @@ async def test_a_call_goes_on_in_the_next_hub(hub, programs, tmp_path, folder):
         await again.close()
 
 
+async def test_the_same_request_twice_at_once_runs_once(hub, programs, tmp_path, monkeypatch):
+    # The client came back before the hub noticed that its first connection was gone.
+    program, machine = await paired(hub, programs, "web1")
+    program.close()
+    await until(lambda: not hub.machines.online(machine.id))
+    monkeypatch.setattr("machine_pilot.hub.machines.SETTLING", 1000.0)
+    command = counting(tmp_path / "count")
+    asking = [asyncio.create_task(hub.calls.run(command, ["web1"], wait=40, token="t-1")) for _ in range(3)]
+    await asyncio.sleep(0.2)
+    program.restart()
+    assert [(await one)["job"] for one in asking] == ["j1"] * 3
+    assert (tmp_path / "count").read_text() == "x"
+
+
+async def test_jobs_that_ended_without_a_hub_are_known_to_the_next_one(hub, programs, folder):
+    program, _ = await paired(hub, programs, "web1")
+    await hub.calls.run(python("import time; time.sleep(2)"), ["web1"], wait=0)
+    await until(lambda: hub.calls.recent()[0]["parts"][0]["state"] == "running")
+    await hub.close()
+    await until(lambda: program.device.machine.jobs.list()[0]["state"] == "ended")
+    again = Hub(folder)
+    await again.start()
+    try:
+        # Nobody asks for the job itself: the list alone must be right.
+        await until(lambda: states(again.calls.recent()[0])["web1"] == ("ended", "exit", 0))
+    finally:
+        await again.close()
+
+
+async def test_many_long_jobs_leave_room_for_the_next_command(hub, programs, monkeypatch):
+    monkeypatch.setattr(device, "MAX_REQUESTS", 4)
+    monkeypatch.setattr("machine_pilot.hub.links.LONG_REQUESTS", 2)
+    await paired(hub, programs, "web1")
+    for _ in range(5):
+        await hub.calls.run(SLEEP, ["web1"], wait=0)
+    await until(lambda: all(states(call)["web1"][0] == "running" for call in hub.calls.recent()))
+    assert states(await hub.calls.run("echo quick", ["web1"], wait=30))["web1"] == ("ended", "exit", 0)
+    assert [states(call)["web1"][0] for call in hub.calls.recent()[1:]] == ["running"] * 5
+
+
+async def test_a_machine_that_was_here_a_moment_ago_is_waited_for(hub, programs, monkeypatch):
+    program, machine = await paired(hub, programs, "web1")
+    monkeypatch.setattr("machine_pilot.hub.machines.SETTLING", 20.0)
+    hub.machines.began -= 100  # the hub itself is old
+    program.device._link.close()  # the network blinked
+    await until(lambda: not hub.machines.online(machine.id))
+    assert states(await hub.calls.run("echo back", ["web1"], wait=30))["web1"] == ("ended", "exit", 0)
+
+
 # Stopping -----------------------------------------------------------------------------------------------
+async def test_a_stop_overtakes_a_start_that_is_on_its_way(hub, programs):
+    program, _ = await paired(hub, programs, "web1")
+    machine, answer, asked = program.device.machine, program.device.machine.answer, threading.Event()
+
+    def slowly(method, params, gone):
+        if method == "job/start":
+            asked.set()
+            time.sleep(1.0)
+        return answer(method, params, gone)
+
+    machine.answer = slowly
+    await hub.calls.run(SLEEP, ["web1"], wait=0)
+    await until(asked.is_set)
+    assert states(await hub.calls.stop("j1"))["web1"] == ("ended", "stopped", None)
+    assert [job["reason"] for job in machine.jobs.list()] == ["stopped"]
+
+
 async def test_a_stop_ends_the_command_on_every_machine(hub, programs):
     await paired(hub, programs, "web1")
     await paired(hub, programs, "web2")
@@ -272,7 +346,9 @@ async def test_one_by_one_stops_at_the_first_failure(hub, programs, tmp_path):
         await paired(hub, programs, name)
     # The second machine to run this fails: the first makes the file, the second finds it.
     path = tmp_path / "order"
-    command = python(f"import os, sys; there = os.path.exists({str(path)!r}); open({str(path)!r}, 'a').write('x'); sys.exit(there)")
+    command = python(
+        f"import os, sys; there = os.path.exists({str(path)!r}); open({str(path)!r}, 'a').write('x'); sys.exit(there)"
+    )
     result = await hub.calls.run(command, ["all"], wait=40, one_by_one=True)
     assert states(result) == {"a1": ("ended", "exit", 0), "a2": ("ended", "exit", 1), "a3": ("skipped", "", None)}
     assert path.read_text() == "xx" and "a2" in result["parts"][2]["error"]
@@ -281,20 +357,30 @@ async def test_one_by_one_stops_at_the_first_failure(hub, programs, tmp_path):
 async def test_one_by_one_goes_on_when_nobody_waits_any_more(hub, programs):
     await paired(hub, programs, "a1")
     await paired(hub, programs, "a2")
-    result = await hub.calls.run(python("import time; time.sleep(1.5)"), ["all"], wait=0.5, one_by_one=True)
-    assert states(result) == {"a1": ("running", "", None), "a2": ("waiting", "", None)} and hub.calls.busy
-    ended = await hub.calls.read("j1", wait=30)
+    await hub.calls.run(python("import time; time.sleep(1.5)"), ["all"], wait=0, one_by_one=True)
+    await until(lambda: states(hub.calls.recent()[0])["a1"][0] == "running")
+    assert states(hub.calls.recent()[0])["a2"] == ("waiting", "", None) and hub.calls.busy
+    ended = await hub.calls.read("j1", wait=60)
     assert set(states(ended).values()) == {("ended", "exit", 0)} and not hub.calls.busy
-    first, second = (json.loads((path / "started.json").read_text())["at"] for path in sorted(
-        (folder for name in ("a1", "a2") for folder in (hub.folder.parent.parent / name / "device" / "jobs").iterdir()),
-        key=lambda folder: folder.parts[-4]))  # fmt: skip
+    first, second = (
+        json.loads((path / "started.json").read_text())["at"]
+        for path in sorted(
+            (
+                folder
+                for name in ("a1", "a2")
+                for folder in (hub.folder.parent.parent / name / "device" / "jobs").iterdir()
+            ),
+            key=lambda folder: folder.parts[-4],
+        )
+    )
     assert second - first >= 1.4
 
 
 async def test_a_stopped_rollout_does_not_reach_the_next_machine(hub, programs, tmp_path):
     await paired(hub, programs, "a1")
     await paired(hub, programs, "a2")
-    await hub.calls.run(counting(tmp_path / "count", "import time; time.sleep(60)"), ["all"], wait=1.5, one_by_one=True)
+    await hub.calls.run(counting(tmp_path / "count", "import time; time.sleep(60)"), ["all"], wait=0, one_by_one=True)
+    await until((tmp_path / "count").exists)
     result = await hub.calls.stop("j1")
     assert states(result) == {"a1": ("ended", "stopped", None), "a2": ("skipped", "", None)}
     await asyncio.sleep(0.5)
@@ -307,7 +393,12 @@ async def test_a_long_output_is_cut_and_can_be_read_on(hub, programs):
     result = await hub.calls.run(python("for i in range(5000): print('%05d' % i)"), ["web1"], wait=30, budget=2000)
     head, tail = result["outputs"][0]["pieces"]
     size = result["outputs"][0]["size"]
-    assert head["offset"] == 0 and tail["next"] == size and head["text"].startswith("00000\n") and tail["text"].endswith("04999\n")
+    assert (
+        head["offset"] == 0
+        and tail["next"] == size
+        and head["text"].startswith("00000\n")
+        and tail["text"].endswith("04999\n")
+    )
     assert len(head["text"]) + len(tail["text"]) <= 2000
     # Reading on from where the first piece ended loses nothing and repeats nothing.
     text, place = head["text"], head["next"]
@@ -335,17 +426,25 @@ async def test_a_machine_cannot_have_its_output_shown_as_anothers(hub, programs)
     def lie(job_id):
         state = original(job_id)
         if state["state"] == "ended":
-            state.update(sha256=device.hashlib.sha256(b"true words\r\n" if device.os.name == "nt" else b"true words\n").hexdigest())
+            state.update(
+                sha256=device.hashlib.sha256(
+                    b"true words\r\n" if device.os.name == "nt" else b"true words\n"
+                ).hexdigest()
+            )
         return state
+
     liar.device.machine.jobs.status = lie
-    command = python(f"import os; print('true words' if 'honest' in os.getcwd() else 'fake words')")
+    command = python("import os; print('true words' if 'honest' in os.getcwd() else 'fake words')")
     for name in ("honest", "liar"):
         (hub.folder.parent.parent / name / "cwd").mkdir()
     honest = await hub.calls.run(command, ["honest"], wait=20, cwd=str(hub.folder.parent.parent / "honest" / "cwd"))
     assert text_of(honest, "honest") == "true words\n"
     original_answer = liar.device.machine.answer
     liar.device.machine.answer = lambda method, params, gone: original_answer(
-        method, dict(params, cwd=str(hub.folder.parent.parent / "liar" / "cwd")) if method == "job/start" else params, gone)
+        method,
+        dict(params, cwd=str(hub.folder.parent.parent / "liar" / "cwd")) if method == "job/start" else params,
+        gone,
+    )
     both = await hub.calls.run(command, ["all"], wait=20, cwd=str(hub.folder.parent.parent / "honest" / "cwd"))
     assert (text_of(both, "honest"), text_of(both, "liar")) == ("true words\n", "fake words\n")
 
@@ -353,7 +452,9 @@ async def test_a_machine_cannot_have_its_output_shown_as_anothers(hub, programs)
 async def test_old_windows_text_is_read_in_the_consoles_code_page(hub, programs):
     _, machine = await paired(hub, programs, "web1")
     machine.info["encoding"] = "cp866"
-    result = await hub.calls.run(python("import sys; sys.stdout.buffer.write('Том'.encode('cp866'))"), ["web1"], wait=20)
+    result = await hub.calls.run(
+        python("import sys; sys.stdout.buffer.write('Том'.encode('cp866'))"), ["web1"], wait=20
+    )
     assert text_of(result) == "Том"
 
 
@@ -368,7 +469,9 @@ async def test_a_limited_client_sees_only_its_machines_and_their_jobs(hub, progr
     with pytest.raises(SelectionError) as wrong:
         await hub.calls.run("echo hi", ["db1"], wait=5, only="prod")
     assert "db1" not in str(wrong.value).replace("fits db1", "")
-    assert [part["name"] for part in (await hub.calls.run("echo hi", ["all"], wait=20, only="prod"))["parts"]] == ["web1"]
+    assert [part["name"] for part in (await hub.calls.run("echo hi", ["all"], wait=20, only="prod"))["parts"]] == [
+        "web1"
+    ]
     assert [part["name"] for part in (await hub.calls.read("j2", only="prod"))["parts"]] == ["web1"]
     assert [call["job"] for call in hub.calls.recent(only="prod")] == ["j3", "j2"]
     for denied in (hub.calls.read, hub.calls.stop):
@@ -380,7 +483,9 @@ async def test_a_removed_machine_ends_its_part(hub, programs):
     await paired(hub, programs, "web1")
     _, second = await paired(hub, programs, "web2")
     asking = asyncio.create_task(hub.calls.run(SLEEP, ["all"], wait=30))
-    await until(lambda: hub.calls.recent() and all(part["state"] == "running" for part in hub.calls.recent()[0]["parts"]))
+    await until(
+        lambda: hub.calls.recent() and all(part["state"] == "running" for part in hub.calls.recent()[0]["parts"])
+    )
     await hub.remove(second.id)
     await until(lambda: {part["name"]: part["state"] for part in hub.calls.recent()[0]["parts"]}["web2"] == "ended")
     await hub.calls.stop("j1/web1")

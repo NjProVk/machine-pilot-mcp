@@ -50,10 +50,14 @@ pythonpath = ["device/tests", "tests"]
 line-length = 120
 target-version = "py311"
 
+[tool.ruff.per-file-target-version]
+"device/**" = "py38"
+
 [tool.ruff.lint]
 select = ["ASYNC", "B", "C4", "E", "F", "I", "PERF", "PIE", "RET", "RUF", "SIM", "UP", "W"]
 ignore = [
     "ASYNC109",  # a timeout parameter is part of the interface here, not something the caller wraps
+    "PERF203",   # a try inside a loop is meant: one that fails must not end the others
     "RUF001",    # typographic characters in messages are deliberate
     "SIM105",    # try/except/pass is as clear as contextlib.suppress and works the same in the 3.8 program
 ]
@@ -61,6 +65,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # One file for Python 3.8 and newer: typing.List and the rest stay.
 "device/**" = ["UP"]
+"tests/**" = ["PERF401"]  # what an endless stream gives is appended, not collected
 
 [tool.mypy]
 strict = true

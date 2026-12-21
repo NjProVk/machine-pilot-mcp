@@ -1,4 +1,5 @@
 """What several test files need. The standard library only: these tests also run on Python 3.8."""
+
 import os
 import sys
 import time
@@ -22,6 +23,7 @@ def alive(pid):
         except OSError:
             return True
     import ctypes
+
     kernel = ctypes.windll.kernel32
     kernel.OpenProcess.restype = ctypes.c_void_p
     handle = kernel.OpenProcess(0x1000, False, pid)

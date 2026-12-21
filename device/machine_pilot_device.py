@@ -25,6 +25,7 @@ How it is kept safe:
 
 The protocol is described in docs/PROTOCOL.md of https://github.com/NjProVk/machine-pilot-mcp
 """
+
 from __future__ import annotations
 
 import sys
@@ -32,6 +33,7 @@ import sys
 if __name__ == "__main__" and sys.path:
     # Started as a file, often from a downloads folder: a json.py lying next to it must not be imported.
     import os.path
+
     if os.path.abspath(sys.path[0] or ".") == os.path.dirname(os.path.abspath(__file__)):
         del sys.path[0]
 
@@ -137,6 +139,7 @@ Record = Tuple[int, bytes]
 @dataclass
 class PairingLine:
     """Where a hub is, how to know that it is the one, and a key good for one device."""
+
     addresses: List[str]
     port: int
     fingerprint: bytes
@@ -154,8 +157,11 @@ def _address_record(address: str) -> Record:
 
 def line_records(line: PairingLine) -> List[Record]:
     return [_address_record(address) for address in line.addresses] + [
-        (PORT, line.port.to_bytes(2, "big")), (FINGERPRINT, line.fingerprint), (KEY, line.key),
-        (UNTIL, line.until.to_bytes(4, "big"))]
+        (PORT, line.port.to_bytes(2, "big")),
+        (FINGERPRINT, line.fingerprint),
+        (KEY, line.key),
+        (UNTIL, line.until.to_bytes(4, "big")),
+    ]
 
 
 def pack_line(records: List[Record]) -> str:
@@ -168,16 +174,16 @@ def make_line(line: PairingLine) -> str:
 
 
 def _unpack(text: str) -> List[Record]:
-    if text[:len(LINE_PREFIX)].lower() != LINE_PREFIX:
+    if text[: len(LINE_PREFIX)].lower() != LINE_PREFIX:
         raise ValueError("no prefix")
-    data = b32decode(text[len(LINE_PREFIX):])
+    data = b32decode(text[len(LINE_PREFIX) :])
     body, check = data[:-4], data[-4:]
     if len(check) != 4 or hashlib.sha256(body).digest()[:4] != check:
         raise ValueError("the check does not match")
     records, place = [], 0
     while place < len(body):
         kind, size = body[place], body[place + 1]
-        value = body[place + 2:place + 2 + size]
+        value = body[place + 2 : place + 2 + size]
         if len(value) != size:
             raise ValueError("cut short")
         records.append((kind, value))
@@ -201,12 +207,18 @@ def read_line(text: str) -> PairingLine:
                 found.key = value
             elif kind == UNTIL:
                 found.until = int.from_bytes(value, "big")
-        if (not found.addresses or not 0 < found.port < 65536 or len(found.fingerprint) != 32
-                or len(found.key) != 16 or not found.until):
+        if (
+            not found.addresses
+            or not 0 < found.port < 65536
+            or len(found.fingerprint) != 32
+            or len(found.key) != 16
+            or not found.until
+        ):
             raise ValueError("a record is missing")
     except (ValueError, IndexError) as exc:
-        raise ValueError("this is not a whole pairing line. It starts with %s and is copied as one piece (%s)"
-                         % (LINE_PREFIX, exc)) from exc
+        raise ValueError(
+            "this is not a whole pairing line. It starts with %s and is copied as one piece (%s)" % (LINE_PREFIX, exc)
+        ) from exc
     return found
 
 
@@ -218,7 +230,7 @@ def make_code(key: bytes) -> str:
     """A 16-byte key as a person or a camera reads it: 26 characters and one that checks them."""
     data = b32encode(key)
     whole = data + _check_character(data)
-    return CODE_PREFIX + "-".join(whole[index:index + 5] for index in range(0, len(whole), 5))
+    return CODE_PREFIX + "-".join(whole[index : index + 5] for index in range(0, len(whole), 5))
 
 
 def read_code(text: str) -> bytes:
@@ -226,7 +238,7 @@ def read_code(text: str) -> bytes:
     chars = "".join(char for char in str(text or "").upper() if char not in _SPACES)
     prefix = CODE_PREFIX.strip("-")
     if chars.startswith(prefix) and len(chars) == 27 + len(prefix):
-        chars = chars[len(prefix):]
+        chars = chars[len(prefix) :]
     if len(chars) != 27:
         raise ValueError("a code has 27 characters after %s, this one has %d" % (CODE_PREFIX, len(chars)))
     if any(char not in _VALUES for char in chars):
@@ -293,8 +305,11 @@ def decode(line: bytes) -> Dict[str, Any]:
 def clean(text: Any, limit: int) -> str:
     """Text another machine sent, for a screen: one line, nothing that moves the cursor or turns the text
     around, and no longer than the limit."""
-    kept = "".join(" " if char.isspace() else char for char in str(text if text is not None else "")
-                   if char.isspace() or unicodedata.category(char)[0] != "C")
+    kept = "".join(
+        " " if char.isspace() else char
+        for char in str(text if text is not None else "")
+        if char.isspace() or unicodedata.category(char)[0] != "C"
+    )
     return " ".join(kept.split())[:limit].strip()
 
 
@@ -415,7 +430,8 @@ _POWERSHELL = (
     "try { . ([scriptblock]::Create([IO.File]::ReadAllText('%s') + \"`n`n`$global:MachinePilotOk = `$?\")) }\n"
     "catch { [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); exit 1 }\n"
     "if (-not $global:MachinePilotOk) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }\n"
-    "exit 0\n")
+    "exit 0\n"
+)
 
 
 def shell() -> str:
@@ -430,8 +446,18 @@ def command_line(command: str, folder: Path) -> List[str]:
         return [shell(), "-c", command]
     path = folder / "command.ps1"
     write_private(path, command)
-    return [shell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text",
-            "-Command", _POWERSHELL % str(path).replace("'", "''")]
+    return [
+        shell(),
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-OutputFormat",
+        "Text",
+        "-Command",
+        _POWERSHELL % str(path).replace("'", "''"),
+    ]
 
 
 def command_environment() -> Dict[str, str]:
@@ -445,8 +471,15 @@ def command_environment() -> Dict[str, str]:
         if env.get("VIRTUAL_ENV") and Path(env["VIRTUAL_ENV"]) == Path(sys.prefix):
             del env["VIRTUAL_ENV"]
     # Nobody can answer a question here: programs are told not to ask.
-    env.update({"GIT_TERMINAL_PROMPT": "0", "PIP_NO_INPUT": "1", "DEBIAN_FRONTEND": "noninteractive",
-                "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"})
+    env.update(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
+            "PIP_NO_INPUT": "1",
+            "DEBIAN_FRONTEND": "noninteractive",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+    )
     return env
 
 
@@ -485,8 +518,9 @@ class JobStore:
         if not isinstance(command, str) or not command.strip():
             raise RpcError(INVALID_PARAMS, "the command is empty")
         if len(command.encode("utf-8", "replace")) > MAX_COMMAND:
-            raise RpcError(INVALID_PARAMS, "the command is longer than %d bytes: put it into a file and run that"
-                           % MAX_COMMAND)
+            raise RpcError(
+                INVALID_PARAMS, "the command is longer than %d bytes: put it into a file and run that" % MAX_COMMAND
+            )
         make_private(self.folder)
         try:
             folder.mkdir(mode=0o700)  # the claim: of all who ask, one gets past this line, once
@@ -494,8 +528,12 @@ class JobStore:
             return dict(self.status(job_id), new=False)
         self._prune()
         limits = [seconds for seconds in (stop_after, self.max_timeout) if seconds > 0]
-        write_private(folder / "job.json", json.dumps({
-            "command": command, "cwd": cwd, "stop_after": min(limits) if limits else 0, "created": time.time()}))
+        write_private(
+            folder / "job.json",
+            json.dumps(
+                {"command": command, "cwd": cwd, "stop_after": min(limits) if limits else 0, "created": time.time()}
+            ),
+        )
         child = self._supervisor(folder)
         self._children = [other for other in self._children if other.poll() is None] + [child]
         deadline = time.monotonic() + START_WAIT
@@ -509,8 +547,12 @@ class JobStore:
 
     def _supervisor(self, folder: Path) -> "subprocess.Popen[bytes]":
         argv = [sys.executable, "-I", os.path.abspath(__file__), "_job", str(folder)]
-        quiet: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                                 "stderr": subprocess.DEVNULL, "cwd": str(self.folder)}
+        quiet: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "cwd": str(self.folder),
+        }
         if sys.platform != "win32":
             return subprocess.Popen(argv, start_new_session=True, **quiet)
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -529,18 +571,34 @@ class JobStore:
             # Ended between the two looks, about to start, or its supervisor is gone.
             ended = read_json(folder / "ended.json")
             if not ended and (started or time.time() - _modified(folder) > START_WAIT):
-                ended = {"reason": "lost", "error": "the machine restarted or the supervising process was killed: "
-                                                    "how the command ended is not known"}
+                ended = {
+                    "reason": "lost",
+                    "error": "the machine restarted or the supervising process was killed: "
+                    "how the command ended is not known",
+                }
         size = _output_size(_segments(folder))
         now = time.time()
-        return {"id": job_id, "state": "ended" if ended else "running", "reason": ended.get("reason", ""),
-                "exit_code": ended.get("exit_code"), "error": ended.get("error", ""), "size": size,
-                "sha256": ended.get("sha256", "") if ended.get("size") == size else "",
-                "seconds": ended.get("seconds", 0) if ended else max(0.0, round(now - started.get("at", now), 3)),
-                "left_running": bool(ended and alive)}
+        return {
+            "id": job_id,
+            "state": "ended" if ended else "running",
+            "reason": ended.get("reason", ""),
+            "exit_code": ended.get("exit_code"),
+            "error": ended.get("error", ""),
+            "size": size,
+            "sha256": ended.get("sha256", "") if ended.get("size") == size else "",
+            "seconds": ended.get("seconds", 0) if ended else max(0.0, round(now - started.get("at", now), 3)),
+            "left_running": bool(ended and alive),
+        }
 
-    def read(self, job_id: Any, offset: int = 0, limit: int = 65536, wait: float = 0.0, until: str = "output",
-             gone: Optional[threading.Event] = None) -> Dict[str, Any]:
+    def read(
+        self,
+        job_id: Any,
+        offset: int = 0,
+        limit: int = 65536,
+        wait: float = 0.0,
+        until: str = "output",
+        gone: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
         """The state of a job and its output from a byte on; from its end when the offset is negative. Waits
         for something past the offset or, with until="end", for the end of the command."""
         folder = self._known(job_id)
@@ -598,11 +656,13 @@ class JobStore:
         return result
 
     def _prune(self) -> None:
-        finished = [(created, folder) for created, folder in self._folders()
-                    if (folder / "ended.json").exists() or time.time() - created > KEEP_SECONDS]
+        finished = [
+            (created, folder)
+            for created, folder in self._folders()
+            if (folder / "ended.json").exists() or time.time() - created > KEEP_SECONDS
+        ]
         for index, (created, folder) in enumerate(finished):
-            if ((index >= KEEP_JOBS or time.time() - created > KEEP_SECONDS)
-                    and not FileLock.held(folder / "lock")):
+            if (index >= KEEP_JOBS or time.time() - created > KEEP_SECONDS) and not FileLock.held(folder / "lock"):
                 shutil.rmtree(str(folder), ignore_errors=True)
 
 
@@ -655,8 +715,13 @@ def _read_output(folder: Path, offset: int, limit: int) -> Dict[str, Any]:
                     data += stream.read(limit - len(data))
         except FileNotFoundError:
             continue  # this part was dropped just now: look again
-        return {"offset": begin, "data": data, "next": begin + len(data), "size": max(size, begin + len(data)),
-                "skipped": begin - asked}
+        return {
+            "offset": begin,
+            "data": data,
+            "next": begin + len(data),
+            "size": max(size, begin + len(data)),
+            "skipped": begin - asked,
+        }
 
 
 # The supervisor ------------------------------------------------------------------------------------------
@@ -753,6 +818,7 @@ class _Tree:
             pass
 
     if sys.platform == "win32":
+
         def _members(self) -> List[int]:
             size = 256
             while True:
@@ -767,8 +833,13 @@ class _Tree:
 
         def _end_windows(self, process: "subprocess.Popen[bytes]") -> None:
             if self._job is None:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
                 return
             deadline = time.monotonic() + 2 * STOP_GRACE
             while time.monotonic() < deadline:
@@ -786,11 +857,28 @@ class _Tree:
                 time.sleep(0.05)
 
 
-def _write_end(folder: Path, reason: str, exit_code: Optional[int], error: str = "", seconds: float = 0.0,
-               output: Optional[_Output] = None) -> None:
-    write_private(folder / "ended.json", json.dumps({
-        "reason": reason, "exit_code": exit_code, "error": error, "seconds": round(seconds, 3), "at": time.time(),
-        "size": output.size if output else 0, "sha256": output.digest() if output else hashlib.sha256().hexdigest()}))
+def _write_end(
+    folder: Path,
+    reason: str,
+    exit_code: Optional[int],
+    error: str = "",
+    seconds: float = 0.0,
+    output: Optional[_Output] = None,
+) -> None:
+    write_private(
+        folder / "ended.json",
+        json.dumps(
+            {
+                "reason": reason,
+                "exit_code": exit_code,
+                "error": error,
+                "seconds": round(seconds, 3),
+                "at": time.time(),
+                "size": output.size if output else 0,
+                "sha256": output.digest() if output else hashlib.sha256().hexdigest(),
+            }
+        ),
+    )
 
 
 def supervise(folder: Path) -> int:
@@ -821,14 +909,21 @@ def _supervise(folder: Path) -> None:
     try:
         if not os.path.isdir(cwd):
             raise OSError("there is no folder %s" % cwd)
-        process = subprocess.Popen(command_line(str(job["command"]), folder), stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd,
-                                   env=command_environment(), start_new_session=sys.platform != "win32")
+        process = subprocess.Popen(
+            command_line(str(job["command"]), folder),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            cwd=cwd,
+            env=command_environment(),
+            start_new_session=sys.platform != "win32",
+        )
     except (OSError, ValueError) as exc:
         _write_end(folder, "failed", None, "the command could not start: %s" % exc)
         return
-    write_private(folder / "started.json", json.dumps({
-        "pid": process.pid, "supervisor": os.getpid(), "at": time.time()}))
+    write_private(
+        folder / "started.json", json.dumps({"pid": process.pid, "supervisor": os.getpid(), "at": time.time()})
+    )
     assert process.stdout is not None
     pump = threading.Thread(target=output.pump, args=(process.stdout.fileno(),), daemon=True)
     pump.start()
@@ -908,15 +1003,25 @@ def machine_info(name: str = "") -> Dict[str, str]:
     encoding = "utf-8"
     if sys.platform == "win32":  # what programs write that do not know UTF-8: the console's code page
         encoding = "cp%d" % ctypes.windll.kernel32.GetOEMCP()
-    return {"name": name or host, "hostname": host, "os": family, "system": system, "user": _user(),
-            "home": str(Path.home()), "shell": Path(shell()).stem.lower(), "encoding": encoding, "program": VERSION,
-            "python": platform.python_version()}
+    return {
+        "name": name or host,
+        "hostname": host,
+        "os": family,
+        "system": system,
+        "user": _user(),
+        "home": str(Path.home()),
+        "shell": Path(shell()).stem.lower(),
+        "encoding": encoding,
+        "program": VERSION,
+        "python": platform.python_version(),
+    }
 
 
 @dataclass
 class Limits:
     """What the owner of this machine allows. Kept apart from the pairing, so that pairing again does not
     quietly allow what was refused before."""
+
     no_run: bool = False
     max_timeout: int = 0
 
@@ -949,8 +1054,12 @@ class Machine:
         self._journal = threading.Lock()
 
     def introduction(self) -> Dict[str, Any]:
-        return {"protocols": list(PROTOCOLS), "machine": machine_info(self.name),
-                "allows": [] if self.limits.no_run else ["run"], "max_timeout": self.limits.max_timeout}
+        return {
+            "protocols": list(PROTOCOLS),
+            "machine": machine_info(self.name),
+            "allows": [] if self.limits.no_run else ["run"],
+            "max_timeout": self.limits.max_timeout,
+        }
 
     def answer(self, method: str, params: Dict[str, Any], gone: threading.Event) -> Dict[str, Any]:
         if method == "ping":
@@ -1089,8 +1198,8 @@ class Connection:
             while True:
                 end = self._buffer.find(b"\n", self._searched)
                 if end >= 0:
-                    line = bytes(self._buffer[:end + 1])
-                    del self._buffer[:end + 1]
+                    line = bytes(self._buffer[: end + 1])
+                    del self._buffer[: end + 1]
                     self._searched = 0
                     return decode(line)
                 self._searched = len(self._buffer)
@@ -1267,9 +1376,16 @@ def _interface_addresses() -> List[Tuple[str, str]]:
 
     class Interface(c.Structure):
         pass
-    Interface._fields_ = [("next", c.POINTER(Interface)), ("name", c.c_char_p), ("flags", c.c_uint),
-                          ("address", c.c_void_p), ("mask", c.c_void_p), ("broadcast", c.c_void_p),
-                          ("data", c.c_void_p)]
+
+    Interface._fields_ = [
+        ("next", c.POINTER(Interface)),
+        ("name", c.c_char_p),
+        ("flags", c.c_uint),
+        ("address", c.c_void_p),
+        ("mask", c.c_void_p),
+        ("broadcast", c.c_void_p),
+        ("data", c.c_void_p),
+    ]
 
     def read(pointer: Optional[int]) -> str:
         if not pointer:
@@ -1281,6 +1397,7 @@ def _interface_addresses() -> List[Tuple[str, str]]:
         if family == socket.AF_INET6:
             return socket.inet_ntop(socket.AF_INET6, c.string_at(pointer + 8, 16))
         return ""
+
     library = c.CDLL(None, use_errno=True)
     first = c.POINTER(Interface)()
     if library.getifaddrs(c.byref(first)) != 0:
@@ -1345,8 +1462,9 @@ class Shout:
                 except OSError:
                     pass  # this network does not take it
 
-    def ask(self, message: Dict[str, Any], wait: float, stop: Optional[threading.Event] = None
-            ) -> Iterator[Tuple[Dict[str, Any], str]]:
+    def ask(
+        self, message: Dict[str, Any], wait: float, stop: Optional[threading.Event] = None
+    ) -> Iterator[Tuple[Dict[str, Any], str]]:
         data = encode(dict(message, mp=1))
         opened = self._open()
         end, turn = time.monotonic() + wait, 0.0
@@ -1414,6 +1532,7 @@ def forget_typed() -> None:
                 msvcrt.getwch()
         else:
             import termios
+
             termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     except Exception:  # not a terminal that can do it
         pass
@@ -1458,6 +1577,7 @@ class PairError(Exception):
 class Pairing:
     """What a machine keeps of its hub. The fingerprint tells it that it talks to that hub; the secret tells
     the hub that it is this machine."""
+
     fingerprint: bytes
     addresses: List[str]
     port: int
@@ -1470,9 +1590,15 @@ class Pairing:
     def load(cls, path: Path) -> Optional["Pairing"]:
         data = read_json(path)
         try:
-            found = cls(bytes.fromhex(data["fingerprint"]), [str(address) for address in data["addresses"]],
-                        int(data["port"]), str(data["device_id"]), str(data["secret"]), str(data.get("hub_name") or ""),
-                        str(data.get("bluetooth") or ""))
+            found = cls(
+                bytes.fromhex(data["fingerprint"]),
+                [str(address) for address in data["addresses"]],
+                int(data["port"]),
+                str(data["device_id"]),
+                str(data["secret"]),
+                str(data.get("hub_name") or ""),
+                str(data.get("bluetooth") or ""),
+            )
         except (KeyError, TypeError, ValueError):
             return None
         return found if len(found.fingerprint) == 32 and found.device_id and found.secret else None
@@ -1489,6 +1615,7 @@ class Pairing:
 @dataclass
 class Offer:
     """A computer that says it adds machines. Nothing of this is trusted: the six digits are."""
+
     name: str
     addresses: List[str]
     port: int
@@ -1530,16 +1657,19 @@ class Device:
             name = clean(hub["name"], 40)
         self.pairing = Pairing(link.fingerprint, addresses, port, device_id, secret, name, self.bluetooth)
         self.pairing.save(self.folder / "pairing.json")
-        self.person.say("Paired with %s. From now on it can run commands here as %s."
-                        % (self.pairing.name, _user() or "this user"))
+        self.person.say(
+            "Paired with %s. From now on it can run commands here as %s." % (self.pairing.name, _user() or "this user")
+        )
 
     def pair_by_digits(self) -> None:
         """Both people compare six digits, and both say yes. Without the question on this side any program on
         the network could answer in the hub's place, say yes to itself and get a command line here."""
         if not self.person.present():
-            raise PairError("there is no terminal to ask in, and the six digits need a yes from a person here. Pair "
-                            "by a line instead: run `%s pair --line` on the other computer and start this program "
-                            "with what it shows" % HUB_PROGRAM)
+            raise PairError(
+                "there is no terminal to ask in, and the six digits need a yes from a person here. Pair "
+                "by a line instead: run `%s pair --line` on the other computer and start this program "
+                "with what it shows" % HUB_PROGRAM
+            )
         link, offer = self._reach_a_hub()
         with link:
             nonce = os.urandom(16)
@@ -1566,8 +1696,10 @@ class Device:
 
     @staticmethod
     def _too_early(name: str) -> str:
-        return ("%s sent credentials before anybody here said yes. A hub never does that, so the connection was "
-                "closed and nothing was kept" % name)
+        return (
+            "%s sent credentials before anybody here said yes. A hub never does that, so the connection was "
+            "closed and nothing was kept" % name
+        )
 
     @staticmethod
     def _read_offer(answer: Dict[str, Any], offer: Offer) -> Tuple[str, bytes]:
@@ -1590,10 +1722,14 @@ class Device:
         say()
         say("    %s" % digits)
         say()
-        say("%s should now show a request from this machine (%s) with the same six digits."
-            % (name, self.name or socket.gethostname()))
-        say("Answer y only if it does. No request there, or other digits, means that some other program on this "
-            "network answered in its place: then answer n.")
+        say(
+            "%s should now show a request from this machine (%s) with the same six digits."
+            % (name, self.name or socket.gethostname())
+        )
+        say(
+            "Answer y only if it does. No request there, or other digits, means that some other program on this "
+            "network answered in its place: then answer n."
+        )
 
         def interrupted() -> str:
             # Until the answer here, the hub has only one thing to say: that its person refused.
@@ -1603,6 +1739,7 @@ class Device:
                 return "%s" % ear.error
             refused = ear.message.get("method") == "pair/refused"
             return self._refusal(ear.message, name) if refused else self._too_early(name)
+
         try:
             answer = self.person.ask("Does %s show %s? [y/N] " % (name, digits), interrupted)
         except Interrupted as exc:
@@ -1621,8 +1758,10 @@ class Device:
                 raise PairError("%s" % exc) from None
         say("Looking for a computer that adds machines. On that computer run:  %s pair" % HUB_PROGRAM)
         if is_ish() and not self.hub:
-            say("iOS lets iSH send no broadcasts. If nothing is found, start this program again with --hub and the "
-                "address which that command shows.")
+            say(
+                "iOS lets iSH send no broadcasts. If nothing is found, start this program again with --hub and the "
+                "address which that command shows."
+            )
         end, said = time.monotonic() + SEARCH_SECONDS, ""
         while True:
             offer = self._choose(end)
@@ -1633,8 +1772,9 @@ class Device:
                     said = "%s" % exc
                     say("Not reachable yet: %s" % said)
                 if time.monotonic() > end or self.stopping.wait(3.0):
-                    raise PairError("the computer could not be reached (%s). Run `%s pair` on it"
-                                    % (said, HUB_PROGRAM)) from None
+                    raise PairError(
+                        "the computer could not be reached (%s). Run `%s pair` on it" % (said, HUB_PROGRAM)
+                    ) from None
                 continue
             if offer.tag and hub_tag(link.fingerprint) != offer.tag:
                 link.close()
@@ -1654,8 +1794,10 @@ class Device:
             return Offer("", [host], port, "")
         first = next(self._offers(max(0.0, end - time.monotonic())), None)
         if first is None:
-            raise PairError("no computer on this network adds machines now. Run `%s pair` on it, or start this program "
-                            "with --hub and its address" % HUB_PROGRAM)
+            raise PairError(
+                "no computer on this network adds machines now. Run `%s pair` on it, or start this program "
+                "with --hub and its address" % HUB_PROGRAM
+            )
         found = {first.tag: first}
         for offer in self._offers(SETTLE_SECONDS):
             known = found.setdefault(offer.tag, offer)
@@ -1675,8 +1817,14 @@ class Device:
     def _prove(self, link: Connection, method: str, key: bytes, wait: float, **more: Any) -> Dict[str, Any]:
         nonce = os.urandom(16)
         try:
-            return link.ask(method, wait, nonce=nonce.hex(), proof=proof(key, "device", link.fingerprint, nonce).hex(),
-                            **more, **self.machine.introduction())
+            return link.ask(
+                method,
+                wait,
+                nonce=nonce.hex(),
+                proof=proof(key, "device", link.fingerprint, nonce).hex(),
+                **more,
+                **self.machine.introduction(),
+            )
         except RpcError as exc:
             raise PairError("the other computer refused: %s" % exc) from None
 
@@ -1704,8 +1852,10 @@ class Device:
         key = os.urandom(16)
         code, tag = make_code(key), code_tag(key)
         say = self.person.say
-        say("To add this machine, type this code on the other computer (`%s pair --code CODE`) or give the agent "
-            "there a screenshot of it:" % HUB_PROGRAM)
+        say(
+            "To add this machine, type this code on the other computer (`%s pair --code CODE`) or give the agent "
+            "there a screenshot of it:" % HUB_PROGRAM
+        )
         say()
         say("    %s" % code)
         say()
@@ -1752,8 +1902,12 @@ class Device:
         return port, fingerprint
 
     def _write_code(self, code: str) -> Optional[Path]:
-        text = ("%s\n\nThis code adds the machine %s to %s on another computer. It is good for %d minutes.\n"
-                % (code, self.name or socket.gethostname(), HUB_PROGRAM, round(CODE_SECONDS / 60)))
+        text = "%s\n\nThis code adds the machine %s to %s on another computer. It is good for %d minutes.\n" % (
+            code,
+            self.name or socket.gethostname(),
+            HUB_PROGRAM,
+            round(CODE_SECONDS / 60),
+        )
         for folder in (Path.cwd(), self.folder):
             try:
                 write_private(folder / CODE_FILE, text)
@@ -1770,7 +1924,8 @@ class Device:
         except OSError as exc:
             raise ConnectionError(
                 "Bluetooth to %s failed: %s. The two computers must be paired in the system's own Bluetooth settings "
-                "and be near each other, and Bluetooth must be switched on in the hub" % (address, exc)) from None
+                "and be near each other, and Bluetooth must be switched on in the hub" % (address, exc)
+            ) from None
 
     def _dial(self, pairing: Pairing) -> Connection:
         """The hub this machine is paired with, wherever it is by now."""
@@ -1791,6 +1946,7 @@ class Device:
                 port = answer.get("port")
                 if answer.get("type") == "here" and isinstance(port, int) and 0 < port < 65536:
                     yield address, port
+
         link, (address, port) = connect_first(places(), pairing.fingerprint)
         addresses = ([address] + [other for other in pairing.addresses if other != address])[:8]
         if (addresses, port) != (pairing.addresses, pairing.port):
@@ -1846,17 +2002,21 @@ class Device:
         return 0
 
     def _greet(self, link: Connection, pairing: Pairing) -> None:
-        self.person.say("%s  Connected to %s (%s). Ctrl+C ends this program."
-                        % (time.strftime("%H:%M:%S"), pairing.name, link.place))
+        self.person.say(
+            "%s  Connected to %s (%s). Ctrl+C ends this program."
+            % (time.strftime("%H:%M:%S"), pairing.name, link.place)
+        )
         if is_ish():
-            self.person.say("iOS pauses iSH while another app is in front: this machine goes offline then and comes "
-                            "back by itself.")
+            self.person.say(
+                "iOS pauses iSH while another app is in front: this machine goes offline then and comes back by itself."
+            )
 
     def _ended(self, pairing: Pairing, why: str) -> int:
         self.machine.jobs.stop_all()
         self.forget()
-        self.person.say("%s ended the pairing (%s). It is erased here too; to come back, pair again."
-                        % (pairing.name, why))
+        self.person.say(
+            "%s ended the pairing (%s). It is erased here too; to come back, pair again." % (pairing.name, why)
+        )
         return 3
 
     def _session(self, link: Connection, pairing: Pairing) -> Optional[int]:
@@ -1883,6 +2043,7 @@ class Device:
                 answer(number, method, params)
             finally:
                 slots.release()
+
         try:
             while True:
                 message = link.receive(IDLE)
@@ -1890,8 +2051,10 @@ class Device:
                 if method == "revoked":
                     return self._ended(pairing, "this machine was removed there")
                 if method == "replaced":
-                    self.person.say("Another program connected to %s as this machine: its pairing was copied to "
-                                    "another computer. This program ends." % pairing.name)
+                    self.person.say(
+                        "Another program connected to %s as this machine: its pairing was copied to "
+                        "another computer. This program ends." % pairing.name
+                    )
                     return 1
                 if not isinstance(method, str) or number is None:
                     continue
@@ -1900,8 +2063,13 @@ class Device:
                 elif slots.acquire(blocking=False):
                     threading.Thread(target=answer_and_free, args=(number, method, params), daemon=True).start()
                 else:
-                    link.send({"jsonrpc": "2.0", "id": number,
-                               "error": {"code": BUSY, "message": "%d requests are waiting already" % MAX_REQUESTS}})
+                    link.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": number,
+                            "error": {"code": BUSY, "message": "%d requests are waiting already" % MAX_REQUESTS},
+                        }
+                    )
         finally:
             gone.set()
 
@@ -1933,6 +2101,7 @@ def _checked(read: Callable[[str], Any]) -> Callable[[str], str]:
         except ValueError as exc:
             raise argparse.ArgumentTypeError("%s" % exc) from None
         return text
+
     return check
 
 
@@ -1944,20 +2113,31 @@ def _seconds(text: str) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog=PROGRAM, description="Lets %s on another computer work on this machine. Without a command: connect, "
-                                  "or pair first when this machine is not paired yet." % HUB_PROGRAM)
+        prog=PROGRAM,
+        description="Lets %s on another computer work on this machine. Without a command: connect, "
+        "or pair first when this machine is not paired yet." % HUB_PROGRAM,
+    )
     parser.add_argument("--version", action="version", version="%s %s" % (PROGRAM, VERSION))
-    parser.add_argument("--hub", metavar="HOST[:PORT]", type=_checked(read_place),
-                        help="where the other computer is, when it is not found by itself (a VPN, iSH)")
+    parser.add_argument(
+        "--hub",
+        metavar="HOST[:PORT]",
+        type=_checked(read_place),
+        help="where the other computer is, when it is not found by itself (a VPN, iSH)",
+    )
     parser.add_argument("--name", default="", help="what this machine calls itself")
-    parser.add_argument("--bluetooth", metavar="ADDRESS[@CHANNEL]", type=_checked(read_bluetooth),
-                        help="pair over Bluetooth, after the two computers were paired in the system's settings")
+    parser.add_argument(
+        "--bluetooth",
+        metavar="ADDRESS[@CHANNEL]",
+        type=_checked(read_bluetooth),
+        help="pair over Bluetooth, after the two computers were paired in the system's settings",
+    )
     limits = parser.add_argument_group("limits", "kept until changed; the other computer cannot change them")
     runs = limits.add_mutually_exclusive_group()
     runs.add_argument("--no-run", dest="no_run", action="store_true", default=None, help="refuse every command")
     runs.add_argument("--run", dest="no_run", action="store_false", default=None, help="run commands again")
-    limits.add_argument("--max-timeout", type=_seconds, metavar="SECONDS",
-                        help="the longest that one command may run; 0 for no limit")
+    limits.add_argument(
+        "--max-timeout", type=_seconds, metavar="SECONDS", help="the longest that one command may run; 0 for no limit"
+    )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     commands.add_parser("pair", help="pair with the line the other computer shows").add_argument("line")
     commands.add_parser("code", help="show a code to pair by")

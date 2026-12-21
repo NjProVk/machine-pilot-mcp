@@ -30,6 +30,7 @@ async def connect(folder):
     def make(name="a test", **options):
         made.append(HubClient(name, folder=folder, **options))
         return made[-1]
+
     yield make
     for one in made:
         await one.close()
@@ -61,6 +62,7 @@ async def online(client, name):
     async def look():
         rows = (await client.call("machines"))["machines"]
         return any(row["name"] == name and row["online"] for row in rows)
+
     for _ in range(600):
         if await look():
             return
@@ -86,7 +88,9 @@ async def test_two_programs_see_the_same_machine_and_a_killed_hub_comes_back(con
     assert result["parts"][0]["exit_code"] == 0
 
 
-async def test_a_hub_killed_in_the_middle_of_a_command_neither_loses_nor_repeats_it(connect, programs, folder, tmp_path):
+async def test_a_hub_killed_in_the_middle_of_a_command_neither_loses_nor_repeats_it(
+    connect, programs, folder, tmp_path
+):
     client = connect()
     await pair(client, programs, folder)
     count = tmp_path / "count"
@@ -144,9 +148,12 @@ async def test_a_program_in_the_hubs_place_is_not_believed(folder):
     async def pretend(reader, writer):
         with contextlib.suppress(OSError):
             heard.append(json.loads(await reader.readline()))
-            writer.write(device.encode({"id": 1, "result": {"api": 1, "version": "9", "nonce": "00" * 16, "proof": "00" * 32}}))
+            writer.write(
+                device.encode({"id": 1, "result": {"api": 1, "version": "9", "nonce": "00" * 16, "proof": "00" * 32}})
+            )
             heard.append(await reader.readline())
             writer.close()
+
     server = await asyncio.start_server(pretend, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     device.write_private(folder / "hub.json", json.dumps({"port": port, "key": "ab" * 32, "pid": 1, "version": "9"}))
@@ -171,10 +178,19 @@ async def test_a_limited_client_cannot_look_or_reach_further(served, hub, progra
         await pair(whole, programs, folder, "db1")
         await whole.call("machine/label", on=["web1"], add=["prod"])
         assert [row["name"] for row in (await limited.call("machines"))["machines"]] == ["web1"]
-        for method, params in {"machine/label": {"on": ["web1"], "add": ["x"]}, "machine/rename": {"machine": "web1", "name": "x"},
-                               "machine/remove": {"machine": "web1"}, "pair/open": {}, "pair/line": {}, "pair/code": {"code": "x"},
-                               "requests": {}, "pair/answer": {"request": "r1", "yes": True}, "config": {}, "stop": {},
-                               "journal": {}}.items():  # fmt: skip
+        for method, params in {
+            "machine/label": {"on": ["web1"], "add": ["x"]},
+            "machine/rename": {"machine": "web1", "name": "x"},
+            "machine/remove": {"machine": "web1"},
+            "pair/open": {},
+            "pair/line": {},
+            "pair/code": {"code": "x"},
+            "requests": {},
+            "pair/answer": {"request": "r1", "yes": True},
+            "config": {},
+            "stop": {},
+            "journal": {},
+        }.items():
             with pytest.raises(HubError, match="--only"):
                 await limited.call(method, **params)
         with pytest.raises(HubError, match="no machine fits db1"):
@@ -188,12 +204,16 @@ async def test_mistakes_are_answered_in_words(served, folder):
     client = HubClient("a test", folder=folder)
     try:
         for method, params, words in (
-            ("no/such", {}, "no/such"), ("run", {"command": "x", "on": ["web1"]}, "no machines yet"),
-            ("run", {"command": 5, "on": ["web1"]}, "command"), ("run", {"command": "x", "on": "web1"}, "on"),
-            ("job/read", {"job": "j1"}, "no job"), ("pair/code", {"code": "MP-1"}, "27 characters"),
+            ("no/such", {}, "no/such"),
+            ("run", {"command": "x", "on": ["web1"]}, "no machines yet"),
+            ("run", {"command": 5, "on": ["web1"]}, "command"),
+            ("run", {"command": "x", "on": "web1"}, "on"),
+            ("job/read", {"job": "j1"}, "no job"),
+            ("pair/code", {"code": "MP-1"}, "27 characters"),
             ("pair/answer", {"request": "r9", "yes": True}, "no machine waits"),
-            ("config", {"set": {"port": "x"}}, "port"), ("machine/rename", {"machine": "x", "name": "y"}, "no machines yet"),
-        ):  # fmt: skip
+            ("config", {"set": {"port": "x"}}, "port"),
+            ("machine/rename", {"machine": "x", "name": "y"}, "no machines yet"),
+        ):
             with pytest.raises(HubError, match=words):
                 await client.call(method, **params)
         assert (await client.call("status"))["listening"] == []
@@ -208,6 +228,7 @@ async def test_a_watching_client_hears_of_changes(served, hub, folder):
     async def listen():
         async for what in client.watch():
             heard.append(what)
+
     listening = asyncio.create_task(listen())
     await until(lambda: hub.watchers)
     await hub.open_window(30)
@@ -266,8 +287,17 @@ def test_the_hub_process_leaves_no_window_and_no_open_streams(folder):
     assert "Traceback" not in (folder / "hub.log").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(("one", "other", "newer"), [("0.2.0", "0.1.9", True), ("0.10.0", "0.9.0", True), ("1.0", "1.0.0", False),
-                                                     ("0.1.0", "0.1.0", False), ("0.1.0", "0.2.0", False), ("x", "0.1.0", False)])  # fmt: skip
+@pytest.mark.parametrize(
+    ("one", "other", "newer"),
+    [
+        ("0.2.0", "0.1.9", True),
+        ("0.10.0", "0.9.0", True),
+        ("1.0", "1.0.0", False),
+        ("0.1.0", "0.1.0", False),
+        ("0.1.0", "0.2.0", False),
+        ("x", "0.1.0", False),
+    ],
+)
 def test_versions_are_compared_by_their_numbers(one, other, newer):
     assert control.is_newer(one, other) is newer
     assert sys.version_info >= (3, 11)

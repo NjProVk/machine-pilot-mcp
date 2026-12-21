@@ -57,8 +57,17 @@ class Request:
     outcome: asyncio.Future[Machine | None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
     def public(self) -> dict[str, Any]:
-        return {"id": self.id, "how": self.how, "machine": self.machine, "address": self.address, "via": self.via,
-                "until": self.until, "digits": self.digits, "name": self.name, "labels": self.labels}  # fmt: skip
+        return {
+            "id": self.id,
+            "how": self.how,
+            "machine": self.machine,
+            "address": self.address,
+            "via": self.via,
+            "until": self.until,
+            "digits": self.digits,
+            "name": self.name,
+            "labels": self.labels,
+        }
 
 
 @dataclass
@@ -79,9 +88,21 @@ class _Search:
 
 
 class Pairing:
-    def __init__(self, identity: Identity, hub_name: Callable[[], str], port: Callable[[], int], machines: Machines,
-                 changed: Callable[[str], None]):  # fmt: skip
-        self.identity, self.hub_name, self.port, self.machines, self.changed = identity, hub_name, port, machines, changed
+    def __init__(
+        self,
+        identity: Identity,
+        hub_name: Callable[[], str],
+        port: Callable[[], int],
+        machines: Machines,
+        changed: Callable[[str], None],
+    ):
+        self.identity, self.hub_name, self.port, self.machines, self.changed = (
+            identity,
+            hub_name,
+            port,
+            machines,
+            changed,
+        )
         self.waiting: dict[str, Request] = {}
         self.window_until = 0.0
         self._numbers = itertools.count(1)
@@ -141,7 +162,9 @@ class Pairing:
                 return await asyncio.shield(search.found)
         except TimeoutError:
             if search.heard:
-                raise NoRequest("the machine was heard but did not reach this computer: a firewall may stop it") from None
+                raise NoRequest(
+                    "the machine was heard but did not reach this computer: a firewall may stop it"
+                ) from None
             raise NoRequest(
                 "the machine was not heard. Does it show this code now, and is it on the same network? Over a VPN, "
                 f"start it with --hub and this computer's address, or use `{device.HUB_PROGRAM} pair --line`"
@@ -151,8 +174,9 @@ class Pairing:
                 del self._searches[tag]
             self.changed("window")
 
-    async def answer(self, request_id: str, yes: bool, by: str, name: str = "", labels: list[str] | None = None
-                     ) -> Machine | None:  # fmt: skip
+    async def answer(
+        self, request_id: str, yes: bool, by: str, name: str = "", labels: list[str] | None = None
+    ) -> Machine | None:
         """A person's answer. Gives the machine once it is added; None after a no. NoRequest when the machine does
         not wait any more, or when its own user says no."""
         request = self.waiting.get(request_id)
@@ -215,7 +239,9 @@ class Pairing:
             raise WrongSecret(device.PAIRING_REFUSED, "this line does not match")
         self._line = None  # one line, one machine
         self.changed("window")
-        await self._admit(stream, number, Request("", "line", _described(params), stream.address, stream.via, 0), params)
+        await self._admit(
+            stream, number, Request("", "line", _described(params), stream.address, stream.via, 0), params
+        )
 
     async def _by_code(self, stream: Stream, number: Any, params: dict[str, Any]) -> None:
         tag = params.get("tag")
@@ -230,13 +256,21 @@ class Pairing:
     async def _by_digits(self, stream: Stream, number: Any, params: dict[str, Any]) -> None:
         commit, address = params.get("commit"), stream.address
         if not self.window_open:
-            raise RpcError(device.NOT_PAIRING, f"{self.hub_name()} is not adding machines now. "
-                                               f"Run `{device.HUB_PROGRAM} pair` on it")  # fmt: skip
+            raise RpcError(
+                device.NOT_PAIRING,
+                f"{self.hub_name()} is not adding machines now. Run `{device.HUB_PROGRAM} pair` on it",
+            )
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{64}", commit):
             raise RpcError(device.INVALID_PARAMS, "commit is a SHA-256 in hexadecimal")
-        if address in self._busy or self._paused.get(address, 0.0) > time.monotonic() or len(self.waiting) >= MAX_WAITING:
-            raise RpcError(device.PAIRING_REFUSED, "a request from this address is waiting or has just ended. "
-                                                   "Try again in a minute")  # fmt: skip
+        if (
+            address in self._busy
+            or self._paused.get(address, 0.0) > time.monotonic()
+            or len(self.waiting) >= MAX_WAITING
+        ):
+            raise RpcError(
+                device.PAIRING_REFUSED,
+                "a request from this address is waiting or has just ended. Try again in a minute",
+            )
         self._attempts += 1
         if self._attempts > MAX_ATTEMPTS:
             self.close_window()
@@ -263,8 +297,15 @@ class Pairing:
                 self._paused[address] = time.monotonic() + REFUSAL_PAUSE
 
     def _wait(self, how: str, stream: Stream, params: dict[str, Any], **more: Any) -> Request:
-        request = Request(f"r{next(self._numbers)}", how, _described(params), stream.address, stream.via,
-                          time.time() + REQUEST_SECONDS, **more)  # fmt: skip
+        request = Request(
+            f"r{next(self._numbers)}",
+            how,
+            _described(params),
+            stream.address,
+            stream.via,
+            time.time() + REQUEST_SECONDS,
+            **more,
+        )
         self.waiting[request.id] = request
         self.changed("request")
         return request

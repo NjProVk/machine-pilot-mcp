@@ -1,4 +1,5 @@
 """A paired machine at work: what it tells the hub, what it answers, how it comes back after a break."""
+
 import asyncio
 import base64
 import os
@@ -73,8 +74,14 @@ def test_waiting_for_one_job_does_not_hold_up_the_rest(hub, program):
     caller, _ = welcome(hub)
     caller.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(30)"))
     for number in range(10, 30):
-        caller.write({"jsonrpc": "2.0", "id": number, "method": "job/read",
-                      "params": {"id": "job-00000001", "wait": 20, "until": "end"}})
+        caller.write(
+            {
+                "jsonrpc": "2.0",
+                "id": number,
+                "method": "job/read",
+                "params": {"id": "job-00000001", "wait": 20, "until": "end"},
+            }
+        )
     started = time.monotonic()
     assert caller.ask(2, "ping")["result"] == {}
     assert caller.ask(3, "job/stop", id="job-00000001")["result"]["reason"] == "stopped"
@@ -94,17 +101,23 @@ def test_the_owner_can_refuse_commands(hub):
     program.stop()
 
 
-@pytest.mark.parametrize(("method", "params", "code"), [
-    ("nothing/here", {}, device.METHOD_NOT_FOUND), ("job/start", {}, device.INVALID_PARAMS),
-    ("job/start", {"id": "job-00000001", "command": 5}, device.INVALID_PARAMS),
-    ("job/start", {"id": "job-00000001", "command": "echo hi", "stop_after": "soon"}, device.INVALID_PARAMS),
-    ("job/start", {"id": "job-00000001", "command": "echo hi", "cwd": 5}, device.INVALID_PARAMS),
-    ("job/start", {"id": "../../00000001", "command": "echo hi"}, device.INVALID_PARAMS),
-    ("job/read", {"id": "job-00000001"}, device.NO_SUCH_JOB),
-    ("job/read", {"id": "job-00000001", "offset": True}, device.INVALID_PARAMS),
-    ("job/read", {"id": "job-00000001", "limit": -1}, device.INVALID_PARAMS),
-    ("job/read", {"id": "job-00000001", "wait": 1e9}, device.NO_SUCH_JOB),
-    ("job/stop", {}, device.INVALID_PARAMS), ("job/stop", [], device.INVALID_REQUEST)])
+@pytest.mark.parametrize(
+    ("method", "params", "code"),
+    [
+        ("nothing/here", {}, device.METHOD_NOT_FOUND),
+        ("job/start", {}, device.INVALID_PARAMS),
+        ("job/start", {"id": "job-00000001", "command": 5}, device.INVALID_PARAMS),
+        ("job/start", {"id": "job-00000001", "command": "echo hi", "stop_after": "soon"}, device.INVALID_PARAMS),
+        ("job/start", {"id": "job-00000001", "command": "echo hi", "cwd": 5}, device.INVALID_PARAMS),
+        ("job/start", {"id": "../../00000001", "command": "echo hi"}, device.INVALID_PARAMS),
+        ("job/read", {"id": "job-00000001"}, device.NO_SUCH_JOB),
+        ("job/read", {"id": "job-00000001", "offset": True}, device.INVALID_PARAMS),
+        ("job/read", {"id": "job-00000001", "limit": -1}, device.INVALID_PARAMS),
+        ("job/read", {"id": "job-00000001", "wait": 1e9}, device.NO_SUCH_JOB),
+        ("job/stop", {}, device.INVALID_PARAMS),
+        ("job/stop", [], device.INVALID_REQUEST),
+    ],
+)
 def test_a_wrong_request_is_answered_and_harms_nothing(hub, program, method, params, code):
     Running(program.serve)
     caller, _ = welcome(hub)
@@ -113,8 +126,11 @@ def test_a_wrong_request_is_answered_and_harms_nothing(hub, program, method, par
     assert caller.ask(2, "ping")["result"] == {}
 
 
-@pytest.mark.parametrize("garbage", [b"GET / HTTP/1.1\r\n\r\n", b"[1, 2]\n", b"\x00\xff\xfe\n", b'{"id": 1, "met',
-                                     b"x" * (device.MAX_LINE + 2)], ids=["http", "list", "bytes", "cut", "endless"])
+@pytest.mark.parametrize(
+    "garbage",
+    [b"GET / HTTP/1.1\r\n\r\n", b"[1, 2]\n", b"\x00\xff\xfe\n", b'{"id": 1, "met', b"x" * (device.MAX_LINE + 2)],
+    ids=["http", "list", "bytes", "cut", "endless"],
+)
 def test_garbage_ends_the_connection_not_the_program(hub, program, garbage):
     Running(program.serve)
     caller, _ = welcome(hub)
@@ -244,6 +260,7 @@ def test_long_messages_pass_both_ways_at_once(hub):
         ready.set()
         await end.wait()
         server.close()
+
     listening = Running(lambda: asyncio.run(listen()))
     assert ready.wait(10)
     link = device.Connection(socket.create_connection(("127.0.0.1", port[0])), "here")
@@ -276,6 +293,7 @@ def test_bluetooth_carries_the_same_connection(hub, monkeypatch):
     def stand_in(address, channel, timeout):
         asked.append((address, channel))
         return socket.create_connection(("127.0.0.1", hub.port), timeout)
+
     monkeypatch.setattr(device, "bluetooth_connect", stand_in)
     folder = device.make_private(device.state_folder() / "device")
     device.Pairing(hub.fingerprint, [], hub.port, "m1", "s", "DESK", "C0:BF:BE:9B:D7:D7").save(folder / "pairing.json")

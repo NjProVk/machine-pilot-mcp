@@ -95,8 +95,17 @@ def _read(path: Path) -> dict[str, Any]:
 
 # Machines -----------------------------------------------------------------------------------------------
 # What a machine says of itself, and how much of it is believed. A stranger's text is shown to a model.
-_INFO = {"hostname": 64, "os": 16, "system": 48, "user": 64, "home": 200, "shell": 16, "encoding": 16, "program": 16,
-         "python": 16}  # fmt: skip
+_INFO = {
+    "hostname": 64,
+    "os": 16,
+    "system": 48,
+    "user": 64,
+    "home": 200,
+    "shell": 16,
+    "encoding": 16,
+    "program": 16,
+    "python": 16,
+}
 
 
 def clean_info(given: Any) -> dict[str, str]:
@@ -137,7 +146,9 @@ def load_machines(path: Path) -> list[Machine]:
         rows = _read(path).get("machines", [])
         return [Machine(**{key: value for key, value in row.items() if key in known}) for row in rows]
     except (AttributeError, TypeError) as exc:
-        raise StoreError(f"{path} is not a list of machines ({exc}). Repair it, or move it away to start without it") from None
+        raise StoreError(
+            f"{path} is not a list of machines ({exc}). Repair it, or move it away to start without it"
+        ) from None
 
 
 def save_machines(path: Path, machines: list[Machine]) -> None:

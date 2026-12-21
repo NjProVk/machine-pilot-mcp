@@ -28,6 +28,7 @@ from .store import Journal, Machine
 
 FOLLOW = 50.0  # one question about a running job lasts this long
 PROGRESS_EVERY = 5.0
+BUSY_PAUSE = 2.0
 COME_BACK = 300.0  # how long a rollout waits for a machine that went away in the middle of its turn
 KEEP_CALLS, KEEP_SECONDS = 200, 7 * 86400
 FOREVER = float("inf")
@@ -117,9 +118,11 @@ class Calls:
         self.machines, self.journal, self.changed = machines, journal, changed
         self._calls = {call.number: call for call in self._load()}
         self._work: dict[int, asyncio.Task[None]] = {}  # follows a call to its end, whether or not anybody waits
+        self._resumed: set[int] = set()  # begun by an earlier hub, and its client has not come back for it
         self._rollouts: set[int] = set()
-        self._stopped: set[int] = set()
-        self._preparing: dict[str, asyncio.Event] = {}  # token: set when the client takes the call back
+        self._starting: dict[str, asyncio.Event] = {}  # jobs whose start was sent; set when it is answered
+        self._stopped: set[str] = set()  # jobs that somebody has stopped
+        self._preparing: list[tuple[str, asyncio.Event]] = []  # a token, and what is set when its client takes it back
 
     # On the disk -----------------------------------------------------------------------------------------
     def _load(self) -> Iterable[Call]:
@@ -127,8 +130,12 @@ class Calls:
         for path in self.folder.glob("j*.json"):
             data = device.read_json(path)
             try:
-                parts = [Part(**{key: value for key, value in part.items() if key in known_parts}) for part in data["parts"]]
-                yield Call(**{key: value for key, value in data.items() if key in known and key != "parts"}, parts=parts)
+                parts = [
+                    Part(**{key: value for key, value in part.items() if key in known_parts}) for part in data["parts"]
+                ]
+                yield Call(
+                    **{key: value for key, value in data.items() if key in known and key != "parts"}, parts=parts
+                )
             except (AttributeError, KeyError, TypeError):
                 continue  # the machines know their jobs themselves; only the number is lost
 
@@ -152,30 +159,64 @@ class Calls:
         """A rollout is under way: nobody else would start the machines that are still to come."""
         return bool(self._rollouts)
 
-    async def run(self, command: str, on: Sequence[str], *, cwd: str = "", wait: float = 50.0,
-                  stop_after: float = device.STOP_AFTER, one_by_one: bool = False, token: str = "", client: str = "",
-                  only: str = "", progress: Progress | None = None, budget: int = BUDGET) -> dict[str, Any]:  # fmt: skip
+    async def run(
+        self,
+        command: str,
+        on: Sequence[str],
+        *,
+        cwd: str = "",
+        wait: float = 50.0,
+        stop_after: float = device.STOP_AFTER,
+        one_by_one: bool = False,
+        token: str = "",
+        client: str = "",
+        only: str = "",
+        progress: Progress | None = None,
+        budget: int = BUDGET,
+    ) -> dict[str, Any]:
         """Start a command and wait for its end, but not longer than told. Gives the call as show() does."""
         until, token = time.monotonic() + wait, token or secrets.token_hex(8)
-        call = next((call for call in self._calls.values() if call.token == token), None)
+        call = self._known(token)
         if call is None:
             rows = await self._all_here(self.machines.select(on, only), until, token)
-            call = self._make(rows, command, cwd, stop_after, one_by_one, token, client)
-        if call.number not in self._work:
+            # Known by now when the client lost a connection and asked again over the next one.
+            call = self._known(token) or self._make(rows, command, cwd, stop_after, one_by_one, token, client)
+        if self._abandoned(call) and not call.over:
             # New, or begun under an earlier hub whose client has come back for it.
+            if call.number in self._work:
+                self._work[call.number].cancel()
+                self._resumed.discard(call.number)
             self._work[call.number] = asyncio.create_task(self._carry(call, until))
         await self._wait(call, until, progress)
         return await self.show(call, call.parts, budget)
+
+    def _known(self, token: str) -> Call | None:
+        return next((call for call in self._calls.values() if call.token == token), None)
+
+    def _abandoned(self, call: Call) -> bool:
+        """Nobody would start the machines of this call that are still to come."""
+        return call.number not in self._work or call.number in self._resumed
+
+    def resume(self) -> None:
+        """Find out what became of the commands that an earlier hub left behind."""
+        for call in self._calls.values():
+            if any(part.state in ("running", "unknown") for part in call.parts):
+                self._resumed.add(call.number)
+                self._work[call.number] = asyncio.create_task(self._follow_all(call))
 
     async def _all_here(self, rows: list[Machine], until: float, token: str) -> list[Machine]:
         """Before anything starts, every machine must be there: half a rollout is worse than none."""
         refused = [row.name for row in rows if "run" not in row.allows]
         if refused:
-            raise CallError(f"{', '.join(refused)}: the owner of this machine does not let it run commands (--no-run). "
-                            "Nothing was started")  # fmt: skip
-        cancelled = self._preparing[token] = asyncio.Event()
+            raise CallError(
+                f"{', '.join(refused)}: the owner of this machine does not let it run commands (--no-run). "
+                "Nothing was started"
+            )
+        cancelled = asyncio.Event()
+        self._preparing.append((token, cancelled))
         reaching = asyncio.gather(
-            *(self.machines.reach(row, min(until, self.machines.settled_at)) for row in rows), return_exceptions=True
+            *(self.machines.reach(row, min(until, self.machines.back_by(row.id))) for row in rows),
+            return_exceptions=True,
         )
         giving_up = asyncio.create_task(cancelled.wait())
         try:
@@ -183,18 +224,22 @@ class Calls:
             await asyncio.wait(both, return_when=asyncio.FIRST_COMPLETED)
             if cancelled.is_set():
                 raise CallError("the request was cancelled. Nothing was started")
-            away = [f"{row.name}: {found}" for row, found in zip(rows, reaching.result(), strict=True)
-                    if isinstance(found, NotConnected)]  # fmt: skip
+            away = [
+                f"{row.name}: {found}"
+                for row, found in zip(rows, reaching.result(), strict=True)
+                if isinstance(found, NotConnected)
+            ]
             if away:
                 raise CallError(f"{'; '.join(away)}. Nothing was started on any machine")
         finally:
-            del self._preparing[token]
+            self._preparing.remove((token, cancelled))
             giving_up.cancel()
             reaching.cancel()
         return rows
 
-    def _make(self, rows: list[Machine], command: str, cwd: str, stop_after: float, one_by_one: bool, token: str,
-              client: str) -> Call:  # fmt: skip
+    def _make(
+        self, rows: list[Machine], command: str, cwd: str, stop_after: float, one_by_one: bool, token: str, client: str
+    ) -> Call:
         self._prune()
         number = max(self._calls, default=0) + 1
         # The part after the number tells this hub's jobs from those of another hub on the same machine.
@@ -229,27 +274,39 @@ class Calls:
             if part.succeeded:
                 continue
             for later in call.parts[index + 1 :]:
-                later.skip(f"not started: the command did not succeed on {part.name}")
+                if not later.over:
+                    later.skip(f"not started: the command did not succeed on {part.name}")
             self._save(call)
             self._work[call.number] = asyncio.create_task(self._follow_all(call))  # it may still be running there
             return
 
     async def _start(self, call: Call, part: Part, until: float) -> None:
         """Ask the machine to start its part. When the connection breaks, ask again under the same id."""
+        if part.state not in ("waiting", "unknown"):
+            return
         while part.state in ("waiting", "unknown"):
-            if call.number in self._stopped:
-                part.skip("stopped before it was started")
-                break
-            row = self.machines.get(part.machine)
-            if row is None:
-                part.skip("this machine was removed")
+            row, stopped = self.machines.get(part.machine), part.job in self._stopped
+            if row is None or stopped:
+                if part.state == "unknown":
+                    return  # it may have begun: _follow() finds out
+                part.skip("stopped before it was started" if stopped else "this machine was removed")
                 break
             try:
                 link = await self.machines.reach(row, until)
                 part.state = "unknown"
                 self._save(call)
-                status = await link.ask("job/start", id=part.job, command=call.command, cwd=call.cwd,
-                                        stop_after=call.stop_after, patience=device.START_WAIT + 10)  # fmt: skip
+                self._starting[part.job] = asyncio.Event()
+                try:
+                    status = await link.ask(
+                        "job/start",
+                        id=part.job,
+                        command=call.command,
+                        cwd=call.cwd,
+                        stop_after=call.stop_after,
+                        patience=device.START_WAIT + 10,
+                    )
+                finally:
+                    self._starting.pop(part.job).set()
             except LinkLost:
                 continue
             except NotConnected:
@@ -258,9 +315,14 @@ class Calls:
                 part.skip("the machine went away before the command was started")
                 break
             except RpcError as exc:
+                if exc.code == device.BUSY:
+                    await asyncio.sleep(BUSY_PAUSE)
+                    continue
                 part.fail("failed", exc.message)
                 break
             part.take(status)
+            if part.job in self._stopped:  # while the request was on its way
+                await self._stop(part)
         self._note(call, part)
 
     async def _follow(self, call: Call, part: Part, patience: float) -> None:
@@ -274,7 +336,10 @@ class Calls:
                 break
             try:
                 link = await self.machines.reach(row, time.monotonic() + (FOLLOW if patience is FOREVER else patience))
-                status = await link.ask("job/read", id=part.job, limit=0, wait=FOLLOW, until="end", patience=FOLLOW + 15)
+                async with link.long:
+                    status = await link.ask(
+                        "job/read", id=part.job, limit=0, wait=FOLLOW, until="end", patience=FOLLOW + 15
+                    )
             except LinkLost:
                 continue
             except NotConnected:
@@ -282,6 +347,9 @@ class Calls:
                     return
                 continue
             except RpcError as exc:
+                if exc.code == device.BUSY:
+                    await asyncio.sleep(BUSY_PAUSE)
+                    continue
                 self._refused(part, exc)
                 break
             part.take(status)
@@ -293,6 +361,7 @@ class Calls:
         finally:
             if self._work.get(call.number) is asyncio.current_task():
                 del self._work[call.number]
+                self._resumed.discard(call.number)
 
     @staticmethod
     def _refused(part: Part, exc: RpcError) -> None:
@@ -306,8 +375,16 @@ class Calls:
     def _note(self, call: Call, part: Part) -> None:
         self._save(call)
         if part.over:
-            self.journal.write("end", client=call.client, job=call.id, machine=part.name, state=part.state,
-                               reason=part.reason, exit_code=part.exit_code, seconds=part.seconds)  # fmt: skip
+            self.journal.write(
+                "end",
+                client=call.client,
+                job=call.id,
+                machine=part.name,
+                state=part.state,
+                reason=part.reason,
+                exit_code=part.exit_code,
+                seconds=part.seconds,
+            )
 
     async def _wait(self, call: Call, until: float, progress: Progress | None = None) -> None:
         """Until the call is over or the time is up. The work goes on when the one who waits is gone."""
@@ -320,7 +397,9 @@ class Calls:
             if progress is not None and not call.over:
                 done = [part for part in call.parts if part.over]
                 names = [part.name for part in call.parts if not part.over]
-                progress(len(done), len(call.parts), f"waiting for {', '.join(names[:5])}{'...' if len(names) > 5 else ''}")
+                progress(
+                    len(done), len(call.parts), f"waiting for {', '.join(names[:5])}{'...' if len(names) > 5 else ''}"
+                )
 
     # Asking about a call ---------------------------------------------------------------------------------
     def find(self, job: str, only: str = "") -> tuple[Call, list[Part]]:
@@ -354,21 +433,35 @@ class Calls:
 
     def _describe(self, call: Call, parts: Sequence[Part]) -> dict[str, Any]:
         return {
-            "job": call.id, "command": call.command, "cwd": call.cwd, "one_by_one": call.one_by_one, "at": call.at,
+            "job": call.id,
+            "command": call.command,
+            "cwd": call.cwd,
+            "one_by_one": call.one_by_one,
+            "at": call.at,
             "client": call.client,
             "parts": [dict(asdict(part), connected=self.machines.online(part.machine)) for part in parts],
-        }  # fmt: skip
+        }
 
-    async def read(self, job: str, *, offset: int | None = None, wait: float = 0.0, only: str = "",
-                   progress: Progress | None = None, budget: int = BUDGET) -> dict[str, Any]:  # fmt: skip
+    async def read(
+        self,
+        job: str,
+        *,
+        offset: int | None = None,
+        wait: float = 0.0,
+        only: str = "",
+        progress: Progress | None = None,
+        budget: int = BUDGET,
+    ) -> dict[str, Any]:
         call, parts = self.find(job, only)
         if offset is not None and len(parts) != 1:
             raise CallError(f'name one machine to read on from an offset: "{call.id}/{parts[0].name}"')
-        if not call.over and call.number not in self._work:
+        if not call.over and self._abandoned(call):
             for part in call.parts:
                 if part.state == "waiting":  # its turn was to come under a hub that is no more
                     part.skip("not started: the hub ended before its turn")
-            self._work[call.number] = asyncio.create_task(self._follow_all(call))
+            self._save(call)
+            if call.number not in self._work:
+                self._work[call.number] = asyncio.create_task(self._follow_all(call))
         await self._wait(call, time.monotonic() + wait, progress)
         return await self.show(call, parts, budget, offset)
 
@@ -376,19 +469,27 @@ class Calls:
         """End the command, and everything it started, on the machines meant."""
         call, parts = self.find(job, only)
         self.journal.write("stop", client=by, job=call.id, machines=[part.name for part in parts])
-        away = [part.name for part in parts if part.state in ("running", "unknown") and not self.machines.online(part.machine)]
-        if len(parts) == len(call.parts):
-            self._stopped.add(call.number)
+        away = [
+            part.name
+            for part in parts
+            if part.state in ("running", "unknown") and not self.machines.online(part.machine)
+        ]
+        self._stopped.update(part.job for part in parts)
         for part in parts:
             if part.state == "waiting":
                 part.skip("stopped before it was started")
         await asyncio.gather(*(self._stop(part) for part in parts))
         self._save(call)
         if away:
-            raise CallError(f"{', '.join(away)}: not connected, so the command goes on there. Try again when it is back")
+            raise CallError(
+                f"{', '.join(away)}: not connected, so the command goes on there. Try again when it is back"
+            )
         return await self.show(call, parts, BUDGET)
 
     async def _stop(self, part: Part) -> None:
+        starting = self._starting.get(part.job)
+        if starting is not None:
+            await starting.wait()  # a machine can only end what it knows
         link = self.machines.link(part.machine)
         if link is None or part.state == "skipped" or (part.state == "ended" and not part.left_running):
             return
@@ -401,16 +502,15 @@ class Calls:
 
     async def cancel(self, token: str, by: str = "") -> None:
         """The client took back a request that is still being answered."""
-        if token in self._preparing:
-            self._preparing[token].set()
-            return
-        for call in self._calls.values():
-            if call.token == token and not call.over:
-                try:
-                    await self.stop(call.id, by=by)
-                except CallError:
-                    pass  # a machine that is away: nobody waits for this answer any more
-                return
+        for preparing, cancelled in self._preparing:
+            if preparing == token:
+                cancelled.set()
+        call = self._known(token)
+        if call is not None and not call.over:
+            try:
+                await self.stop(call.id, by=by)
+            except CallError:
+                pass  # a machine that is away: nobody waits for this answer any more
 
     async def close(self) -> None:
         for work in list(self._work.values()):
@@ -429,7 +529,11 @@ class Calls:
             if found is None:
                 row["output"] = None
                 continue
-            key = (part.state, part.reason, part.exit_code, part.error, part.left_running, found) if part.over else id(part)
+            key = (
+                (part.state, part.reason, part.exit_code, part.error, part.left_running, found)
+                if part.over
+                else id(part)
+            )
             if key not in groups:
                 groups[key] = len(outputs)
                 outputs.append(found)
@@ -456,7 +560,8 @@ class Calls:
         except LinkLost:
             return None
         except RpcError as exc:
-            self._refused(part, exc)
+            if exc.code != device.BUSY:
+                self._refused(part, exc)
             return None
         return _Output(part.size, part.sha256, encoding, offset is not None, tuple(pieces))
 
@@ -503,6 +608,10 @@ class _Output:
             head = head_of(first.data, int(room * HEAD))
             tail = tail_of(last.data, room - len(head))
             shown = [_Piece(first.offset, head), _Piece(last.next - len(tail), tail)]
-        return {"size": max(self.size, last.next), "pieces": [
-            {"offset": piece.offset, "next": piece.next, "text": plain(decode(piece.data, self.encoding))}
-            for piece in shown]}  # fmt: skip
+        return {
+            "size": max(self.size, last.next),
+            "pieces": [
+                {"offset": piece.offset, "next": piece.next, "text": plain(decode(piece.data, self.encoding))}
+                for piece in shown
+            ],
+        }

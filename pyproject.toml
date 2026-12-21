@@ -1,0 +1,68 @@
+[project]
+name = "machine-pilot-mcp"
+version = "0.1.0"
+description = "MCP server that lets an AI model work on your other machines: servers, PCs, laptops and phones, one at a time or in groups."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "model-context-protocol", "remote", "ssh", "fleet", "agent"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = [
+    "cryptography>=44",
+    "machine-pilot-device==0.1.0",
+    "mcp>=2.3,<3",
+]
+
+[project.scripts]
+machine-pilot-mcp = "machine_pilot.cli:main"
+
+[dependency-groups]
+dev = ["mypy>=2", "pytest>=8.3", "ruff>=0.14"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/machine_pilot"]
+
+[tool.uv.sources]
+machine-pilot-device = { workspace = true }
+
+[tool.uv.workspace]
+members = ["device"]
+
+[tool.pytest.ini_options]
+testpaths = ["device/tests", "tests"]
+addopts = "--import-mode=importlib"
+pythonpath = ["device/tests", "tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["ASYNC", "B", "C4", "E", "F", "I", "PERF", "PIE", "RET", "RUF", "SIM", "UP", "W"]
+ignore = [
+    "ASYNC109",  # a timeout parameter is part of the interface here, not something the caller wraps
+    "RUF001",    # typographic characters in messages are deliberate
+    "SIM105",    # try/except/pass is as clear as contextlib.suppress and works the same in the 3.8 program
+]
+
+[tool.ruff.lint.per-file-ignores]
+# One file for Python 3.8 and newer: typing.List and the rest stay.
+"device/**" = ["UP"]
+
+[tool.mypy]
+strict = true
+mypy_path = ["src", "device"]
+files = ["src", "device/machine_pilot_device.py"]

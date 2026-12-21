@@ -1,0 +1,32 @@
+[project]
+name = "machine-pilot-device"
+version = "0.1.0"
+description = "The program that lets machine-pilot-mcp on another computer run commands on this machine. One file, no dependencies."
+readme = "README.md"
+requires-python = ">=3.8"
+license = "MIT"
+keywords = ["mcp", "remote", "agent"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Operating System :: Android",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.scripts]
+machine-pilot-device = "machine_pilot_device:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["machine_pilot_device.py"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["machine_pilot_device.py", "README.md"]

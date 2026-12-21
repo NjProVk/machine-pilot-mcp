@@ -1,0 +1,43 @@
+"""What several test files need. The standard library only: these tests also run on Python 3.8."""
+import os
+import sys
+import time
+
+
+def python(code):
+    """A command line for this machine's shell that runs Python code. As hex digits the code needs no quoting."""
+    call = "%s'%s' -c \"exec(bytes.fromhex('%s').decode())\""
+    return call % ("& " if os.name == "nt" else "", sys.executable, code.encode("utf-8").hex())
+
+
+def alive(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        try:  # a zombie has ended, only nobody has asked for its exit code yet
+            with open("/proc/%d/stat" % pid, encoding="ascii", errors="replace") as stream:
+                return stream.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return True
+    import ctypes
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
+    code = ctypes.c_ulong()
+    kernel.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+    kernel.CloseHandle(ctypes.c_void_p(handle))
+    return code.value == 259
+
+
+def eventually(check, seconds=15.0):
+    """Wait for something another process or thread does; the last value it gave."""
+    deadline = time.monotonic() + seconds
+    while True:
+        value = check()
+        if value or time.monotonic() > deadline:
+            return value
+        time.sleep(0.05)

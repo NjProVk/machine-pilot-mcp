@@ -130,6 +130,7 @@ class Machine:
     allows: list[str] = field(default_factory=list)
     how: str = ""  # how it was added: digits, line, code
     address: str = ""
+    via: str = "network"  # or bluetooth
     added: float = 0.0
     seen: float = 0.0
     secret_hash: str = ""

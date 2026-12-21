@@ -15,6 +15,7 @@ import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
 from .. import selection
+from ..render import ago
 from .links import Link, LinkLost, Stream, WrongSecret
 from .store import Journal, Machine, clean_info, load_machines, save_machines
 
@@ -164,12 +165,8 @@ class Machines:
             except LinkLost:
                 pass  # usual: the machine came back before the hub noticed that it was gone
             old.close("the machine connected again")
-        row.info, row.allows, row.address, row.seen = (
-            clean_info(params.get("machine")),
-            _allowed(params),
-            stream.address,
-            time.time(),
-        )
+        row.info, row.allows = clean_info(params.get("machine")), _allowed(params)
+        row.address, row.via, row.seen = stream.address, stream.via, time.time()
         self.save()
         self._arrivals.set()
         self._arrivals = asyncio.Event()
@@ -188,13 +185,20 @@ class Machines:
                 raise NotConnected("it was removed from the list")
             left = until - time.monotonic()
             if left <= 0:
-                raise NotConnected(f"it is not connected (last seen {_ago(time.time() - row.seen)} ago)")
+                hint = ". It comes over Bluetooth: is it in range, and awake?" if row.via == "bluetooth" else ""
+                raise NotConnected(f"it is not connected (last seen {ago(time.time() - row.seen)}){hint}")
             try:
                 async with asyncio.timeout(left):
                     await self._arrivals.wait()
             except TimeoutError:
                 continue
         return link
+
+    def drop(self, via: str, why: str) -> None:
+        """End the connections that come this way. The machines call again as long as they can."""
+        for link in list(self.links.values()):
+            if link.stream.via == via:
+                link.close(why)
 
     async def close(self) -> None:
         for link in list(self.links.values()):
@@ -204,13 +208,6 @@ class Machines:
 def _allowed(params: dict[str, Any]) -> list[str]:
     given = params.get("allows")
     return [word for word in ("run",) if isinstance(given, list) and word in given]
-
-
-def _ago(seconds: float) -> str:
-    for size, unit in ((86400, "days"), (3600, "hours"), (60, "minutes")):
-        if seconds >= 2 * size:
-            return f"{seconds / size:.0f} {unit}"
-    return f"{max(seconds, 0):.0f} s"
 
 
 def check_protocol(params: dict[str, Any]) -> None:

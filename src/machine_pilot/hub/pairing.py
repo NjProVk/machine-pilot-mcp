@@ -74,6 +74,7 @@ class Request:
 class _Line:
     key: bytes
     until: int
+    by: str
     tries: int = 0
 
 
@@ -104,6 +105,7 @@ class Pairing:
             changed,
         )
         self.waiting: dict[str, Request] = {}
+        self.ended: dict[str, str] = {}  # the latest requests that wait no more, and why
         self.window_until = 0.0
         self._numbers = itertools.count(1)
         self._attempts = 0
@@ -135,9 +137,9 @@ class Pairing:
         self.window_until = 0.0
         self.changed("window")
 
-    def new_line(self, addresses: list[str]) -> tuple[str, int]:
+    def new_line(self, addresses: list[str], by: str) -> tuple[str, int]:
         """A line for one machine. The one before it stops working."""
-        self._line = _Line(secrets.token_bytes(16), int(time.time() + LINE_SECONDS))
+        self._line = _Line(secrets.token_bytes(16), int(time.time() + LINE_SECONDS), by)
         text = device.make_line(
             device.PairingLine(addresses, self.port(), self.identity.fingerprint, self._line.key, self._line.until)
         )
@@ -239,9 +241,8 @@ class Pairing:
             raise WrongSecret(device.PAIRING_REFUSED, "this line does not match")
         self._line = None  # one line, one machine
         self.changed("window")
-        await self._admit(
-            stream, number, Request("", "line", _described(params), stream.address, stream.via, 0), params
-        )
+        request = Request("", "line", _described(params), stream.address, stream.via, 0, by=line.by)
+        await self._admit(stream, number, request, params)
 
     async def _by_code(self, stream: Stream, number: Any, params: dict[str, Any]) -> None:
         tag = params.get("tag")
@@ -335,6 +336,7 @@ class Pairing:
                     if confirm is not None:
                         machine = await self._admit(stream, confirm, request, params)
                         request.outcome.set_result(machine)
+                        why = f"it was added as {machine.name}"
                         return True
                 pending = {item for item in (word, request.answer) if not item.done()}
                 left = request.until - time.time()
@@ -349,6 +351,9 @@ class Pairing:
         finally:
             word.cancel()
             self.waiting.pop(request.id, None)
+            self.ended[request.id] = why
+            for old in list(self.ended)[:-MAX_ATTEMPTS]:
+                del self.ended[old]
             if not request.answer.done() or request.outcome.done():
                 request.outcome.cancel()
             elif request.answer.result():
@@ -369,7 +374,7 @@ class Pairing:
 
     async def _admit(self, stream: Stream, number: Any, request: Request, params: dict[str, Any]) -> Machine:
         machine, secret = self.machines.make(request.machine, request.name, request.labels, params)
-        machine.how, machine.address = request.how, request.address
+        machine.how, machine.address, machine.via = request.how, request.address, request.via
         # First the machine, then the list: one that never got its credentials would stay in the list for ever.
         await stream.answer(number, id=machine.id, secret=secret, hub={"name": self.hub_name()})
         self.machines.add(machine, by=request.by)

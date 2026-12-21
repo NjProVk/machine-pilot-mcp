@@ -85,7 +85,8 @@ def select(machines: Sequence[Machine], on: Sequence[str]) -> list[Machine]:
     a command on half of the machines somebody meant is worse than on none.
     """
     if not machines:
-        raise SelectionError("there are no machines yet. The user adds one with `machine-pilot-mcp pair` in a terminal")
+        how = "with the tool machine_add, or with `machine-pilot-mcp pair` in a terminal"
+        raise SelectionError(f"there are no machines yet. One is added {how}")
     chosen: set[str] = set()
     unknown: list[str] = []
     wanted = [item.strip() for item in on if item.strip()]

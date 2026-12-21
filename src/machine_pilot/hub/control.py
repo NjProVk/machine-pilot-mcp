@@ -23,14 +23,14 @@ from machine_pilot_device import RpcError
 
 from .. import __version__
 from ..selection import SelectionError
-from .calls import CallError, Progress
-from .links import LinkLost, Stream
+from . import API
+from .calls import CallError
+from .links import LinkLost, Progress, Stream
 from .output import BUDGET
 from .pairing import WINDOW_SECONDS, NoRequest
 from .service import Hub, PortError
 from .store import Machine
 
-API = 1  # the version of this channel: a hub works with older clients as long as it stays the same
 REFUSED = 3001
 HANDSHAKE_SECONDS = 10.0
 MOST_WAIT = 3600.0
@@ -123,6 +123,7 @@ class Control:
             "jobs": self._jobs,
             "watch": self._watch,
             "retire": self._retire,
+            "introduce": self._introduce,
         }
         self._for_whole: dict[str, Method] = {
             "machine/rename": self._rename,
@@ -159,7 +160,7 @@ class Control:
         """Until it is told to end, or nobody has been here for a while and nothing is left to do."""
         free_since = time.monotonic()
         while not self._done.is_set():
-            if self.clients or self.hub.calls.busy or self.hub.pairing.window_open:
+            if self.clients or self.hub.calls.busy or self.hub.pairing.needed_until():
                 free_since = time.monotonic()
             left = free_since + idle - time.monotonic()
             if left <= 0:
@@ -285,9 +286,20 @@ class Control:
             "port": hub.config.port,
             "listening": hub.network.addresses() if hub.network.is_open else [],
             "port_error": hub.port_error,
+            "bluetooth": {
+                "on": hub.config.bluetooth,
+                "available": device.bluetooth_available(),
+                "address": hub.bluetooth.address,
+                "channel": hub.config.bluetooth_channel,
+                "error": hub.bluetooth.error,
+            },
             "window_until": hub.pairing.window_until if hub.pairing.window_open else 0,
             "clients": [{"name": one.name, "version": one.version, "pid": one.pid} for one in self.clients],
         }
+
+    async def _introduce(self, client: Client, params: Params) -> dict[str, Any]:
+        client.name = device.clean(params.text("name"), 60)
+        return {}
 
     async def _watch(self, client: Client, _: Params) -> dict[str, Any]:
         """Tell this client of every change with an `event`, until it leaves."""
@@ -356,14 +368,21 @@ class Control:
     # Adding machines -------------------------------------------------------------------------------------
     async def _open(self, client: Client, params: Params) -> dict[str, Any]:
         until = await self.hub.open_window(params.number("seconds", WINDOW_SECONDS, 3600))
-        return {"until": until, "addresses": self.hub.network.addresses(), "port": self.hub.config.port}
+        addresses, radio = self.hub.network.addresses(), self.hub.bluetooth
+        port = self.hub.config.port
+        return {
+            "until": until,
+            "addresses": addresses,
+            "port": port,
+            "bluetooth": radio.address if radio.is_open else "",
+        }
 
     async def _close(self, client: Client, _: Params) -> dict[str, Any]:
         await self.hub.close_window()
         return {}
 
     async def _line(self, client: Client, _: Params) -> dict[str, Any]:
-        return await self.hub.new_line()
+        return await self.hub.new_line(by=client.name)
 
     async def _code(self, client: Client, params: Params) -> dict[str, Any]:
         name, labels = params.text("name", ""), params.texts("labels", [])
@@ -371,7 +390,12 @@ class Control:
         return {"request": found.public()}
 
     async def _requests(self, client: Client, _: Params) -> dict[str, Any]:
-        return {"requests": [request.public() for request in self.hub.pairing.waiting.values()]}
+        pairing = self.hub.pairing
+        return {
+            "requests": [request.public() for request in pairing.waiting.values()],
+            "ended": pairing.ended,
+            "window_until": pairing.window_until if pairing.window_open else 0,
+        }
 
     async def _answer(self, client: Client, params: Params) -> dict[str, Any]:
         name, labels = params.text("name", ""), params.texts("labels", [])

@@ -15,6 +15,9 @@ SILENCE = 60.0
 LONG_REQUESTS = 32  # of the 64 requests a machine takes at once, those that wait for the end of a command
 
 
+Progress = Callable[[int, int, str], None]  # how many are done, of how many, and what is being waited for
+
+
 class LinkLost(ConnectionError):
     """The connection broke. Whether the last request arrived is not known; the text says what happened."""
 

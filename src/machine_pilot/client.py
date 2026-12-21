@@ -18,8 +18,8 @@ import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
 from . import __version__
-from .hub.calls import Progress
-from .hub.links import Link, LinkLost, Stream
+from .hub import API
+from .hub.links import Link, LinkLost, Progress, Stream
 
 TRIES = 5
 
@@ -77,7 +77,7 @@ class HubClient:
         launch: Callable[[Path], subprocess.Popen[bytes] | None] = launch_hub,
     ):
         self.name, self.version, self.only = name, version, only
-        self.folder = folder or device.state_folder() / "hub"
+        self.folder, self.pid = folder or device.state_folder() / "hub", os.getpid()
         self.patience = 20.0  # for a hub to be there
         self._launch = launch
         self._lock = asyncio.Lock()
@@ -86,7 +86,7 @@ class HubClient:
         self._progress: dict[str, Progress] = {}
         self._events: set[asyncio.Queue[str]] = set()
 
-    async def call(self, method: str, on_progress: Progress | None = None, **params: Any) -> dict[str, Any]:
+    async def call(self, method: str, *, on_progress: Progress | None = None, **params: Any) -> dict[str, Any]:
         """Ask the hub. HubError with the hub's own words when it refuses."""
         began, wait = time.monotonic(), params.get("wait", 0)
         if method == "run":
@@ -109,6 +109,18 @@ class HubClient:
         finally:
             self._progress.pop(key, None)
         raise HubError(f"the hub ended {TRIES} times while it was asked. What it wrote is in {self.folder / 'hub.log'}")
+
+    async def introduce(self, name: str) -> None:
+        """Who uses this connection. An MCP client tells its name only after the server was started."""
+        if name and name != self.name:
+            self.name = name
+            if self._link is not None and not self._link.why:
+                await self.call("introduce", name=name)
+
+    async def running(self) -> bool:
+        """Whether there is a hub, without starting one."""
+        async with self._lock:
+            return (self._link is not None and not self._link.why) or await self._enter() is not None
 
     async def watch(self) -> AsyncIterator[str]:
         """What changes at the hub: machines, request, window, job, config. After a break, "all"."""
@@ -137,22 +149,34 @@ class HubClient:
                 return self._link
             started: subprocess.Popen[bytes] | None = None
             asked_to_retire = False
+            problem = f"the hub does not answer. What it wrote is in {self.folder / 'hub.log'}"
             until = time.monotonic() + self.patience
             while time.monotonic() < until:
                 found = await self._enter()
                 if found is not None:
-                    link, version = found
+                    link, version, api = found
                     if not asked_to_retire and is_newer(self.version, version):
                         asked_to_retire = True
                         if await self._retire(link):
                             continue
-                    return link
+                    if api == API:
+                        return link
+                    link.close("the hub speaks another version of the channel")
+                    if not asked_to_retire:
+                        raise HubError(
+                            f"the hub here is version {version}, and this program is {self.version}: update it"
+                        )
+                    problem = (
+                        f"an older hub, version {version}, is in the middle of a command. Try again when it is done"
+                    )
+                    await asyncio.sleep(0.5)
+                    continue
                 if started is None or started.poll() is not None:
                     if started is not None and started.returncode:
                         raise HubError(f"the hub did not start: {self._last_words()}")
                     started = self._launch(self.folder)
                 await asyncio.sleep(0.05)
-            raise HubError(f"the hub does not answer. What it wrote is in {self.folder / 'hub.log'}")
+            raise HubError(problem)
 
     def _last_words(self) -> str:
         try:
@@ -161,8 +185,8 @@ class HubClient:
             lines = []
         return lines[-1] if lines else "it said nothing"
 
-    async def _enter(self) -> tuple[Link, str] | None:
-        """Connect to the hub that hub.json names, if it is one and lives."""
+    async def _enter(self) -> tuple[Link, str, int] | None:
+        """Connect to the hub that hub.json names, if it is one and lives. Gives its version and its channel's."""
         told = device.read_json(self.folder / "hub.json")
         try:
             key, port = bytes.fromhex(told["key"]), int(told["port"])
@@ -174,8 +198,8 @@ class HubClient:
         listening = asyncio.create_task(link.serve())
         try:
             mine = secrets.token_bytes(16)
-            about = {"name": self.name, "version": self.version, "pid": os.getpid()}
-            hello = await link.ask("hello", 10, api=[1], nonce=mine.hex(), client=about)
+            about = {"name": self.name, "version": self.version, "pid": self.pid}
+            hello = await link.ask("hello", 10, api=[API], nonce=mine.hex(), client=about)
             theirs = bytes.fromhex(hello["nonce"])
             if not hmac.compare_digest(hello["proof"], device.proof(key, "hub", mine, theirs).hex()):
                 raise ValueError("not our hub")
@@ -185,7 +209,7 @@ class HubClient:
             return None
         listening.add_done_callback(lambda _: self._gone())
         self._link, self._listening = link, listening
-        return link, str(hello.get("version") or "0")
+        return link, str(hello.get("version") or "0"), hello.get("api") or 0
 
     @staticmethod
     async def _retire(link: Link) -> bool:

@@ -12,6 +12,7 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
+from .bluetooth import Bluetooth
 from .calls import Calls
 from .links import LinkLost, Stream, WrongSecret
 from .machines import Machines
@@ -56,6 +57,7 @@ class Hub:
             self.identity, lambda: self.config.hub_name, lambda: self.config.port, self.machines, self.changed
         )
         self.network = Network(self.identity, self.config, self._caller, self.pairing.question)
+        self.bluetooth = Bluetooth(self.identity, self.config, self._caller)
         self.calls = Calls(self.folder / "calls", self.machines, self.journal, self.changed)
         self.port_error = ""
         self.watchers: list[Callable[[str], None]] = []
@@ -79,13 +81,20 @@ class Hub:
             self._keeper.cancel()
         await self.calls.close()
         await self.network.close()
+        self.bluetooth.close()
         await self.machines.close()
 
     # The port --------------------------------------------------------------------------------------------
     async def _set_port(self) -> None:
         """Open while a machine may call, closed otherwise: whoever has none is asked nothing by a firewall."""
+        adding = self.pairing.needed_until() > 0
+        ways = {row.via for row in self.machines.rows if row.kind == "device"}
+        if self.config.bluetooth and (adding or "bluetooth" in ways):
+            self.bluetooth.open()
+        else:
+            self.bluetooth.close()
         async with self._port:
-            if self.pairing.needed_until() or any(row.kind == "device" for row in self.machines.rows):
+            if adding or "network" in ways:
                 try:
                     await self.network.open()
                     self.port_error = ""
@@ -118,12 +127,21 @@ class Hub:
         wanted = replace(self.config)
         for key, value in changes.items():
             wanted.change(key, value)
+        if wanted.bluetooth and not device.bluetooth_available():
+            raise ValueError("Bluetooth cannot be used here: Python has it on Linux and Windows only")
         moved = (wanted.port, wanted.listen) != (self.config.port, self.config.listen)
+        switched = (wanted.bluetooth, wanted.bluetooth_channel) != (
+            self.config.bluetooth,
+            self.config.bluetooth_channel,
+        )
         for item in fields(Config):
             setattr(self.config, item.name, getattr(wanted, item.name))
         self.config.save(self.folder / "config.json")
         if moved:
             await self.network.close()
+        if switched:
+            self.bluetooth.close()
+            self.machines.drop("bluetooth", "Bluetooth was switched off")
         self.changed("config")
         await self._set_port()
 
@@ -141,11 +159,11 @@ class Hub:
         self.pairing.close_window()
         await self._set_port()
 
-    async def new_line(self) -> dict[str, Any]:
+    async def new_line(self, by: str = "") -> dict[str, Any]:
         addresses = self.network.addresses()
         if not addresses:
             raise PortError("this computer has no address on any network")
-        line, until = self.pairing.new_line(addresses)
+        line, until = self.pairing.new_line(addresses, by)
         await self._set_port()
         return {"line": line, "until": until, "addresses": addresses, "port": self.config.port}
 

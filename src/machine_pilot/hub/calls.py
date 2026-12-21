@@ -21,7 +21,7 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
-from .links import LinkLost
+from .links import LinkLost, Progress
 from .machines import Machines, NotConnected
 from .output import BUDGET, HEAD, decode, head_of, plain, shares, tail_of
 from .store import Journal, Machine
@@ -32,8 +32,6 @@ BUSY_PAUSE = 2.0
 COME_BACK = 300.0  # how long a rollout waits for a machine that went away in the middle of its turn
 KEEP_CALLS, KEEP_SECONDS = 200, 7 * 86400
 FOREVER = float("inf")
-
-Progress = Callable[[int, int, str], None]
 
 
 class CallError(Exception):
@@ -178,7 +176,7 @@ class Calls:
         until, token = time.monotonic() + wait, token or secrets.token_hex(8)
         call = self._known(token)
         if call is None:
-            rows = await self._all_here(self.machines.select(on, only), until, token)
+            rows = await self._all_here(self.machines.select(on, only), token)
             # Known by now when the client lost a connection and asked again over the next one.
             call = self._known(token) or self._make(rows, command, cwd, stop_after, one_by_one, token, client)
         if self._abandoned(call) and not call.over:
@@ -204,7 +202,7 @@ class Calls:
                 self._resumed.add(call.number)
                 self._work[call.number] = asyncio.create_task(self._follow_all(call))
 
-    async def _all_here(self, rows: list[Machine], until: float, token: str) -> list[Machine]:
+    async def _all_here(self, rows: list[Machine], token: str) -> list[Machine]:
         """Before anything starts, every machine must be there: half a rollout is worse than none."""
         refused = [row.name for row in rows if "run" not in row.allows]
         if refused:
@@ -215,7 +213,7 @@ class Calls:
         cancelled = asyncio.Event()
         self._preparing.append((token, cancelled))
         reaching = asyncio.gather(
-            *(self.machines.reach(row, min(until, self.machines.back_by(row.id))) for row in rows),
+            *(self.machines.reach(row, self.machines.back_by(row.id)) for row in rows),
             return_exceptions=True,
         )
         giving_up = asyncio.create_task(cancelled.wait())

@@ -4,6 +4,7 @@ import machine_pilot_device as device
 import pytest
 from bench import Program, free_port
 
+from machine_pilot.hub.control import Control
 from machine_pilot.hub.service import Hub
 
 
@@ -32,6 +33,15 @@ def folder(tmp_path):
 @pytest.fixture
 async def hub(folder):
     made = Hub(folder)
+    await made.start()
+    yield made
+    await made.close()
+
+
+@pytest.fixture
+async def served(hub):
+    """The hub with its control channel, in the test's own process."""
+    made = Control(hub)
     await made.start()
     yield made
     await made.close()

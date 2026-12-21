@@ -17,7 +17,6 @@ from helpers import alive, eventually, python
 from machine_pilot import client as control
 from machine_pilot.client import HubClient, HubError
 from machine_pilot.hub import process
-from machine_pilot.hub.control import Control
 
 pytestmark = pytest.mark.anyio
 
@@ -116,14 +115,6 @@ async def test_a_hub_that_cannot_start_says_why(connect, folder):
 
 
 # Who may talk to it -------------------------------------------------------------------------------------
-@pytest.fixture
-async def served(hub):
-    made = Control(hub)
-    await made.start()
-    yield made
-    await made.close()
-
-
 async def test_a_program_without_the_key_gets_nothing(served, folder):
     told = json.loads((folder / "hub.json").read_text())
     if os.name != "nt":
@@ -253,6 +244,25 @@ async def test_a_hub_in_the_middle_of_a_rollout_is_left_alone(connect, programs,
     await client.call("run", command=python("import time; time.sleep(5)"), on=["all"], wait=0.5, one_by_one=True)
     assert (await connect("newer", version="99.0.0").call("status"))["pid"] == (await client.call("status"))["pid"]
     await client.call("job/stop", job="j1")
+
+
+async def test_a_program_older_than_the_channel_is_told_to_update(served, folder, monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.control.API", 2)
+    monkeypatch.setattr("machine_pilot.hub.control.__version__", "9.0.0")
+    client = HubClient("old", folder=folder, launch=lambda _: None)
+    with pytest.raises(HubError, match=r"9\.0\.0.*update"):
+        await client.call("status")
+    await client.close()
+
+
+async def test_a_newer_program_replaces_a_hub_of_an_older_channel(served, folder, monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.control.API", 0)
+    client = HubClient("new", folder=folder, launch=lambda _: None, version="9.0.0")
+    client.patience = 7.0
+    with pytest.raises(HubError, match="older hub"):  # in this process it stays, though it was asked to go
+        await client.call("status")
+    assert served._done.is_set()
+    await client.close()
 
 
 async def test_a_hub_without_clients_ends(folder):

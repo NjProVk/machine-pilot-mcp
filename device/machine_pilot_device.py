@@ -587,7 +587,8 @@ class JobStore:
             "size": size,
             "sha256": ended.get("sha256", "") if ended.get("size") == size else "",
             "seconds": ended.get("seconds", 0) if ended else max(0.0, round(now - started.get("at", now), 3)),
-            "left_running": bool(ended and alive),
+            # The supervisor writes whether there is something to stay for; its lock tells whether it still stays.
+            "left_running": bool(ended.get("left_running") and alive),
         }
 
     def read(
@@ -864,6 +865,7 @@ def _write_end(
     error: str = "",
     seconds: float = 0.0,
     output: Optional[_Output] = None,
+    left_running: bool = False,
 ) -> None:
     write_private(
         folder / "ended.json",
@@ -876,6 +878,7 @@ def _write_end(
                 "at": time.time(),
                 "size": output.size if output else 0,
                 "sha256": output.digest() if output else hashlib.sha256().hexdigest(),
+                "left_running": left_running,
             }
         ),
     )
@@ -954,7 +957,7 @@ def _supervise(folder: Path) -> None:
         code = None  # the code of a killed process says nothing about the command
     elif code is not None and code < 0:
         code = 128 - code  # ended by a signal, in the numbers shells use
-    _write_end(folder, reason, code, output.error, seconds, output)
+    _write_end(folder, reason, code, output.error, seconds, output, pump.is_alive())
     while pump.is_alive():
         pump.join(0.5)
         if stop.exists() or asked_to_stop.is_set():

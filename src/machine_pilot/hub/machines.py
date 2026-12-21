@@ -146,8 +146,8 @@ class Machines:
         return row
 
     # The connections -------------------------------------------------------------------------------------
-    async def hello(self, stream: Stream, number: Any, params: dict[str, Any]) -> None:
-        """A paired machine calls. Stays until its connection ends."""
+    async def welcome(self, stream: Stream, number: Any, params: dict[str, Any]) -> tuple[Machine, Link]:
+        """A machine says hello. RpcError when it is not one of ours."""
         machine_id, secret = params.get("id"), params.get("secret")
         row = self.get(machine_id) if isinstance(machine_id, str) else None
         given = hashlib.sha256(secret.encode() if isinstance(secret, str) else b"").hexdigest()
@@ -170,6 +170,10 @@ class Machines:
         self.save()
         self._arrivals.set()
         self._arrivals = asyncio.Event()
+        return row, link
+
+    async def stay(self, row: Machine, link: Link) -> None:
+        """Until the connection ends."""
         try:
             await link.serve()
         finally:

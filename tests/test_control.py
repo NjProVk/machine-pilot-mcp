@@ -212,6 +212,16 @@ async def test_mistakes_are_answered_in_words(served, folder):
         await client.close()
 
 
+async def test_a_long_journal_is_given_as_far_as_it_fits(served, hub, folder):
+    for number in range(80):
+        hub.journal.write("run", number=number, command="x" * 100_000)
+    client = HubClient("a test", folder=folder)
+    entries = (await client.call("journal", count=10_000))["entries"]
+    assert 5 < len(entries) < 80 and entries[-1]["number"] == 79
+    assert [entry["number"] for entry in entries] == list(range(80 - len(entries), 80))
+    await client.close()
+
+
 async def test_a_watching_client_hears_of_changes(served, hub, folder):
     client = HubClient("a test", folder=folder)
     heard = []

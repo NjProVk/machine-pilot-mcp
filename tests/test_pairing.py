@@ -332,6 +332,56 @@ async def test_nonsense_harms_nothing(hub, programs, words):
     assert (await hub.machines.links[hub.machines.rows[0].id].ask("ping")) == {}
 
 
+async def test_a_stranger_cannot_fill_the_memory(hub):
+    await hub.open_window(60)
+
+    def pour():
+        link, sent = call(hub), 0
+        try:
+            for _ in range(64):
+                link._flush(b"x" * 65536)  # one line that never ends
+                sent += 65536
+                device.time.sleep(0.01)
+        except OSError:
+            pass
+        link.close()
+        return sent
+
+    assert await in_thread(pour) < 64 * 65536  # cut off long before a machine's message of 4 MiB would be
+
+
+async def test_strangers_that_only_connect_do_not_shut_out_a_machine(hub, programs, monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.service.MAX_STRANGERS", 3)
+    program, machine = await paired(hub, programs)
+    silent = [await in_thread(lambda: call(hub)) for _ in range(3)]
+    await until(lambda: hub.strangers == 3)
+    assert await in_thread(lambda: ask(hub, "pair/request", commit="0" * 64)) is None  # one too many
+    assert await hub.machines.links[machine.id].ask("ping") == {}  # who is known already is not a stranger
+    for link in silent:
+        link.close()
+    await until(lambda: hub.strangers == 0)
+    program.device._link.close()
+    await until(lambda: hub.machines.online(machine.id))
+
+
+async def test_a_machine_that_talks_without_being_asked_is_cut_off(hub, programs):
+    program, machine = await paired(hub, programs)
+    link = hub.machines.links[machine.id]
+
+    def babble():
+        try:
+            for _ in range(200):
+                program.device._link._flush(b'{"jsonrpc":"2.0","method":"noise"}\n' * 100)
+        except OSError:
+            pass
+
+    await in_thread(babble)
+    await until(lambda: link.why)
+    assert "nobody asked" in link.why
+    await until(lambda: hub.machines.online(machine.id))  # it may come back and behave
+    assert await hub.machines.links[machine.id].ask("ping") == {}
+
+
 async def test_a_removed_machine_erases_its_pairing(hub, programs):
     program, machine = await paired(hub, programs)
     await hub.remove(machine.id)

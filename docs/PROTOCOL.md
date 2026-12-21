@@ -288,4 +288,7 @@ Nothing that comes over UDP is trusted. The digits, the line and the code decide
 | silence after which a machine drops the connection | 75 seconds |
 | requests a machine works on at the same time | 64 |
 | the hub waits for the first message | 30 seconds |
+| the longest first message, and message while pairing | 64 KiB, 1 KiB |
+| connections that have not said who they are | 64, then new ones are closed |
+| messages from a machine that answer nothing | 1000 on one connection, then it is closed |
 | wrong hellos and proofs from one address | 8 a minute, then its connections are closed unread |

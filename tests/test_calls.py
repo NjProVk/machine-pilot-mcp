@@ -494,3 +494,28 @@ async def test_a_removed_machine_ends_its_part(hub, programs):
 
 def test_the_budget_fits_what_a_model_should_read():
     assert output.BUDGET == 24000 and eventually is not None
+
+
+async def test_a_list_of_jobs_with_enormous_commands_stays_small(hub, programs):
+    await paired(hub, programs, "web1")
+    await hub.calls.run("echo hi #" + "x" * 90000, ["web1"], wait=20)
+    assert len(hub.calls.recent()[0]["command"]) <= 2000
+    assert len((await hub.calls.read("j1"))["command"]) <= 2000
+
+
+async def test_the_journal_tells_each_end_once_and_at_once(hub, programs):
+    await paired(hub, programs, "web1")
+
+    def ends():
+        return [(entry["job"], entry["reason"]) for entry in hub.journal.tail(50) if entry["action"] == "end"]
+
+    await hub.calls.run("echo hi", ["web1"], wait=30)
+    assert ends() == [("j1", "exit")]
+    await hub.calls.run(SLEEP, ["web1"], wait=0)
+    await until(lambda: states(hub.calls.recent()[0])["web1"][0] == "running")
+    await hub.calls.stop("j2")
+    assert ends() == [("j1", "exit"), ("j2", "stopped")]
+    for job in ("j1", "j2", "j2"):
+        await hub.calls.read(job)
+    await until(lambda: not hub.calls._work)  # whoever followed the commands has seen their end by now
+    assert ends() == [("j1", "exit"), ("j2", "stopped")]

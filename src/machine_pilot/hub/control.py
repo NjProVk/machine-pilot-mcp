@@ -34,6 +34,7 @@ from .store import Machine
 REFUSED = 3001
 HANDSHAKE_SECONDS = 10.0
 MOST_WAIT = 3600.0
+JOURNAL_AT_ONCE = 2 * 1024 * 1024
 
 log = logging.getLogger("machine_pilot")
 
@@ -142,7 +143,7 @@ class Control:
 
     # Its life --------------------------------------------------------------------------------------------
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0, limit=device.MAX_LINE)
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
         told = {
             "port": self.addresses()[0][1],
             "key": self._key.hex(),
@@ -339,7 +340,12 @@ class Control:
         return asdict(self.hub.config)
 
     async def _journal(self, client: Client, params: Params) -> dict[str, Any]:
-        return {"entries": self.hub.journal.tail(int(params.number("count", 50, 10000)))}
+        entries = self.hub.journal.tail(int(params.number("count", 50, 10000)))
+        room, first = JOURNAL_AT_ONCE, len(entries)
+        while first and room > 0:  # the latest, as far as one message takes them
+            first -= 1
+            room -= len(json.dumps(entries[first], ensure_ascii=False).encode())
+        return {"entries": entries[first:]}
 
     # Machines --------------------------------------------------------------------------------------------
     async def _machines(self, client: Client, params: Params) -> dict[str, Any]:

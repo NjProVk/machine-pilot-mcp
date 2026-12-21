@@ -25,7 +25,7 @@ WINDOW_SECONDS = 300.0
 REQUEST_SECONDS = 300.0  # how long a machine waits for a person here
 LINE_SECONDS, LINE_TRIES = 600, 5
 CODE_SECONDS = 20.0  # how long a code is looked for
-NEXT_WORD = 30.0
+NEXT_WORD, NEXT_MESSAGE = 30.0, 1024  # a machine that is not known yet gets this much time and room
 
 # A program in the middle sees one number of the hub in every attempt and wants the one that gives the digits it
 # needs. One in a million: it must not get many attempts, from however many addresses it comes.
@@ -281,7 +281,7 @@ class Pairing:
         try:
             mine = secrets.token_bytes(16)
             await stream.answer(number, protocol=device.PROTOCOLS[-1], nonce=mine.hex(), hub={"name": self.hub_name()})
-            reveal = await stream.read(NEXT_WORD)
+            reveal = await stream.read(NEXT_WORD, NEXT_MESSAGE)
             given = reveal.get("params")
             try:
                 theirs = bytes.fromhex(given["nonce"]) if isinstance(given, dict) else b""
@@ -316,7 +316,7 @@ class Pairing:
         after a yes there. The machine gets its credentials after both and nothing before."""
         who = request.machine["name"] or request.address
         why = f"nobody on {self.hub_name()} answered in time"
-        word = asyncio.create_task(stream.read(None))
+        word = asyncio.create_task(stream.read(None, NEXT_MESSAGE))
         try:
             while True:
                 if word.done():
@@ -328,7 +328,7 @@ class Pairing:
                         why = f"the answer on {who} was no"
                         break
                     confirm = message.get("id")
-                    word = asyncio.create_task(stream.read(None))
+                    word = asyncio.create_task(stream.read(None, NEXT_MESSAGE))
                 if request.answer.done():
                     if not request.answer.result():
                         why = f"the answer on {self.hub_name()} was no"

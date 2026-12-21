@@ -32,6 +32,7 @@ BUSY_PAUSE = 2.0
 COME_BACK = 300.0  # how long a rollout waits for a machine that went away in the middle of its turn
 KEEP_CALLS, KEEP_SECONDS = 200, 7 * 86400
 FOREVER = float("inf")
+COMMAND_SHOWN = 2000
 
 
 class CallError(Exception):
@@ -116,6 +117,7 @@ class Calls:
         self.machines, self.journal, self.changed = machines, journal, changed
         self._calls = {call.number: call for call in self._load()}
         self._work: dict[int, asyncio.Task[None]] = {}  # follows a call to its end, whether or not anybody waits
+        self._told = {part.job for call in self._calls.values() for part in call.parts if part.over}  # to the journal
         self._resumed: set[int] = set()  # begun by an earlier hub, and its client has not come back for it
         self._rollouts: set[int] = set()
         self._starting: dict[str, asyncio.Event] = {}  # jobs whose start was sent; set when it is answered
@@ -149,6 +151,7 @@ class Calls:
         for index, call in enumerate(finished):
             if index >= KEEP_CALLS or (index and time.time() - call.at > KEEP_SECONDS):
                 del self._calls[call.number]
+                self._told.difference_update(part.job for part in call.parts)
                 self._path(call).unlink(missing_ok=True)
 
     # Running ---------------------------------------------------------------------------------------------
@@ -274,7 +277,7 @@ class Calls:
             for later in call.parts[index + 1 :]:
                 if not later.over:
                     later.skip(f"not started: the command did not succeed on {part.name}")
-            self._save(call)
+            self._note(call, *call.parts)
             self._work[call.number] = asyncio.create_task(self._follow_all(call))  # it may still be running there
             return
 
@@ -370,19 +373,22 @@ class Calls:
         else:
             part.fail("lost", "the machine no longer has this job")
 
-    def _note(self, call: Call, part: Part) -> None:
+    def _note(self, call: Call, *parts: Part) -> None:
+        """Keep what is known now. The journal hears of each end once, whoever comes upon it first."""
         self._save(call)
-        if part.over:
-            self.journal.write(
-                "end",
-                client=call.client,
-                job=call.id,
-                machine=part.name,
-                state=part.state,
-                reason=part.reason,
-                exit_code=part.exit_code,
-                seconds=part.seconds,
-            )
+        for part in parts:
+            if part.over and part.job not in self._told:
+                self._told.add(part.job)
+                self.journal.write(
+                    "end",
+                    client=call.client,
+                    job=call.id,
+                    machine=part.name,
+                    state=part.state,
+                    reason=part.reason,
+                    exit_code=part.exit_code,
+                    seconds=part.seconds,
+                )
 
     async def _wait(self, call: Call, until: float, progress: Progress | None = None) -> None:
         """Until the call is over or the time is up. The work goes on when the one who waits is gone."""
@@ -432,7 +438,7 @@ class Calls:
     def _describe(self, call: Call, parts: Sequence[Part]) -> dict[str, Any]:
         return {
             "job": call.id,
-            "command": call.command,
+            "command": call.command[:COMMAND_SHOWN],
             "cwd": call.cwd,
             "one_by_one": call.one_by_one,
             "at": call.at,
@@ -457,7 +463,7 @@ class Calls:
             for part in call.parts:
                 if part.state == "waiting":  # its turn was to come under a hub that is no more
                     part.skip("not started: the hub ended before its turn")
-            self._save(call)
+            self._note(call, *call.parts)
             if call.number not in self._work:
                 self._work[call.number] = asyncio.create_task(self._follow_all(call))
         await self._wait(call, time.monotonic() + wait, progress)
@@ -477,7 +483,7 @@ class Calls:
             if part.state == "waiting":
                 part.skip("stopped before it was started")
         await asyncio.gather(*(self._stop(part) for part in parts))
-        self._save(call)
+        self._note(call, *parts)
         if away:
             raise CallError(
                 f"{', '.join(away)}: not connected, so the command goes on there. Try again when it is back"
@@ -520,6 +526,8 @@ class Calls:
         """The call with what its commands wrote, as much as fits. Machines that wrote exactly the same share one
         entry of `outputs`; each text was read from every one of them, so no machine speaks for another."""
         read = await asyncio.gather(*(self._read(part, budget, offset) for part in parts))
+        if any(part.over and part.job not in self._told for part in parts):
+            self._note(call, *parts)
         groups: dict[Any, int] = {}
         outputs: list[_Output] = []
         described = self._describe(call, parts)

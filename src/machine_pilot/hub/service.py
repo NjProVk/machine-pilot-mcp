@@ -14,13 +14,15 @@ from machine_pilot_device import RpcError
 
 from .bluetooth import Bluetooth
 from .calls import Calls
-from .links import LinkLost, Stream, WrongSecret
+from .links import Link, LinkLost, Stream, WrongSecret
 from .machines import Machines
 from .network import Network
 from .pairing import NEXT_WORD, WINDOW_SECONDS, Pairing, Request
 from .store import Config, Identity, Journal, Machine
 
 FAILURES, FAILURES_FOR = 8, 60.0
+MAX_STRANGERS = 64  # connections that have not said yet who they are
+STRANGERS_MESSAGE = 64 * 1024
 
 
 class PortError(OSError):
@@ -61,6 +63,7 @@ class Hub:
         self.calls = Calls(self.folder / "calls", self.machines, self.journal, self.changed)
         self.port_error = ""
         self.watchers: list[Callable[[str], None]] = []
+        self.strangers = 0
         self._guard = Guard()
         self._wake = asyncio.Event()
         self._port = asyncio.Lock()
@@ -181,18 +184,29 @@ class Hub:
 
     # A machine calls -------------------------------------------------------------------------------------
     async def _caller(self, stream: Stream) -> None:
+        if self._guard.blocks(stream.address) or self.strangers >= MAX_STRANGERS:
+            stream.close()
+            return
+        self.strangers += 1
+        try:
+            welcomed = await self._meet(stream)
+        finally:
+            self.strangers -= 1
+        if welcomed is not None:
+            await self.machines.stay(*welcomed)
+        stream.close()
+
+    async def _meet(self, stream: Stream) -> tuple[Machine, Link] | None:
+        """The first words of whoever calls. Gives the machine if it is one of ours."""
         number = None
         try:
-            if self._guard.blocks(stream.address):
-                return
-            message = await stream.read(NEXT_WORD)
+            message = await stream.read(NEXT_WORD, STRANGERS_MESSAGE)
             number, method, params = message.get("id"), message.get("method"), message.get("params", {})
             if not isinstance(method, str) or not isinstance(params, dict) or number is None:
                 raise RpcError(device.INVALID_REQUEST, "this is not a request")
             if method == "hello":
-                await self.machines.hello(stream, number, params)
-            else:
-                await self.pairing.handle(stream, number, method, params)
+                return await self.machines.welcome(stream, number, params)
+            await self.pairing.handle(stream, number, method, params)
         except RpcError as exc:
             if isinstance(exc, WrongSecret):
                 self._guard.failed(stream.address)
@@ -202,5 +216,4 @@ class Hub:
                 pass
         except LinkLost:
             pass
-        finally:
-            stream.close()
+        return None

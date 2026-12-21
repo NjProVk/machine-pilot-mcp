@@ -191,7 +191,7 @@ class HubClient:
         try:
             key, port = bytes.fromhex(told["key"]), int(told["port"])
             async with asyncio.timeout(5):
-                reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=16 * device.MAX_LINE)
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
         except (KeyError, TypeError, ValueError, OSError):
             return None
         link = Link(Stream(reader, writer, "127.0.0.1", "control"), self._heard, keep=False)

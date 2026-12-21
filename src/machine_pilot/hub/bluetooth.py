@@ -121,7 +121,7 @@ class Bluetooth:
         for source, target in ((raw, far), (far, raw)):
             threading.Thread(target=_pump, args=(source, target), daemon=True, name="bluetooth").start()
         loop = asyncio.get_running_loop()
-        reader = asyncio.StreamReader(limit=device.MAX_LINE)
+        reader = asyncio.StreamReader()
         protocol = asyncio.StreamReaderProtocol(reader)
         try:
             transport, _ = await loop.connect_accepted_socket(

@@ -356,3 +356,16 @@ def test_a_command_does_not_see_the_programs_own_python(tmp_path, monkeypatch):
     assert env["PATH"] == "/usr/bin" and "VIRTUAL_ENV" not in env
     (bin_folder / ("machine-pilot-device.exe" if os.name == "nt" else "machine-pilot-device")).unlink()
     assert device.command_environment()["PATH"].startswith(str(bin_folder))  # the user's own environment stays
+
+
+def test_a_supervisor_on_its_way_out_is_not_something_left_running(jobs):
+    # It lives a moment longer than the end it wrote down. Whether the command left anything, it wrote there too.
+    finished(jobs, 1, 5)
+    folder = jobs.folder / "old-00000001"
+    lock = device.FileLock(folder / "lock")
+    assert lock.acquire()
+    assert jobs.status("old-00000001")["left_running"] is False
+    (folder / "ended.json").write_text(json.dumps({"reason": "exit", "exit_code": 0, "left_running": True}))
+    assert jobs.status("old-00000001")["left_running"] is True
+    lock.release()
+    assert jobs.status("old-00000001")["left_running"] is False

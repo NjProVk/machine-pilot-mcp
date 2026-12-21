@@ -12,6 +12,7 @@ from machine_pilot_device import RpcError
 
 PING_EVERY = 20.0
 SILENCE = 60.0
+UNASKED = 1000  # messages that answer nothing: a machine that sends more of them is not one of ours
 LONG_REQUESTS = 32  # of the 64 requests a machine takes at once, those that wait for the end of a command
 
 
@@ -31,18 +32,30 @@ class Stream:
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, address: str, via: str = "network"):
         self._reader, self._writer = reader, writer
+        self._buffer = bytearray()
         self.address, self.via = address, via
 
-    async def read(self, wait: float | None) -> dict[str, Any]:
+    async def _line(self, most: int) -> bytes:
+        searched = 0
+        while (end := self._buffer.find(b"\n", searched)) < 0:
+            searched = len(self._buffer)
+            if searched > most:
+                raise LinkLost(f"it sent a message longer than {most} bytes")
+            data = await self._reader.read(65536)
+            if not data:
+                raise LinkLost("the connection was closed")
+            self._buffer += data
+        line = bytes(self._buffer[: end + 1])
+        del self._buffer[: end + 1]
+        return line
+
+    async def read(self, wait: float | None, most: int = device.MAX_LINE) -> dict[str, Any]:
         try:
             async with asyncio.timeout(wait):
-                line = await self._reader.readline()
-            if not line.endswith(b"\n"):
-                raise LinkLost("the connection was closed")
-            return device.decode(line)
+                return device.decode(await self._line(most))
         except TimeoutError:
             raise LinkLost(f"it was silent for {wait:.0f} s") from None
-        except ValueError as exc:  # a line that is too long, or not a JSON object
+        except ValueError as exc:
             raise LinkLost(f"it sent something that is not the protocol: {exc}") from None
         except OSError as exc:
             raise LinkLost(str(exc)) from None
@@ -115,6 +128,7 @@ class Link:
     async def serve(self) -> None:
         """Hand out the answers until the connection ends."""
         keeper = asyncio.create_task(self._keep()) if self._keeps else None
+        unasked = 0
         try:
             while not self.why:
                 message = await self.stream.read(None)
@@ -124,6 +138,10 @@ class Link:
                 answer = self._answers.get(number) if method is None and isinstance(number, int) else None
                 if answer is not None and not answer.done():
                     answer.set_result(message)
+                elif self._told is None:
+                    unasked += 1
+                    if unasked > UNASKED:
+                        raise LinkLost("it went on sending what nobody asked for")
         except LinkLost as exc:
             self.close(str(exc))
         finally:

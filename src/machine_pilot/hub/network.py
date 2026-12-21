@@ -47,7 +47,7 @@ class Network:
         for host in [self.config.listen] if self.config.listen else ["0.0.0.0", "::"]:
             try:
                 server = await asyncio.start_server(
-                    self._accept, host, port, ssl=self.identity.context, limit=device.MAX_LINE, ssl_handshake_timeout=15
+                    self._accept, host, port, ssl=self.identity.context, ssl_handshake_timeout=15
                 )
             except OSError:
                 if host == "::" and self._servers:

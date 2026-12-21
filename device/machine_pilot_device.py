@@ -97,6 +97,7 @@ RETRY_FIRST, RETRY_MAX = 1.0, 15.0  # a hub that has just started waits 20 s for
 ASK_EVERY = 2.0
 SEEK_SECONDS = 2.0
 SEARCH_SECONDS, SETTLE_SECONDS = 600.0, 2.0
+ASK_AGAIN = 3.0
 CODE_SECONDS = 600.0
 CONFIRM_SECONDS = 330.0  # the person at the other computer has five minutes
 BLUETOOTH_CHANNEL = 22
@@ -1676,11 +1677,9 @@ class Device:
                 "by a line instead: run `%s pair --line` on the other computer and start this program "
                 "with what it shows" % HUB_PROGRAM
             )
-        link, offer = self._reach_a_hub()
+        link, offer, nonce, first = self._ask_to_be_added()
         with link:
-            nonce = os.urandom(16)
             try:
-                first = link.ask("pair/request", commit=commitment(nonce), **self.machine.introduction())
                 name, hub_nonce = self._read_offer(first, offer)
                 if {"id", "secret"} & set(link.ask("pair/reveal", nonce=nonce.hex())):
                     raise PairError(self._too_early(name))
@@ -1699,6 +1698,40 @@ class Device:
             except OSError as exc:
                 raise PairError("%s" % exc) from None
             self._enroll(result, link, offer.port, offer.addresses, name)
+
+    def _ask_to_be_added(self) -> Tuple[Connection, Offer, bytes, Dict[str, Any]]:
+        """A hub that adds machines now, the number promised to it and what it answered. This program may be
+        started before the person at the hub is ready: then it waits."""
+        if not self.bluetooth:
+            self._say_how()
+        end, waiting = time.monotonic() + SEARCH_SECONDS, False
+        while True:
+            link, offer = self._reach_a_hub()
+            nonce = os.urandom(16)
+            try:
+                first = link.ask("pair/request", commit=commitment(nonce), **self.machine.introduction())
+                return link, offer, nonce, first
+            except RpcError as exc:
+                link.close()
+                if exc.code != NOT_PAIRING or time.monotonic() > end:
+                    raise PairError("the other computer refused: %s" % exc) from None
+                if not waiting:
+                    waiting = True
+                    self.person.say("%s. Waiting for that; Ctrl+C ends this program." % ("%s" % exc).rstrip("."))
+            except OSError as exc:
+                link.close()
+                raise PairError("%s" % exc) from None
+            if self.stopping.wait(ASK_AGAIN):
+                raise PairError("stopped")
+
+    def _say_how(self) -> None:
+        say = self.person.say
+        say("Looking for a computer that adds machines. On that computer run:  %s pair" % HUB_PROGRAM)
+        if is_ish() and not self.hub:
+            say(
+                "iOS lets iSH send no broadcasts. If nothing is found, start this program again with --hub and the "
+                "address which that command shows."
+            )
 
     @staticmethod
     def _too_early(name: str) -> str:
@@ -1755,19 +1788,12 @@ class Device:
         return answer.lower() in ("y", "yes")
 
     def _reach_a_hub(self) -> Tuple[Connection, Offer]:
-        say = self.person.say
         if self.bluetooth:
             address, channel = read_bluetooth(self.bluetooth)
             try:
                 return self._open_bluetooth(address, channel), Offer("", [], DEFAULT_PORT, "")
             except OSError as exc:
                 raise PairError("%s" % exc) from None
-        say("Looking for a computer that adds machines. On that computer run:  %s pair" % HUB_PROGRAM)
-        if is_ish() and not self.hub:
-            say(
-                "iOS lets iSH send no broadcasts. If nothing is found, start this program again with --hub and the "
-                "address which that command shows."
-            )
         end, said = time.monotonic() + SEARCH_SECONDS, ""
         while True:
             offer = self._choose(end)
@@ -1776,8 +1802,8 @@ class Device:
             except OSError as exc:
                 if "%s" % exc != said:
                     said = "%s" % exc
-                    say("Not reachable yet: %s" % said)
-                if time.monotonic() > end or self.stopping.wait(3.0):
+                    self.person.say("Not reachable yet: %s" % said)
+                if time.monotonic() > end or self.stopping.wait(ASK_AGAIN):
                     raise PairError(
                         "the computer could not be reached (%s). Run `%s pair` on it" % (said, HUB_PROGRAM)
                     ) from None

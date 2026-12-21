@@ -53,6 +53,20 @@ def test_a_machine_is_paired_when_both_people_say_yes(hub):
     assert request.machine["name"] == "laptop" and request.machine["hostname"] == socket.gethostname()
 
 
+def test_a_machine_started_first_waits_until_the_hub_adds_machines(hub, monkeypatch):
+    monkeypatch.setattr(device, "ASK_AGAIN", 0.2)
+    person = Someone("y")
+    pairing = Running(make(person, hub).pair_by_digits)
+    for _ in range(2):
+        caller = hub.caller()
+        caller.error(caller.read(), device.NOT_PAIRING, "DESK is not adding machines now")
+    request = Request(hub)
+    request.caller.result(request.reveal)
+    request.caller.result(request.caller.read(), id="m1", secret="s")
+    assert pairing.end().error is None and saved().device_id == "m1"
+    assert person.text.count("DESK is not adding machines now") == 1  # said once, not at every attempt
+
+
 # The other side says yes by itself ----------------------------------------------------------------------
 def test_a_stranger_that_gives_the_yes_itself_gets_nothing(stranger):
     # What let any program on the network in before: it answers the number with credentials at once.

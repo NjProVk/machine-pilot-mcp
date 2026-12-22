@@ -498,6 +498,9 @@ KEEP_PROGRAMS = 30 * 86400
 STOP_AFTER = 3600
 START_WAIT = 30.0
 STOP_GRACE = 3.0
+# Room that is taken before a command begins, by what it is for: the command may fill the disk. How it ended is told all
+# the same, and so are its last words, which may say why.
+SPARE = {"started.json": 4096, "ended.json": 4096, "output": 64 * 1024}
 _JOB_ID = re.compile(r"[a-z0-9][a-z0-9-]{7,63}")  # a folder's name: never a path, never a device of Windows
 
 # What PowerShell is given to run: the job's own command file. Its text as an argument would be limited to
@@ -603,6 +606,7 @@ class JobStore:
         output.N        the output from byte N on
         stop            asks the supervisor to end the command
         ended.json      how it ended; written once, by the supervisor
+        spare.*         room for the two of these and for output, while the command runs
         lock            held by the supervisor while it lives
 
     The supervisor is this same program in a process of its own, so a job does not notice when the connection
@@ -659,6 +663,7 @@ class JobStore:
         try:
             announce()
             write_private(folder / "job.json", json.dumps(job))
+            _take_room(folder)
             child = self._supervisor(folder)
         except OSError as exc:
             shutil.rmtree(str(folder), ignore_errors=True)  # nothing has begun: whoever asks again may have more luck
@@ -819,6 +824,23 @@ class JobStore:
                 shutil.rmtree(str(folder), ignore_errors=True)
 
 
+def _take_room(folder: Path) -> None:
+    for name, size in SPARE.items():
+        (folder / ("spare." + name)).write_bytes(bytes(size))
+
+
+def _put_down(folder: Path, name: str, what: Dict[str, Any]) -> None:
+    """Write one of the files of a job, on a full disk into the room that was taken for it."""
+    text, spare = json.dumps(what), folder / ("spare." + name)
+    try:
+        write_private(folder / name, text)
+    except OSError:
+        with open(str(spare), "r+b") as stream:
+            stream.write(text.encode("utf-8"))
+            stream.truncate()
+        _when_free(lambda: os.replace(str(spare), str(folder / name)))
+
+
 def _is_first(path: Path) -> bool:
     """Whether nobody has made this file before."""
     try:
@@ -904,6 +926,7 @@ class _Output:
     def __init__(self, folder: Path):
         self.folder, self.size, self.busy, self.error = folder, 0, False, ""
         self._digest = hashlib.sha256()
+        self._spare: Optional[Path] = folder / "spare.output"
         self._begins = [0]
         self._dropped: List[Path] = []
         self._handle = self._open(0)
@@ -936,17 +959,25 @@ class _Output:
     def write(self, data: bytes) -> None:
         self._digest.update(data)
         while data:
-            room = SEGMENT - (self.size - self._begins[-1])
-            if not room:
-                self._rotate()
+            try:
+                room = SEGMENT - (self.size - self._begins[-1])
+                if not room:
+                    self._rotate()
+                    continue
+                written = os.write(self._handle, data[:room])
+            except OSError:
+                if self._spare is None:
+                    raise
+                _unlink(self._spare)
+                self._spare = None
                 continue
-            written = os.write(self._handle, data[:room])
             self.size += written
             data = data[written:]
 
     def _rotate(self) -> None:
+        following = self._open(self.size)  # on a full disk this fails, and the old one must not be closed twice
         os.close(self._handle)
-        self._handle = self._open(self.size)
+        self._handle = following
         self._begins.append(self.size)
         while len(self._begins) > HEAD_SEGMENTS + TAIL_SEGMENTS:
             self._dropped.append(self._path(self._begins.pop(HEAD_SEGMENTS)))
@@ -1039,21 +1070,17 @@ def _write_end(
     output: Optional[_Output] = None,
     left_running: bool = False,
 ) -> None:
-    write_private(
-        folder / "ended.json",
-        json.dumps(
-            {
-                "reason": reason,
-                "exit_code": exit_code,
-                "error": error,
-                "seconds": round(seconds, 3),
-                "at": time.time(),
-                "size": output.size if output else 0,
-                "sha256": output.digest() if output else hashlib.sha256().hexdigest(),
-                "left_running": left_running,
-            }
-        ),
-    )
+    end = {
+        "reason": reason,
+        "exit_code": exit_code,
+        "error": error,
+        "seconds": round(seconds, 3),
+        "at": time.time(),
+        "size": output.size if output else 0,
+        "sha256": output.digest() if output else hashlib.sha256().hexdigest(),
+        "left_running": left_running,
+    }
+    _put_down(folder, "ended.json", end)
 
 
 def supervise(folder: Path) -> int:
@@ -1068,6 +1095,9 @@ def supervise(folder: Path) -> int:
         if not (folder / "ended.json").exists():
             _write_end(folder, "failed", None, traceback.format_exc().strip().splitlines()[-1])
         return 1
+    finally:
+        for name in SPARE:
+            _unlink(folder / ("spare." + name))
     return 0
 
 
@@ -1098,9 +1128,7 @@ def _supervise(folder: Path) -> None:
     except (OSError, ValueError) as exc:
         _write_end(folder, "failed", None, "the command could not start: %s" % exc)
         return
-    write_private(
-        folder / "started.json", json.dumps({"pid": process.pid, "supervisor": os.getpid(), "at": time.time()})
-    )
+    _put_down(folder, "started.json", {"pid": process.pid, "supervisor": os.getpid(), "at": time.time()})
     assert process.stdout is not None
     pump = threading.Thread(target=output.pump, args=(process.stdout.fileno(),), daemon=True)
     pump.start()

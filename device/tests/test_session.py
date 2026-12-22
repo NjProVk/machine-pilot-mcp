@@ -11,7 +11,7 @@ import time
 
 import machine_pilot_device as device
 import pytest
-from helpers import eventually, python
+from helpers import Console, eventually, python
 from people import Running, Someone
 from standin import StandInHub
 
@@ -347,18 +347,9 @@ def test_a_machine_that_was_asleep_connects_anew_at_once(hub, program, monkeypat
 
 def test_a_console_that_takes_nothing_does_not_keep_the_machine_away(hub, program, monkeypatch):
     # Somebody has marked text in the window when the connection broke, and has gone to lunch.
-    free = threading.Event()
-
-    class Console:
-        def write(self, text):
-            free.wait(60)
-
-        def flush(self):
-            pass
-
-    program.person = device.Person()
+    program.person, console = device.Person(), Console()
     program.machine.say = program.person.tell
-    monkeypatch.setattr(sys, "stdout", Console())
+    monkeypatch.setattr(sys, "stdout", console)
     Running(program.serve)
     try:
         for _ in range(2):
@@ -366,7 +357,7 @@ def test_a_console_that_takes_nothing_does_not_keep_the_machine_away(hub, progra
             assert caller.ask(1, "folder/make", path=str(program.folder / "new"))["result"]
             caller.close()
     finally:
-        free.set()
+        console.free.set()
 
 
 def test_the_program_runs_once_on_a_machine(hub, program):

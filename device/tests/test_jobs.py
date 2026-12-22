@@ -414,14 +414,65 @@ def test_a_start_that_was_given_up_does_not_happen_later(tmp_path, jobs, monkeyp
     assert not trace.exists() and jobs.status("job-00000001")["reason"] == "failed"
 
 
-@pytest.mark.parametrize("step", ["write_private", "_supervisor"])
+@pytest.mark.parametrize("step", ["write_private", "_take_room", "_supervisor"])
 def test_a_start_for_which_there_is_no_room_can_be_repeated(jobs, monkeypatch, step):
     def full(*_):
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(device if step == "write_private" else device.JobStore, step, full)
+    monkeypatch.setattr(device.JobStore if step == "_supervisor" else device, step, full)
     with pytest.raises(device.RpcError, match="could not be started: No space left"):
         jobs.start("job-00000001", "echo hi")
     assert jobs.list() == []
     monkeypatch.undo()
     assert run(jobs, "echo hi")["exit_code"] == 0
+
+
+# The supervisor on a disk that the command has filled: nothing new can be written, and in its output there is room only
+# when something has gone.
+FULL_DISK = """
+import errno, os, pathlib, sys
+import machine_pilot_device as device
+
+folder, write, write_private = pathlib.Path(sys.argv[1]), os.write, device.write_private
+
+def full():
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+def note(path, text):
+    full() if path.suffix == ".json" else write_private(path, text)
+
+def output(handle, data):
+    return full() if (folder / "spare.output").exists() else write(handle, data)
+
+device.write_private, os.write = note, output
+sys.exit(device.supervise(folder))
+"""
+
+
+def test_how_a_command_ended_is_known_though_it_has_filled_the_disk(tmp_path, jobs, monkeypatch):
+    place = os.path.dirname(os.path.abspath(device.__file__))
+    monkeypatch.setattr(
+        jobs, "_supervisor", lambda folder: subprocess.Popen([sys.executable, "-c", FULL_DISK, str(folder)], cwd=place)
+    )
+    result = run(jobs, python("import sys; print('no room is left'); sys.exit(3)"))
+    assert (result["reason"], result["exit_code"], result["error"]) == ("exit", 3, "")
+    assert result["data"].split() == [b"no", b"room", b"is", b"left"]
+    jobs._children[0].wait(30)
+    assert not list((tmp_path / "jobs" / "job-00000001").glob("spare*"))
+
+
+def test_the_output_goes_on_when_there_is_room_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(device, "SEGMENT", 10)
+    output, following = device._Output(tmp_path), device._Output._open
+
+    def full(self, begin):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(device._Output, "_open", full)
+    with pytest.raises(OSError, match="No space"):
+        output.write(b"0123456789 and this is lost")
+    with pytest.raises(OSError, match="No space"):  # and not that the file is closed, or is another one by now
+        output.write(b"this too")
+    monkeypatch.setattr(device._Output, "_open", following)
+    output.write(b"back")
+    assert device._read_output(tmp_path, 0, 100)["data"] == b"0123456789back"

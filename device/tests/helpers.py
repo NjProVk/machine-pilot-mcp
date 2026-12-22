@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 import time
 
 
@@ -33,6 +34,25 @@ def alive(pid):
     kernel.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
     kernel.CloseHandle(ctypes.c_void_p(handle))
     return code.value == 259
+
+
+_KEPT = []
+
+
+class Console:
+    """One in which somebody marks text: it takes nothing until it is free. None of them is ever thrown away, as
+    Python 3.11 crashes when that happens while it prints there."""
+
+    def __init__(self):
+        self.free, self.shown = threading.Event(), []
+        _KEPT.append(self)
+
+    def write(self, text):
+        self.free.wait(60)
+        self.shown.append(text)
+
+    def flush(self):
+        pass
 
 
 def eventually(check, seconds=40.0):

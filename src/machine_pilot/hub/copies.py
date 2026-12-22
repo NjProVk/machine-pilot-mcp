@@ -19,8 +19,9 @@ import re
 import secrets
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -326,6 +327,15 @@ class Tally(Protocol):
 
 
 @dataclass
+class Coming:
+    """A file of which a target has some pieces."""
+
+    way: Way
+    size: int = 0  # of what it has, as far as it said so
+    end: tuple[dict[str, Any], int] | None = None  # the last piece, once it was sent, and the size of the whole
+
+
+@dataclass
 class Target:
     side: Side
     base: str
@@ -335,13 +345,81 @@ class Target:
     over: str = ""  # why nothing more is sent to it
     behind: bool = False  # the others go on without it
     settled: set[Way] = field(default_factory=set)  # files that it has got, or that it will not get
-    left: dict[str, Way] = field(default_factory=dict)  # files of which it has some pieces, by the id of the write
+    coming: dict[str, Coming] = field(default_factory=dict)  # by the id of the write
 
-    def refuse(self, path: str, exc: RpcError) -> None:
-        self.troubles.append(_line(path, exc))
+    async def _ask(self, way: Way, method: str, params: dict[str, Any]) -> bool:
+        """False when it is gone. RpcError when it does not want to."""
+        try:
+            await self.side.ask(method, path=join(self.base, way), **params)
+        except (NotConnected, CopyError) as exc:
+            self.over = str(exc)
+            self.troubles += [exc.words] if exc.words else []
+            return False
+        return True
+
+    async def make(self, way: Way, mode: int | None) -> bool:
+        try:
+            return await self._ask(way, "folder/make", {"mode": mode})
+        except RpcError as exc:
+            return self._refuse(way, exc)
+
+    async def write(self, way: Way, piece: dict[str, Any], size: int) -> bool:
+        """Give it a piece of a file, of which it then has so much."""
+        identifier = piece["id"]
+        coming = self.coming.setdefault(identifier, Coming(way))
+        coming.end = (piece, size) if "last" in piece else None
+        try:
+            if await self._ask(way, "file/write", piece):
+                self._arrived(identifier, size)
+                return True
+        except RpcError as exc:
+            self._refuse(way, exc)
+            self.settled.add(way)
+        self._forget(identifier)
+        return False
+
+    def _arrived(self, identifier: str, size: int) -> None:
+        coming = self.coming[identifier]
+        self.tally.size += size - coming.size
+        coming.size = size
+        if coming.end is not None:
+            del self.coming[identifier]
+            self.tally.files += 1
+            self.settled.add(coming.way)
+
+    def _forget(self, identifier: str) -> Way:
+        """What came of a file that does not come whole counts for nothing."""
+        coming = self.coming.pop(identifier)
+        self.tally.size -= coming.size
+        return coming.way
+
+    def _refuse(self, way: Way, exc: RpcError) -> bool:
+        self.troubles.append(_line(join(self.base, way), exc))
         self.refused += 1
         if self.refused == MOST_REFUSED:
             self.over = f"given up after {MOST_REFUSED} files that it did not take"
+        return False
+
+    async def finish(self) -> None:
+        """Of these files it has all, and nobody waited until it had looked whether they are whole. Asked for the end
+        once more, it says what came of them. Those that it does not have after all are sent anew."""
+
+        async def ask(identifier: str, way: Way, piece: dict[str, Any], size: int) -> None:
+            with contextlib.suppress(RpcError):
+                if await self._ask(way, "file/write", piece):
+                    self._arrived(identifier, size)
+
+        ended = [ask(one, coming.way, *coming.end) for one, coming in self.coming.items() if coming.end is not None]
+        await asyncio.gather(*ended)
+
+    async def take_back(self, identifiers: Iterable[str]) -> None:
+        """The pieces of files that will not be finished. A machine that is away removes them by itself in a day."""
+        unfinished = [(one, self._forget(one)) for one in identifiers if one in self.coming]
+        if unfinished and not self.over:
+            dropping = [self.side.ask("file/drop", path=join(self.base, way), id=one) for one, way in unfinished]
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(5):
+                    await asyncio.gather(*dropping, return_exceptions=True)
 
     @property
     def words(self) -> str:
@@ -361,7 +439,6 @@ class Transfer:
 
     def __init__(self, plan: Plan, source: Side, targets: Sequence[Target], overwrite: bool, mark: str):
         self.plan, self.source, self.targets, self.overwrite, self.mark = plan, source, targets, overwrite, mark
-        self._unfinished: dict[str, Way] = {}  # files of which some pieces were sent, by the id of the write
         self._piece = min(FIRST, PIECE)
 
     async def run(self) -> None:
@@ -373,13 +450,15 @@ class Transfer:
                 if isinstance(one, BaseException):
                     raise one
         finally:
-            await self._drop([target for target in self.targets if not target.over], self._unfinished)
+            await asyncio.gather(*(target.take_back(list(target.coming)) for target in self.targets))
 
     async def _catch_up(self, target: Target) -> None:
         """What a target has not got that was away or very slow while the others went on."""
         target.behind = False
-        await self._drop([target], target.left)
-        await Transfer(self.plan, self.source, [target], self.overwrite, self.mark).run()
+        await target.finish()
+        await target.take_back(list(target.coming))
+        if not target.over:
+            await Transfer(self.plan, self.source, [target], self.overwrite, self.mark).run()
 
     async def _round(self) -> None:
         todo = iter([way for way in self.plan.files if any(way not in target.settled for target in self.targets)])
@@ -409,14 +488,11 @@ class Transfer:
             await asyncio.gather(*(self._make(way) for way in some))
 
     async def _make(self, way: Way) -> None:
-        await self._give(self._takers(), way, "folder/make", {"mode": self.plan.modes.get(way)})
-
-    def _takers(self) -> list[Target]:
-        return [target for target in self.targets if not target.over and not target.behind]
+        await self._all(self.targets, partial(Target.make, way=way, mode=self.plan.modes.get(way)))
 
     async def _copy(self, way: Way) -> None:
         """One file. If it was changed by the time it had been read, it is copied once more."""
-        takers = self._takers()
+        takers = [target for target in self.targets if not target.over and not target.behind]
         path = join(self.plan.path, way)
         try:
             for _ in range(2):
@@ -433,60 +509,35 @@ class Transfer:
         the file was changed meanwhile: what has come would be a mixture that never was there."""
         identifier = f"copy-{self.mark}-{secrets.token_hex(8)}"
         most = 2 * self.plan.sizes.get(way, 0) + BEYOND
-        digest, place, asked = hashlib.sha256(), 0, self._piece
-        self._unfinished[identifier] = way
+        digest, place, asked, last = hashlib.sha256(), 0, self._piece, False
         reading = asyncio.create_task(self._read(path, 0, asked))
         try:
-            while takers:
+            while takers and not last:
                 began = time.monotonic()
                 answer = await reading
                 data = content_of(answer)
-                last = len(data) < asked
+                size, last = place + len(data), len(data) < asked
                 digest.update(data)
-                if last and not await self._was_there(path, answer, place + len(data), digest.hexdigest()):
-                    await self._take_back(identifier, takers, place)
+                if last and not await self._was_there(path, answer, size, digest.hexdigest()):
                     return False
                 if place > most:
-                    await self._take_back(identifier, takers, place)
                     raise CopyError("it goes on far beyond the size that it was said to have")
-                takers[:] = self._in_step(takers, identifier, way, place)
                 piece = {"id": identifier, "offset": place, "data": answer["data"], "overwrite": self.overwrite}
                 piece.update(mode=_mode(answer), patience=60.0)
                 if last:
                     piece.update(last=True, sha256=digest.hexdigest(), patience=60.0 + place / SLOWEST)
                 else:
                     asked = self._piece
-                    reading = asyncio.create_task(self._read(path, place + len(data), asked))
-                took = await self._give(takers, way, "file/write", piece)
-                self._in_step(takers, identifier, way, place)
-                takers[:] = took
-                place += len(data)
-                for target in takers:
-                    target.tally.size += len(data)
-                    if last:
-                        target.tally.files += 1
-                        target.settled.add(way)
-                if last:
-                    break
+                    reading = asyncio.create_task(self._read(path, size, asked))
+                takers[:] = await self._all(takers, partial(Target.write, way=way, piece=piece, size=size))
+                place = size
                 self._pace(time.monotonic() - began)
-            self._unfinished.pop(identifier, None)
             return True
-        except RpcError:
-            if not place:  # nothing of it has left
-                del self._unfinished[identifier]
-            raise
         finally:
             reading.cancel()
-            await asyncio.gather(reading, return_exceptions=True)
-
-    @staticmethod
-    def _in_step(takers: Sequence[Target], identifier: str, way: Way, place: int) -> list[Target]:
-        """Those that keep up. What the others have got of this file is taken back when it is their turn again."""
-        for target in takers:
-            if target.behind and identifier not in target.left:
-                target.left[identifier] = way
-                target.tally.size -= place
-        return [target for target in takers if not target.behind]
+            await asyncio.gather(
+                reading, *(target.take_back([identifier]) for target in takers), return_exceptions=True
+            )
 
     async def _was_there(self, path: str, answer: dict[str, Any], size: int, sha256: str) -> bool:
         """Whether the file had all this at one moment. A log may have grown since."""
@@ -494,11 +545,6 @@ class Transfer:
             return answer.get("steady") is True
         told = await self.source.ask("file/digest", path=path, size=size, patience=60.0 + size / SLOWEST)
         return (told.get("size"), told.get("sha256")) == (size, sha256)
-
-    async def _take_back(self, identifier: str, takers: Sequence[Target], size: int) -> None:
-        for target in takers:
-            target.tally.size -= size
-        await self._drop(takers, {identifier: self._unfinished.pop(identifier)})
 
     def _pace(self, seconds: float) -> None:
         """Large pieces are fast on a fast line, and on a slow one they hold up everything else that goes over it."""
@@ -510,25 +556,12 @@ class Transfer:
     async def _read(self, path: str, place: int, limit: int) -> dict[str, Any]:
         return await self.source.ask("file/read", path=path, offset=place, limit=limit, steady=not place)
 
-    async def _give(self, takers: Sequence[Target], way: Way, method: str, params: dict[str, Any]) -> list[Target]:
-        """Ask all of them for the same. Gives those that did it. One that keeps the others waiting falls behind."""
-
-        async def ask(target: Target) -> bool:
-            path = join(target.base, way)
-            try:
-                await target.side.ask(method, path=path, **params)
-            except (NotConnected, CopyError) as exc:
-                target.over = str(exc)
-                target.troubles += [exc.words] if exc.words else []
-                return False
-            except RpcError as exc:
-                target.refuse(path, exc)
-                if method == "file/write":
-                    target.settled.add(way)
-                return False
-            return True
-
-        asking = [asyncio.create_task(ask(target)) for target in takers]
+    @staticmethod
+    async def _all(targets: Sequence[Target], work: Callable[[Target], Coroutine[Any, Any, bool]]) -> list[Target]:
+        """Have all of them do the same, except for those that are away. Gives those that did it. One that keeps the
+        others waiting falls behind."""
+        takers = [target for target in targets if not target.over and not target.behind]
+        asking = [asyncio.create_task(work(target)) for target in takers]
         try:
             if len(asking) > 1:
                 await asyncio.wait(asking, return_when=asyncio.FIRST_COMPLETED)
@@ -541,16 +574,3 @@ class Transfer:
                     one.cancel()
             await asyncio.gather(*asking, return_exceptions=True)
         return [target for target, one in zip(takers, asking, strict=True) if not one.cancelled() and one.result()]
-
-    async def _drop(self, targets: Sequence[Target], unfinished: dict[str, Way]) -> None:
-        """Take back the pieces of files that will not be finished. A machine that is away does so itself in a day."""
-
-        async def forget(target: Target, identifier: str, way: Way) -> None:
-            await target.side.ask("file/drop", path=join(target.base, way), id=identifier)
-
-        forgetting = [forget(target, identifier, way) for identifier, way in unfinished.items() for target in targets]
-        try:
-            async with asyncio.timeout(5):
-                await asyncio.gather(*forgetting, return_exceptions=True)
-        except TimeoutError:
-            pass

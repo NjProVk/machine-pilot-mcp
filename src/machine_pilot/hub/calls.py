@@ -29,6 +29,7 @@ from .output import BUDGET, HEAD, decode, head_of, plain, shares, tail_of
 from .store import Journal, Machine
 
 FOLLOW = 50.0  # one question about a running job lasts this long
+AT_LEAST = 1.0  # and there are no more of them than one in this time, also when a machine does not wait
 PROGRESS_EVERY = 5.0
 STOP_WAIT = 15.0  # for a machine that has not answered the start yet
 COME_BACK = 300.0  # how long a rollout, or a copy, waits for a machine that went away in the middle of it
@@ -351,7 +352,7 @@ class Calls:
         if part.over or part.state == "waiting":
             return
         while not part.over:
-            row = self.machines.get(part.machine)
+            row, asked = self.machines.get(part.machine), time.monotonic()
             if row is None:
                 part.fail("lost", "this machine was removed")
                 break
@@ -359,11 +360,12 @@ class Calls:
                 link = await self.machines.reach(row, time.monotonic() + (FOLLOW if patience is FOREVER else patience))
                 if part.stopped:  # the machine was away then, or did not answer
                     await self._stop(part)
-                    continue
-                async with link.long:
-                    status = await link.ask(
-                        "job/read", id=part.job, limit=0, wait=FOLLOW, until="end", patience=FOLLOW + 15
-                    )
+                else:
+                    async with link.long:
+                        status = await link.ask(
+                            "job/read", id=part.job, limit=0, wait=FOLLOW, until="end", patience=FOLLOW + 15
+                        )
+                    part.take(status)
             except LinkLost:
                 continue
             except NotConnected:
@@ -376,7 +378,8 @@ class Calls:
                     continue
                 self._refused(part, exc)
                 break
-            part.take(status)
+            if not part.over:
+                await asyncio.sleep(max(0.0, asked + AT_LEAST - time.monotonic()))
         self._note(call, part)
 
     async def _follow_all(self, call: Call) -> None:
@@ -664,6 +667,7 @@ class Calls:
                     await starting.wait()  # a machine can only end what it knows. _start() does it when that comes
             except TimeoutError:
                 return "it is connected, but does not answer"
+        began = time.monotonic()
         while part.state in ("running", "unknown") or part.left_running:
             link = await self.machines.fetch(self.machines.get(part.machine))
             if link is None:
@@ -676,6 +680,11 @@ class Calls:
             except LinkLost:
                 continue
             except RpcError as exc:
+                if exc.code == device.BUSY:
+                    if time.monotonic() - began > STOP_WAIT:
+                        return "it is busy with other requests"
+                    await asyncio.sleep(BUSY_PAUSE)
+                    continue
                 self._refused(part, exc)
                 break
         return ""

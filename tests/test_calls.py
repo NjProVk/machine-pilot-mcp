@@ -409,6 +409,59 @@ async def test_a_machine_that_is_away_is_told_to_stop_when_it_is_back(hub, progr
         await now.close()
 
 
+async def test_a_machine_that_is_too_busy_for_a_stop_is_told_again(hub, programs, monkeypatch):
+    program, _ = await paired(hub, programs, "web1")
+    monkeypatch.setattr(calls, "BUSY_PAUSE", 0.1)
+    machine, answer, refused = program.device.machine, program.device.machine.answer, []
+
+    def busy(method, params, gone):
+        if method == "job/stop" and len(refused) < 3:
+            refused.append(method)
+            raise device.RpcError(device.BUSY, "64 requests are waiting already")
+        return answer(method, params, gone)
+
+    machine.answer = busy
+    await hub.calls.run(SLEEP, ["web1"], wait=0)
+    await until(lambda: states(hub.calls.recent()[0])["web1"][0] == "running")
+    assert states(await hub.calls.stop("j1"))["web1"] == ("ended", "stopped", None) and len(refused) == 3
+    assert [job["reason"] for job in machine.jobs.list()] == ["stopped"]
+
+
+async def test_a_machine_that_stays_busy_does_not_hold_up_whoever_stops_a_command(hub, programs, monkeypatch):
+    program, _ = await paired(hub, programs, "web1")
+    monkeypatch.setattr(calls, "BUSY_PAUSE", 0.1)
+    monkeypatch.setattr(calls, "STOP_WAIT", 0.5)
+    monkeypatch.setattr(calls, "FOLLOW", 1.0)
+    machine, answer, free = program.device.machine, program.device.machine.answer, threading.Event()
+
+    def busy(method, params, gone):
+        if method == "job/stop" and not free.is_set():
+            raise device.RpcError(device.BUSY, "64 requests are waiting already")
+        return answer(method, params, gone)
+
+    machine.answer = busy
+    await hub.calls.run(SLEEP, ["web1"], wait=0)
+    await until(lambda: states(hub.calls.recent()[0])["web1"][0] == "running")
+    with pytest.raises(calls.CallError, match=r"web1.*busy"):
+        await hub.calls.stop("j1")
+    free.set()
+    await until(lambda: states(hub.calls.recent()[0])["web1"] == ("ended", "stopped", None))
+
+
+async def test_a_machine_that_does_not_wait_is_not_asked_without_end(hub, programs):
+    program, _ = await paired(hub, programs, "web1")
+    answer, asked, begun = program.device.machine.answer, [], time.monotonic()
+
+    def at_once(method, params, gone):
+        asked.append(method)
+        return answer(method, dict(params, wait=0) if method == "job/read" else params, gone)
+
+    program.device.machine.answer = at_once
+    await hub.calls.run(SLEEP, ["web1"], wait=2)
+    assert asked.count("job/read") <= 4 + 2 * (time.monotonic() - begun)
+    await hub.calls.stop("j1")
+
+
 async def test_a_command_that_does_not_begin_can_be_given_up(hub, programs, monkeypatch):
     # The disk of the machine hangs: it is connected, and does not get as far as starting anything.
     program, _ = await paired(hub, programs, "web1")

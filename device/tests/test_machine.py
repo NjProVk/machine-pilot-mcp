@@ -9,7 +9,7 @@ import time
 
 import machine_pilot_device as device
 import pytest
-from helpers import eventually, python
+from helpers import Console, eventually, python
 from people import Running
 
 GONE = threading.Event()
@@ -134,25 +134,15 @@ def test_a_job_starts_though_its_folder_is_cleaned_away_in_that_moment(folder, m
 # The console --------------------------------------------------------------------------------------------
 def test_a_console_that_takes_nothing_holds_up_no_request(folder, monkeypatch):
     # Whoever marks text with the mouse in a console of Windows stops its output until they are done.
-    free, shown = threading.Event(), []
-
-    class Console:
-        def write(self, text):
-            free.wait(20)
-            shown.append(text)
-
-        def flush(self):
-            pass
-
-    monkeypatch.setattr(sys, "stdout", Console())
-    person = device.Person()
+    person, console = device.Person(), Console()
+    monkeypatch.setattr(sys, "stdout", console)
     one = device.Machine(folder, say=person.tell)
     began = time.monotonic()
     for number in range(3):
         one.answer("folder/make", {"path": str(folder.parent / str(number))}, GONE)
     assert time.monotonic() - began < 5
-    free.set()
+    console.free.set()
     person.say("the end")  # after all that was told before
-    said = "".join(shown)
+    said = "".join(console.shown)
     assert said.count("write") == 3 and said.index("write") < said.index("the end")
-    assert eventually(lambda: "the end" in "".join(shown))
+    assert eventually(lambda: "the end" in "".join(console.shown))

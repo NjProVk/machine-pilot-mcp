@@ -1,10 +1,13 @@
 """Files and folders that go from one machine to others, and to and from a folder of this computer."""
 
 import asyncio
+import base64
+import hashlib
 import itertools
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import machine_pilot_device as device
 import pytest
@@ -13,6 +16,7 @@ from bench import AtHome, until
 from machine_pilot import render
 from machine_pilot.hub import copies
 from machine_pilot.hub.calls import CallError
+from machine_pilot.hub.links import NotConnected
 from machine_pilot.hub.service import Hub
 
 pytestmark = pytest.mark.anyio
@@ -471,6 +475,89 @@ async def test_a_target_that_goes_away_does_not_hold_up_the_others(hub, web, tmp
     result = await hub.calls.read("j1", wait=60)
     assert [(part["exit_code"], part["files"], part["size"]) for part in result["parts"]] == [(0, 31, 5530)] * 2
     assert tree(web["web2"]) == tree(web["web1"])
+
+
+async def test_a_target_that_looks_long_through_a_long_file_is_not_sent_it_again(hub, web, tmp_path, monkeypatch):
+    # A phone needs a minute for the digest of a film. The others do not wait, and it has the film all the same.
+    monkeypatch.setattr(copies, "LAG", 0.5)
+    monkeypatch.setattr(copies, "PIECE", 1000)
+    grow(tmp_path / "shared", site__film=b"x" * 5500, **{f"site__f{number}": b"y" for number in range(30)})
+    answer, looked, begins = AtHome.answer, threading.Event(), []
+
+    def slow(self, method, params):
+        if self.folder == web["web2"] and method == "file/write" and params["path"].endswith("film"):
+            begins.append(params["offset"])
+            if params.get("last"):
+                looked.wait(60)
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", slow)
+    try:
+        await copy(hub, "site", "www", source="local", to=("web1", "web2"), local=str(tmp_path / "shared"), wait=0)
+        await until(lambda: hub.calls.recent()[0]["parts"][0]["files"] == 31)
+        assert hub.calls.recent()[0]["parts"][1]["state"] == "running"
+    finally:
+        looked.set()
+    result = await hub.calls.read("j1", wait=60)
+    assert [(part["words"], part["files"], part["size"]) for part in result["parts"]] == [("", 31, 5530)] * 2
+    assert tree(web["web2"]) == tree(web["web1"]) and [begin for begin in begins if begin < 5000] == [
+        *range(0, 5000, 1000)
+    ]
+
+
+@pytest.mark.parametrize("trouble", ["behind", "refused", "unreadable", "gone"])
+async def test_only_files_that_came_are_counted(monkeypatch, trouble):
+    """Two files of 35 bytes in four pieces each, to two machines. Something happens to the first at its second."""
+    monkeypatch.setattr(copies, "LAG", 0.5)
+    monkeypatch.setattr(copies, "PIECE", 10)
+    content, seen, dropped = {"one": b"1" * 35, "two": b"2" * 35}, set(), []
+
+    async def source(method, patience=0.0, **params):
+        name, begin = params["path"][-3:], params.get("offset", 0)
+        if method == "file/digest":
+            return {"size": 35, "sha256": hashlib.sha256(content[name]).hexdigest()}
+        if trouble == "unreadable" and (name, begin) == ("one", 20):
+            raise device.RpcError(device.FILE_FAILED, "Input/output error")
+        data = base64.b64encode(content[name][begin : begin + params["limit"]]).decode()
+        return {"kind": "file", "size": 35, "data": data, "offset": begin, "steady": True}
+
+    async def quick(method, patience=0.0, **params):
+        if trouble == "behind" and (params["path"][-3:], params.get("offset")) == ("two", 10):
+            await asyncio.sleep(0.4)
+        return {}
+
+    async def slow(method, patience=0.0, **params):
+        name = params["path"][-3:]
+        if method == "file/drop":
+            dropped.append(name)
+        if method != "file/write" or params["offset"] != 10 or name in seen:
+            return {}
+        seen.add(name)
+        if trouble == "behind":
+            # The first piece does not get through. The second does, just when the others have gone on without it.
+            await (asyncio.sleep(3600) if name == "one" else until(lambda: targets[1].behind))
+        elif trouble == "refused" and name == "one":
+            raise device.RpcError(device.FILE_FAILED, "No space left on device")
+        elif trouble == "gone" and name == "one":
+            raise NotConnected("it is not connected")
+        return {}
+
+    plan = copies.Plan("/a", files=[("one",), ("two",)], sizes={("one",): 35, ("two",): 35}, size=70)
+    targets = [
+        copies.Target(copies.Side(name, name, "Linux", ask), "/b", SimpleNamespace(files=0, size=0))
+        for name, ask in (("web1", quick), ("web2", slow))
+    ]
+    await copies.Transfer(plan, copies.Side("web3", "web3", "Linux", source), targets, False, "aaaa").run()
+    first, second = ((target.tally.files, target.tally.size) for target in targets)
+    if trouble == "behind":
+        assert first == second == (2, 70) and sorted(dropped) == ["one", "two"]
+    elif trouble == "refused":  # such a machine has removed the pieces itself
+        assert first == (2, 70) and second == (1, 35) and not dropped
+    elif trouble == "unreadable":
+        assert first == second == (1, 35) and dropped == ["one"]
+    else:
+        assert first == (2, 70) and second[1] == 35 * second[0] and targets[1].over and not dropped
+    assert not any(target.coming for target in targets)
 
 
 # This computer ------------------------------------------------------------------------------------------

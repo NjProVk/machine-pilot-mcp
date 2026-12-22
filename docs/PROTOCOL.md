@@ -102,6 +102,7 @@ The answer is the [state](#the-state-of-a-job) of the job and `new`: whether thi
 **An id is started once.** When the id is known already, nothing starts, and the answer has `"new": false`. A hub that
 lost the connection before the answer came sends the same request again and learns what became of the first one. This
 holds also when the device program was started anew in between, and when two copies of it are asked at the same time.
+A start for which the machine has no room on its disk is answered with an error (`-32603`), and the id stays free.
 
 A job belongs to the machine, not to the connection. It goes on when the connection breaks, when the hub ends, and when
 the device program ends.
@@ -204,8 +205,9 @@ file, or among its own files where nothing can be made beside it.
 | `mode` | the rights of a new file as a number, less what the user's umask forbids. A file that is replaced keeps its rights and its owner |
 
 The answer to the last piece has the `path` with links followed, the `size` and the `result`: `created`, `replaced` or
-`same`, when the file had this content already. So the last piece may be sent again after a broken connection, and any
-other piece may too.
+`same`, when the file had this content already. So the last piece may be sent again after a broken connection, or when
+the hub did not wait for its answer, and any other piece may too. A machine that does not have the pieces before it any
+more refuses a piece with `-32602`: then the file is sent anew.
 
 A machine removes the pieces of a file that was not finished after a day, or when it is told to by `file/drop` with the
 same `id` and `path`.

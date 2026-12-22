@@ -1,0 +1,29 @@
+# A change of documents alone does not need the long tests. Whether links lead somewhere, and whether the documents know
+# every command and setting, is looked at in seconds.
+name: Documents
+
+on:
+  push:
+    branches: [main]
+    paths: ["**/*.md", "LICENSE"]
+  pull_request:
+    paths: ["**/*.md", "LICENSE"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: documents-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  documents:
+    name: Links and claims
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --locked pytest tests/test_release.py -q -rfE

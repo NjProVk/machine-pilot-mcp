@@ -40,6 +40,20 @@ def test_links_lead_somewhere(document):
         assert not anchor or anchor in anchors(path), target
 
 
+@pytest.mark.parametrize("document", DOCUMENTS, ids=lambda path: path.name)
+def test_nothing_is_left_to_be_filled_in(document):
+    assert not re.findall(r"^[A-Z]{3,}$|TODO|FIXME|XXX", document.read_text(encoding="utf-8"), re.MULTILINE)
+
+
+def test_the_documents_name_the_errors_and_limits_of_the_program():
+    text = (ROOT / "docs" / "PROTOCOL.md").read_text(encoding="utf-8")
+    named = {int(code): name for code, name in re.findall(r"^\| (\d{4}) \| `(\w+)` \|", text, re.MULTILINE)}
+    assert named == {code: name for name, code in vars(device).items() if isinstance(code, int) and code in named}
+    assert {1001, 1006, 2001, 2007} <= set(named)
+    for number in (device.KEEP_JOBS, device.MAX_REQUESTS, device.MAX_ENTRIES):
+        assert f"{number}" in text
+
+
 def test_the_readme_works_on_pypi_too():
     # There it stands alone: a link to a file beside it leads nowhere.
     for document in (ROOT / "README.md", ROOT / "device" / "README.md"):

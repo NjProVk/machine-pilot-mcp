@@ -26,16 +26,17 @@ Both sides may send requests, and each side numbers its own. Answers come in any
 may be left out when it would be empty. A receiver ignores the fields and the notifications it does not know, and
 answers a request it does not know with the error `-32601`.
 
-A line that is not such an object ends the connection. The machine then comes back by itself.
+A line that is not such an object ends the connection. The machine then comes back by itself. `NaN`, `Infinity` and
+numbers that no double can hold are not JSON either.
 
 ## The connection
 
-A paired machine always calls the hub, never the other way round, so it opens no port. The hub listens on TCP port
-47900 unless its user chose another. Servers are the exception: the hub reaches them [over SSH](#over-ssh).
+A paired machine always calls the hub, never the other way round, so it opens no port. The hub listens on TCP port 47900
+unless its user chose another. Servers are the exception: the hub reaches them [over SSH](#over-ssh).
 
-Everything is inside TLS 1.2 or newer. The hub's certificate is its own, signed by nobody else. Its **fingerprint** is the
-SHA-256 of the certificate in DER form. A paired machine keeps the fingerprint and closes a connection that shows another
-one before it says anything.
+Everything is inside TLS 1.2 or newer. The hub's certificate is its own, signed by nobody else. Its **fingerprint** is
+the SHA-256 of the certificate in DER form. A paired machine keeps the fingerprint and closes a connection that shows
+another one before it says anything.
 
 The same bytes can go over a Bluetooth RFCOMM link instead of TCP, channel 22 unless chosen otherwise. Everything here
 holds there too, TLS included.
@@ -73,6 +74,13 @@ The hub keeps the SHA-256 of the secret, not the secret.
 
 ## What a hub asks
 
+A hub begins the id of everything it starts with its **mark**, 4 to 32 characters of `a-z` and `0-9`: `job-MARK-...` for
+a command, `write-MARK-...` and `copy-MARK-...` for a file. Two hubs may log in to one account of a server, and the mark
+is how [`clean`](#clean) tells what is whose. This hub takes the first eight digits of its fingerprint.
+
+A machine answers `1002` to any request but `ping` when its owner has ended the pairing there, and then closes the
+connection.
+
 ### `ping`
 
 Answered with `{}` at once, whatever else is going on. The hub sends it every 20 seconds.
@@ -90,9 +98,9 @@ Every command is a job.
 
 The answer is the [state](#the-state-of-a-job) of the job and `new`: whether this request started it.
 
-**An id is started once.** When the id is known already, nothing starts, and the answer has `"new": false`. A hub that lost
-the connection before the answer came sends the same request again and learns what became of the first one. This holds
-also when the device program was started anew in between, and when two copies of it are asked at the same time.
+**An id is started once.** When the id is known already, nothing starts, and the answer has `"new": false`. A hub that
+lost the connection before the answer came sends the same request again and learns what became of the first one. This
+holds also when the device program was started anew in between, and when two copies of it are asked at the same time.
 
 A job belongs to the machine, not to the connection. It goes on when the connection breaks, when the hub ends, and when
 the device program ends.
@@ -123,8 +131,8 @@ joins the two sides of the gap: it stops before it, and the next read says in `s
 
 ### `job/stop`
 
-Ends the command and everything it started, waits for that, and answers with the state. For a job that has ended
-already it changes nothing, except that processes it left in the background are ended.
+Ends the command and everything it started, waits for that, and answers with the state. For a job that has ended already
+it changes nothing, except that processes it left in the background are ended.
 
 ### `job/list`
 
@@ -145,10 +153,14 @@ A part of a file, or of the list of what is in a folder.
 
 The answer has the `path` in full, `modified` (Unix time) and `kind`.
 
-With `"kind": "file"`: `size` in bytes, `offset` and `data`, the bytes from there in base64. `mode` has the rights as a number,
-except on Windows. An answer to `line` has the number of that `line` and how many `lines` there are; a program need not
-count the lines of a file over 64 MiB and then gives `null`. `sha256` is empty for such a file. To read a whole file, ask until
-an answer has fewer bytes than the limit: some files do not tell their size.
+`mode` has the rights of a file or a folder as a number, except on Windows.
+
+With `"kind": "file"`: `size` in bytes, `offset` and `data`, the bytes from there in base64. `identity` is a text that
+another file at the same path would not have: whoever reads a file in many pieces notices by it, by `size` and by
+`modified` that it was replaced or rewritten meanwhile. An answer to `line` has the number of that `line` and how many
+`lines` there are; a program need not count the lines of a file over 64 MiB and then gives `null`. `sha256` is empty for
+such a file. To read a whole file, ask until an answer has fewer bytes than the limit: some files do not tell their
+size.
 
 Lines are also found in a file that begins with the mark of UTF-16. The answer to `line` then has UTF-8 in `data`, and
 `offset` counts in that.
@@ -161,8 +173,11 @@ sorted by name:
 | `name` | without the path |
 | `kind` | `file`, `folder`, `link` or `other`. A name that is not text also makes an entry `other` |
 | `size`, `modified` | of a file its bytes; Unix time |
+| `mode` | of a folder, as above |
 
-A link in a path is followed. A pipe or a device is not read.
+A link in a path is followed. A pipe or a device is not read. On Windows a path to another computer (`\\server\share`)
+is refused with `-32602`, here and in the requests that follow: only to look would already hand that computer the user's
+login.
 
 ### `file/write`
 
@@ -182,20 +197,26 @@ file, or among its own files where nothing can be made beside it.
 | `mode` | the rights of a new file as a number, less what the user's umask forbids. A file that is replaced keeps its rights and its owner |
 
 The answer to the last piece has the `path` with links followed, the `size` and the `result`: `created`, `replaced` or
-`same`, when the file had this content already. So the last piece may be sent again after a broken connection, and any other
-piece may too.
+`same`, when the file had this content already. So the last piece may be sent again after a broken connection, and any
+other piece may too.
 
 A machine removes the pieces of a file that was not finished after a day, or when it is told to by `file/drop` with the
 same `id` and `path`.
 
 ### `folder/make`
 
-Makes the folder `path` and those it lies in. The answer has the `path` and `created`, which is `false` when it was there.
+Makes the folder `path` and those it lies in. `mode`, if it is there, has the rights of a new folder, less what the
+user's umask forbids; its owner can write into it in any case, as something is to be put there. The answer has the
+`path` and `created`, which is `false` when it was there.
 
 ### `clean`
 
-Ends all jobs and removes what the program keeps on the machine for the hub: jobs with their outputs, copies of the
-program, the journal. What the owner of the machine decided (`limits.json`) stays. Answered with `{}`.
+Ends the jobs of one hub and removes them with their outputs, and the pieces of files that it did not finish. `hub` is
+its mark. The answer is `{"others": true}` when jobs of another hub are left.
+
+Over SSH, when there are no others, the copies of the program and the journal go too, and the folder if nothing is left
+in it. On a paired machine the journal stays, since it is the record of the owner. What the owner decided
+(`limits.json`) always stays. A machine that allows only `read` refuses `clean`.
 
 ### The state of a job
 
@@ -215,14 +236,14 @@ program, the journal. What the owner of the machine decided (`limits.json`) stay
 
 Notifications, without an answer:
 
-- `revoked`: the user removed this machine. It ends the jobs of this hub, erases the pairing and stops.
-- `replaced`: another connection said hello as this machine. The program that hears it stops, as two that come back in turns
-  would push each other out without end.
+- `revoked`: the user removed this machine. It ends all jobs, erases the pairing and stops.
+- `replaced`: another connection said hello as this machine. The program that hears it stops, as two that come back in
+  turns would push each other out without end.
 
 ## Pairing
 
-A machine that is not paired yet sends one of three requests as its first message, over TLS like everything else. Each of
-them has `protocols`, `machine`, `allows` and `max_timeout` as in `hello`. Each ends with the same result:
+A machine that is not paired yet sends one of three requests as its first message, over TLS like everything else. Each
+of them has `protocols`, `machine`, `allows` and `max_timeout` as in `hello`. Each ends with the same result:
 
 ```json
 {"id": "m-3f9a1c2b", "secret": "...", "hub": {"name": "DESK"}}
@@ -231,8 +252,8 @@ them has `protocols`, `machine`, `allows` and `max_timeout` as in `hello`. Each 
 The machine keeps the two, the fingerprint of the certificate it saw, and where the hub was. Then it closes the
 connection and calls again with `hello`.
 
-**proof(key, label, part, ...)** is HMAC-SHA256 with the key over the label and every part, each preceded by its length in
-four bytes.
+**proof(key, label, part, ...)** is HMAC-SHA256 with the key over the label and every part, each preceded by its length
+in four bytes.
 
 ### By six digits
 
@@ -247,15 +268,15 @@ compare six digits, and **both sides ask**.
 | 4 | after a yes: `pair/confirm` | after its own user's yes: the credentials |
 
 - N_m and N_h are 16 random bytes, sent in hexadecimal.
-- `commit` = SHA-256(`"machine-pilot commit"` || N_m), in hexadecimal. The hub closes the connection when `nonce` does not
-  match it.
-- digits = the first 8 bytes of SHA-256(`"machine-pilot digits"` || fingerprint || N_m || N_h), modulo 1,000,000, shown as
-  `123 456`. Each side takes the fingerprint it sees itself: the hub its own, the machine the one of the certificate it
-  was shown.
+- `commit` = SHA-256(`"machine-pilot commit"` || N_m), in hexadecimal. The hub closes the connection when `nonce` does
+  not match it.
+- digits = the first 8 bytes of SHA-256(`"machine-pilot digits"` || fingerprint || N_m || N_h), modulo 1,000,000, shown
+  as `123 456`. Each side takes the fingerprint it sees itself: the hub its own, the machine the one of the certificate
+  it was shown.
 
-A program between the two has a certificate of its own, so the digits differ. It cannot search for numbers that make them
-agree: the machine's number is fixed by the commitment before the hub's number is known, and the hub's is sent before the
-machine's is revealed.
+A program between the two has a certificate of its own, so the digits differ. It cannot search for numbers that make
+them agree: the machine's number is fixed by the commitment before the hub's number is known, and the hub's is sent
+before the machine's is revealed.
 
 **Why the machine asks too.** Any program on the network can answer in the hub's place, show nothing to anybody and say
 yes by itself. Only the person at the machine can notice that no other screen shows the digits. So:
@@ -277,8 +298,8 @@ The machine connects to the addresses in the line, checks the fingerprint, and s
 bytes) and `proof` = proof(key, `"device"`, fingerprint, nonce), both in hexadecimal. The key is good for one machine,
 ten minutes and five wrong attempts.
 
-The line is `mp1:` and the [Crockford base32](https://www.crockford.com/base32.html) of records and a check. A record is a
-type (1 byte), a length (1 byte) and a value. The check is the first four bytes of the SHA-256 of all records.
+The line is `mp1:` and the [Crockford base32](https://www.crockford.com/base32.html) of records and a check. A record is
+a type (1 byte), a length (1 byte) and a value. The check is the first four bytes of the SHA-256 of all records.
 
 | Type | Value | |
 | --- | --- | --- |
@@ -294,37 +315,40 @@ A reader skips types it does not know and reads the text in any case.
 
 ### By a code from the machine
 
-For a user, or an agent with a screenshot, that can read the machine's screen. The machine makes a 16-byte key and shows it
-as a code: `MP-`, the key in 26 characters of Crockford base32, and one character that checks them (the first byte of the
-SHA-256 of the 26 characters in ASCII, modulo 32), with hyphens after every five.
+For a user, or an agent with a screenshot, that can read the machine's screen. The machine makes a 16-byte key and shows
+it as a code: `MP-`, the key in 26 characters of Crockford base32, and one character that checks them (the first byte of
+the SHA-256 of the 26 characters in ASCII, modulo 32), with hyphens after every five.
 
-It announces itself (see [below](#finding-each-other)) under tag = the first 8 bytes of proof(key, `"tag"`). A hub that was
-given the code answers with an invitation, whose proof only a holder of the key can make:
+It announces itself (see [below](#finding-each-other)) under tag = the first 8 bytes of proof(key, `"tag"`). A hub that
+was given the code answers with an invitation, whose proof only a holder of the key can make:
 
 ```json
 {"mp": 1, "type": "invite", "tag": "...", "port": 47900, "fingerprint": "...", "proof": "..."}
 ```
 
-`proof` = proof(key, `"invite"`, fingerprint, port in 2 bytes), in hexadecimal. The machine ignores any other invitation. It
-connects to the sender's address and that port, checks the fingerprint and sends `pair/code` with `tag`, `nonce` and `proof`
-as for a line. The hub asks its user and answers. The machine asks nobody: showing the code to somebody was its yes.
+`proof` = proof(key, `"invite"`, fingerprint, port in 2 bytes), in hexadecimal. The machine ignores any other
+invitation. It connects to the sender's address and that port, checks the fingerprint and sends `pair/code` with `tag`,
+`nonce` and `proof` as for a line. The hub asks its user and answers. The machine asks nobody: showing the code to
+somebody was its yes.
 
 ## Over SSH
 
-Nothing is installed on a server and nothing is paired: whoever can log in there may run commands anyway. The hub runs the
-`ssh` of its user, and `ssh` proves both sides. The protocol goes through the standard input and output of one command, in
-the clear as far as this document is concerned, since `ssh` encrypts it.
+Nothing is installed on a server and nothing is paired: whoever can log in there may run commands anyway. The hub runs
+the `ssh` of its user, and `ssh` proves both sides. The protocol goes through the standard input and output of one
+command, in the clear as far as this document is concerned, since `ssh` encrypts it.
 
 1. The hub runs `python3 -I -c "import sys;exec(sys.stdin.buffer.readline())"` on the server, with the first Python of
    version 3.8 or newer that it finds there.
 2. It sends one line of Python, which reads the device program from the bytes that follow, keeps it as a file in
    `~/.machine-pilot/device/programs` (the processes that watch over jobs are started from that file) and runs it with a
    random mark.
-3. The program writes the mark as a line of its own. The hub skips everything before it: a login shell may greet its user.
+3. The program writes the mark as a line of its own. The hub skips everything before it: a login shell may greet its
+   user.
 4. The program sends `hello` as in [Saying hello](#saying-hello), without `id` and `secret`. The hub answers, and asks.
 
-When the connection breaks, the program ends and its jobs go on. The hub logs in again when it needs the server, asks for
-the job by its id and reads on. It closes a connection that nobody has needed for ten minutes.
+When the connection breaks, the program ends and its jobs go on. What must not be left half done, such as the start of a
+job, it finishes first. The hub logs in again when it needs the server, asks for the job by its id and reads on. It
+closes a connection that nobody has needed for ten minutes.
 
 ## Finding each other
 
@@ -341,8 +365,8 @@ multicast group 239.255.47.90 with a TTL of 1. The hub answers the address it ca
 - The `tag` in the answer to `find` is the first 8 bytes of the SHA-256 of the fingerprint. It joins the answers one hub
   gives from several addresses. The machine leaves a hub whose certificate does not fit it.
 - `seek` is how a paired machine asks where its hub is now. `nonce` is 16 random bytes and `tag` the first 8 bytes of
-  proof(fingerprint, `"seek"`, nonce). Only the hub that is meant can tell, and two questions have nothing in common, so a
-  laptop cannot be followed from network to network by them.
+  proof(fingerprint, `"seek"`, nonce). Only the hub that is meant can tell, and two questions have nothing in common, so
+  a laptop cannot be followed from network to network by them.
 
 Nothing that comes over UDP is trusted. The digits, the line and the code decide.
 
@@ -355,7 +379,7 @@ Nothing that comes over UDP is trusted. The digits, the line and the code decide
 | -32602 | | a parameter is missing or wrong |
 | -32603 | | something went wrong in the program |
 | 1001 | `UNKNOWN_DEVICE` | the hub does not know this id and secret |
-| 1002 | `REVOKED` | the user removed this machine |
+| 1002 | `REVOKED` | the user removed this machine, or the owner of the machine ended the pairing |
 | 1003 | `NO_COMMON_PROTOCOL` | the two speak no common version of this protocol |
 | 1004 | `PAIRING_REFUSED` | the hub's user said no |
 | 1005 | `PAIRING_EXPIRED` | the line or the code is used, too old or was tried too often |
@@ -376,9 +400,11 @@ Nothing that comes over UDP is trusted. The digits, the line and the code decide
 | --- | --- |
 | the machine calls again after a break | after 1, 2, 4, 8 and then every 15 seconds |
 | silence after which a machine drops the connection | 75 seconds |
+| time after which the hub does | 60 seconds in which nothing came and nothing that waits to be sent could leave |
+| time the hub gives an answer | 30 to 65 seconds by the kind of request, from when the request has left, and anew while bytes arrive. A late answer is dropped, and the connection stays |
 | requests a machine works on at the same time | 64 |
 | the hub waits for the first message | 30 seconds |
 | the longest first message, and message while pairing | 64 KiB, 1 KiB |
 | connections that have not said who they are | 64, then new ones are closed |
-| messages from a machine that answer nothing | 1000 on one connection, then it is closed |
+| messages from a machine that answer nothing | 1000 between two answers to `ping`, then the connection is closed |
 | wrong hellos and proofs from one address | 8 a minute, then its connections are closed unread |

@@ -6,7 +6,7 @@
     machine-pilot-device pair mp1:...     pair with the line that computer shows (over a VPN, on a server)
     machine-pilot-device code             show a code to pair by: type it there, or give the agent there
                                           a screenshot of it
-    machine-pilot-device autostart on     start this program with the machine from now on
+    machine-pilot-device autostart on     start this program by itself from now on
     machine-pilot-device status           what this machine is paired with and what it allows
     machine-pilot-device forget           erase the pairing
 
@@ -2471,7 +2471,7 @@ class Device:
             )
         )
         if not is_ish():
-            self.person.say("To have this program start with the machine:  %s autostart on" % _how_started())
+            self.person.say("To have this program start by itself from now on:  %s autostart on" % _how_started())
 
     def pair_by_digits(self) -> None:
         """Both people compare six digits, and both say yes. Without the question on this side any program on
@@ -3344,7 +3344,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     commands.add_parser("pair", help="pair with the line the other computer shows").add_argument("line")
     commands.add_parser("code", help="show a code to pair by")
-    starting = commands.add_parser("autostart", help="start this program with the machine: on, off or status")
+    starting = commands.add_parser("autostart", help="start this program at login or with the phone: on, off or status")
     starting.add_argument("switch", nargs="?", choices=["on", "off", "status"], default="status")
     commands.add_parser("status", help="what this machine is paired with and what it allows")
     commands.add_parser("forget", help="erase the pairing")

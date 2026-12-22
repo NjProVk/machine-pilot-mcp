@@ -2,17 +2,37 @@
 
 ## Tested
 
-TESTED
+The tests run the real programs against each other on 127.0.0.1, more than 750 of them: breaks at every point of a
+start, garbled and hostile messages from both sides, a hub that is killed, two hubs on one server, a private `sshd`.
+Before the first release they were run on
+
+| System | Server | Device program alone |
+| --- | --- | --- |
+| Windows 11 | Python 3.11, 3.15 | 3.8, 3.15 |
+| Ubuntu 24.04, in WSL | Python 3.11, 3.13, 3.15 | 3.8, 3.15 |
+
+And by hand, without any stand-in:
+
+- the `ssh` of Windows (OpenSSH 9.5) and that of Git (9.9) to an OpenSSH server 9.6 on Ubuntu: commands, files and
+  folders both ways;
+- a paired machine behind a line slowed down to 0.5 Mbit/s: 24 MB came in nine minutes, without a break;
+- the questions in real terminals of Windows and Linux, with Ctrl+C at each of them;
+- autostart as a user service of systemd: switched on, killed and back by itself with a command still running, switched
+  off;
+- the packages as they are published, started by `uvx` from an MCP client, in both editions of MCP that it may speak.
 
 ## Not tested on a real system
 
-- **A real network between two computers**: broadcast and multicast, a firewall that asks, a Wi-Fi that keeps devices apart. The
-  tests send these messages to 127.0.0.1.
+- **A real network between two computers**: broadcast and multicast, a firewall that asks, a Wi-Fi that keeps devices
+  apart. The tests send these messages to 127.0.0.1.
 - **macOS.** The code for it follows Apple's documents. The tests run there in CI only after the first publication.
-- **Android in Termux, iPhone and iPad in iSH.** The program uses only what Python 3.8 has there, and the special cases of both
-  are tested with stand-ins.
+- **Android in Termux, iPhone and iPad in iSH.** The program uses only what Python 3.8 has there, and the special cases
+  of both are tested with stand-ins.
 - **Bluetooth through the air.** The protocol was tested over a pair of sockets.
-- **The task of the Windows Task Scheduler.** Windows has checked its syntax; it was not run after a restart of the computer.
+- **A Windows computer as an SSH server.** Its shells were tested with a stand-in for `ssh`. If its `sshd` ends what a
+  session has started, a command ends with the connection.
+- **The task of the Windows Task Scheduler.** Windows has checked its syntax; it was not run after a restart of the
+  computer.
 
 ## Commands
 
@@ -20,47 +40,59 @@ TESTED
   Programs that draw on the whole screen do not work.
 - On Windows a command is for PowerShell. For `cmd` write `cmd /c "..."`.
 - A command has at most 100,000 bytes. A longer script goes into a file with `machine_write` first.
-- A command gets the environment of the device program. On a server that is the one of a login without a terminal: tools that
-  are set up only in `~/.bashrc` for interactive shells are missing there. `bash -lc "..."` helps.
-- `machine_job` with `stop` ends everything that a command started, except for what has left its process group on Linux and
-  macOS on purpose, such as a service.
+- A command gets the environment of the device program. On a server that is the one of a login without a terminal: tools
+  that are set up only in `~/.bashrc` for interactive shells are missing there. `bash -lc "..."` helps.
+- `machine_job` with `stop` ends everything that a command started, except for what has left its process group on Linux
+  and macOS on purpose, such as a service.
+- On a line that is very slow or keeps breaking, an answer can come too late: the tool says that the machine is there
+  and did not answer. A command goes on all the same, under its number.
 - Of a long output the first 1 MiB and the last 2 MiB are kept. Write what you need in full into a file.
 - After a restart of a machine a command that ran is `lost`: nobody saw how it ended.
 - The clock of `stop_after` stands still while a laptop sleeps, on some systems.
 
 ## Files
 
-- A file that is replaced keeps its owner, its rights and, on Windows, its access list. Extended attributes and access lists
-  of Linux and macOS are not carried over.
-- Where a file cannot be replaced in one step, its content is written over: when it has several names (hard links), another
-  owner, stands on a mount of its own (a file in a Docker container), or lies in a folder where nothing can be made. A power
-  cut in just that moment can leave half of it.
-- Copies leave out links, sockets and devices, and do not keep times or owners.
-- A file that grows while it is copied is copied as far as it went.
+- A file that is replaced keeps its owner, its rights and, on Windows, its access list. Extended attributes and access
+  lists of Linux and macOS are not carried over.
+- A name that is not UTF-8 is shown in a list and cannot be read, written or copied.
+- Where a file cannot be replaced in one step, its content is written over: when it has several names (hard links),
+  another owner, stands on a mount of its own (a file in a Docker container), or lies in a folder where nothing can be
+  made. A power cut in just that moment can leave half of it.
+- Copies leave out links, sockets, devices and files whose name is not UTF-8, and do not keep times or owners.
+- A file that is rewritten in its place while it is copied, and is longer than before at each look, passes for one that
+  has grown: its copy is then a mixture of the two.
 - A copy ends when the hub ends. What had been copied is there; start it again with `overwrite`.
-- Everything passes through the computer with the hub, so between two servers far away a copy is as slow as your own line.
+- Everything passes through the computer with the hub, so between two servers far away a copy is as slow as your own
+  line.
 
 ## Servers over SSH
 
-- The server needs Python 3.8 or newer. Red Hat Enterprise Linux 8 has an older one by default: `sudo dnf install python3.12`.
-- Logging in must work without a question: a key without a passphrase, a key in an agent, or a certificate. Passwords and codes
-  are not asked for.
+- The server needs Python 3.8 or newer. Red Hat Enterprise Linux 8 has an older one by default:
+  `sudo dnf install python3.12`.
+- Logging in must work without a question: a key without a passphrase, a key in an agent, or a certificate. Passwords
+  and codes are not asked for.
 - The host key must be known. Connect once by hand before you add a server.
-- Accounts that are tied to one command (`ForceCommand`, `command=` in `authorized_keys`), and devices without a common shell
-  such as routers, do not work.
-- When the hub is started by an MCP client, it finds your ssh agent only in the ways that [Security](../SECURITY.md#ssh-servers)
-  names. `machine-pilot-mcp doctor` shows which one it found.
+- The `ssh` that comes with Windows sends about 11 MB a second at most, and keeps a processor core busy at that. While
+  the computer is busy with something else it is slower still. The `ssh` of Git is several times faster:
+  `machine-pilot-mcp config ssh "C:\Program Files\Git\usr\bin\ssh.exe"`. It does not find the agent of Windows, so it is
+  for keys without a passphrase.
+- A server that ends everything of a user at logout (`KillUserProcesses=yes` in the `logind.conf` of systemd, which few
+  distributions have) also ends commands when the connection is closed. They are then `lost`.
+- Accounts that are tied to one command (`ForceCommand`, `command=` in `authorized_keys`), and devices without a common
+  shell such as routers, do not work.
+- When the hub is started by an MCP client, it finds your ssh agent only in the ways that
+  [Security](../SECURITY.md#ssh-servers) names. `machine-pilot-mcp doctor` shows which one it found.
 
 ## Paired machines
 
-- The six digits need both machines in one network that passes broadcasts or multicasts. Otherwise name the address with `--hub`,
-  or use a line or a code.
-- A machine finds its hub again when addresses change inside one network. In another network it needs a VPN, and the address
-  from the time of the pairing.
+- The six digits need both machines in one network that passes broadcasts or multicasts. Otherwise name the address with
+  `--hub`, or use a line or a code.
+- A machine finds its hub again when addresses change inside one network. In another network it needs a VPN, and the
+  address from the time of the pairing.
 - iOS stops iSH as soon as another app is in front. The machine is then gone and comes back when iSH is opened.
 - Android may stop Termux to save power. Switch battery optimisation off for it.
-- Bluetooth works between Windows and Linux only, since Python on macOS and phones has no sockets for it. It is slow: fit for
-  commands, not for large files.
+- Bluetooth works between Windows and Linux only, since Python on macOS and phones has no sockets for it. It is slow:
+  fit for commands, not for large files.
 
 ## The hub
 

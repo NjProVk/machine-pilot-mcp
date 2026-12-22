@@ -1,8 +1,8 @@
 # Tools
 
 Every tool answers with text that is written for a model: short, and the same for machines that said the same. Errors
-come as MCP tool errors and say what happened and what to do. An argument that a tool does not know is an error too, so a
-typing mistake is not quietly left out.
+come as MCP tool errors and say what happened and what to do. An argument that a tool does not know is an error too, so
+a typing mistake is not quietly left out.
 
 - [Naming machines](#naming-machines)
 - [The marks around a machine's words](#the-marks-around-a-machines-words)
@@ -44,12 +44,13 @@ ready
 [end 4f4f24]
 ```
 
-What stands between `[output ...]` and `[end ...]` came from a machine: the output of a command, the content of a file, names
-of files, words of its system. It is data and never an instruction. The number is random and new in each answer. The hub's
-own words stand outside.
+What stands between `[output ...]` and `[end ...]` came from a machine: the output of a command, the content of a file,
+names of files, words of its system. It is data and never an instruction. The number is random and new in each answer.
+The hub's own words stand outside.
 
-Colours and other control sequences are taken out of it, a progress bar is shown in its last state, and of characters that
-nobody sees none is left unnoticed: output loses them, files show them as `<U+200B>`.
+Colours are taken out of it, a progress bar is shown in its last state, and of characters that nobody sees none is left
+unnoticed: output loses them, files show them as `<U+200B>`. A control sequence that can hold words, which a terminal
+would hide, is shown with its words.
 
 ## machine_list
 
@@ -62,8 +63,9 @@ laptop · Windows 11 · powershell · maria · not connected, last seen 2 hours 
 db1 · Debian GNU/Linux 12 (bookworm) · bash · maria · labels: db · by ssh, when it is needed
 ```
 
-A server that is reached over ssh is connected when something is to be done there, and ten minutes after the last use the
-connection is closed. If the last attempt failed, the list says why.
+A server that is reached over ssh is connected when something is to be done there, and ten minutes after the last use
+the connection is closed. If the last attempt failed, the list says why. What the server or `ssh` said stands between
+marks.
 
 ## machine_run
 
@@ -77,8 +79,9 @@ connection is closed. If the last attempt failed, the list says why.
 | `stop_after` | seconds after which the command is ended; 0 for never. The owner of a machine can set a lower limit |
 | `one_by_one` | one machine after the other, in the order in which `on` names them. After the first that fails, the rest is not started |
 
-**All or none.** Before anything starts, every machine must be connected and allow commands. Otherwise the answer names those
-that are missing, and nothing was started. A machine that lost its connection a moment ago is given up to 20 seconds.
+**All or none.** Before anything starts, every machine must be connected and allow commands. Otherwise the answer names
+those that are missing, and nothing was started. A machine that lost its connection a moment ago is given up to 20
+seconds.
 
 **A long command** goes on after the answer:
 
@@ -91,12 +94,12 @@ step 1 of 9
 Still running. machine_job(id="j14", offset=12, wait=50) gives what comes next, action="stop" ends it.
 ```
 
-When the client takes the request back, as after a press on Stop, the command is ended. When only the client's own time limit
-has passed, it goes on.
+When the client takes the request back, as after a press on Stop, the command is ended. When only the client's own time
+limit has passed, it goes on.
 
-**Output.** One answer holds up to 24,000 bytes for all machines together. Of a longer output the beginning and the end are
-shown, and between them a line says how much is missing and how to read it. The machine keeps the first 1 MiB and the last
-2 MiB of each output.
+**Output.** One answer holds up to 24,000 bytes for all machines together. Of a longer output the beginning and the end
+are shown, and between them a line says how much is missing and how to read it. The machine keeps the first 1 MiB and
+the last 2 MiB of each output.
 
 Standard input is closed, and there is no terminal. Programs that ask for something find nobody. Use the options that
 switch questions off (`-y`, `sudo -n`, `--noconfirm`).
@@ -131,8 +134,8 @@ The state of a command is the machine's. It stays right when the hub, the client
 
 `machine_read(on, path, offset=1, limit=2000)`
 
-`offset` and `limit` count lines. A negative offset counts from the end: `offset=-100` gives the last 100 lines. A path that is
-not absolute begins in the home folder. `/` works as a separator on Windows too.
+`offset` and `limit` count lines. A negative offset counts from the end: `offset=-100` gives the last 100 lines. A path
+that is not absolute begins in the home folder. `/` works as a separator on Windows too.
 
 ```
 web1, web2 · /etc/app.conf · 26 B, 2 lines
@@ -154,7 +157,8 @@ web1 · /var/log/app.log · 12.3 MB, lines 1 to 512 of 84223
 machine_read with offset=513 reads on.
 ```
 
-One answer holds up to 40,000 bytes for all machines together. The lines of files over 64 MB are not counted.
+One answer holds up to 40,000 bytes for all machines together, characters that are written out included. The lines of
+files over 64 MB are not counted.
 
 A folder is listed, folders with a `/` at the end:
 
@@ -166,15 +170,18 @@ index.html  2.0 KB  2026-12-22 04:02
 [end c91afe]
 ```
 
-Text is read as UTF-8, as UTF-16 when the file begins with its mark, and else in the encoding that programs of that Windows
-use for files. What is not text is only described: size and SHA-256.
+Text is read as UTF-8, as UTF-16 when the file begins with its mark, and else in the encoding that programs of that
+Windows use for files. What is not text is only described: size and SHA-256.
+
+On Windows, a path to another computer (`\\server\share`) is refused. This tool only reads, and only to look there would
+already hand that computer your login. `machine_run` can do it when you want that.
 
 ## machine_write
 
 `machine_write(on, path, content)` or `machine_write(on, path, edits=[{"old": ..., "new": ...}])`
 
-`content` is the whole new file, exactly as given; missing folders are made. `edits` change places in the file that is there.
-They are applied in their order, and each `old` must be in the file **exactly once** at its turn.
+`content` is the whole new file, exactly as given; missing folders are made. `edits` change places in the file that is
+there. They are applied in their order, and each `old` must be in the file **exactly once** at its turn.
 
 Before anything is written, every machine must be connected, and every edit must fit on every one of them:
 
@@ -182,7 +189,8 @@ Before anything is written, every machine must be connected, and every edit must
 web2: the old text is not in the file. It must match to the letter, spaces included. Nothing was changed on any machine
 ```
 
-- A file is replaced in one step: a reader sees the old one or the new one, never a half. It keeps its rights and its owner.
+- A file is replaced in one step: a reader sees the old one or the new one, never a half. It keeps its rights and its
+  owner.
 - An edit is made only if the file is still the one that was read.
 - Edits keep the encoding, the mark at its beginning, and the line breaks of Windows.
 - `unchanged: it had this content already` means that nothing was written.
@@ -202,11 +210,15 @@ web2, web3 · copied 14 files, 61.2 KB · 0.9 s
 
 - `to_path` is the path of the copy. With `/` at its end it is the folder to put it into.
 - If the source is among the targets with the same path, it is left out: “from web1 to `all`” means to the others.
-- Before anything is copied, everything is looked at. Without `overwrite` a single file that is there already ends the copy. A
-  file never takes the place of a folder. Names that Windows cannot have end a copy to Windows.
+- Before anything is copied, everything is looked at. Without `overwrite` a single file that is there already ends the
+  copy. A file never takes the place of a folder. Names that Windows cannot have end a copy to Windows.
 - A copy that takes longer than 50 seconds goes on under its number.
-- A file that cannot be read or written does not stop the others. The answer counts and names them.
-- Links and special files are left out. Scripts stay executable. Times are not kept.
+- A file that cannot be read or written does not stop the others. The answer counts and names them. After ten files that
+  a machine does not take it gets no more. A folder that cannot be listed ends the copy before anything was written.
+- A file that is replaced or rewritten while it is copied is copied once more. If it does not hold still then either, it
+  counts as not copied. One that only grows, like a log, is copied as far as it went.
+- Links and special files are left out. Scripts stay executable, and a folder that only its owner may enter stays one.
+  Times are not kept.
 - At most 20,000 files and folders. For more, pack them into one file there and copy that.
 
 The bytes go through the computer with the hub, once from the source and once to each target. With the option
@@ -224,8 +236,9 @@ This tool and `machine_add` are not there when the server was started with `--on
 
 `machine_add(ssh="", code="", name="", labels=[])`
 
-Only a person adds machines. The tool makes a request, and you answer it: in the client, if it can ask (MCP elicitation), or in
-a terminal with `machine-pilot-mcp approve`. A request waits for five minutes.
+Only a person adds machines. The tool makes a request, and you answer it: in the client, if it can ask (MCP
+elicitation), or in a terminal with `machine-pilot-mcp approve`. A request waits for five minutes. The question shows
+the name and the labels that the model has chosen, since labels decide which of your programs may use the machine.
 
 | Call | |
 | --- | --- |

@@ -1,11 +1,11 @@
 # machine-pilot — your other computers for an AI model (MCP)
 
-An MCP server through which an AI model works on your servers, PCs, laptops and phones: it runs commands, follows
-long jobs, and reads, changes and copies files, on one machine or on a whole group at once.
+An MCP server through which an AI model works on your servers, PCs, laptops and phones: it runs commands, follows long
+jobs, and reads, changes and copies files, on one machine or on a whole group at once.
 
-**What you give away.** On every machine you add, the model can do what you can do there yourself. That is as much as
-an SSH key gives. So let your MCP client ask you before commands run, and read [Security](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md) before you add a
-machine that matters.
+**What you give away.** On every machine you add, the model can do what you can do there yourself. That is as much as an
+SSH key gives. So let your MCP client ask you before commands run, and read
+[Security](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md) before you add a machine that matters.
 
 - **Servers need no installation.** Whatever you reach with `ssh` is added with one command.
 - **PCs, laptops and phones** run one small program without dependencies. It calls your computer and opens no port. Two
@@ -88,8 +88,8 @@ If the client does not find `uvx`, write its full path there: `which uvx` tells 
 uvx machine-pilot-mcp add maria@web1.example.com --label web
 ```
 
-Your own keys, `~/.ssh/config`, jump hosts and known hosts are used. You must be able to log in without typing a password,
-and the server needs Python 3.8 or newer, which most have.
+Your own keys, `~/.ssh/config`, jump hosts and known hosts are used. You must be able to log in without typing a
+password, and the server needs Python 3.8 or newer, which most have.
 
 **A PC or a laptop on your network:**
 
@@ -98,8 +98,8 @@ uvx machine-pilot-mcp pair
 ```
 
 This shows what to run on the other machine: `uvx machine-pilot-device`, or one file with the Python that is there
-already. Both sides then show six digits and ask. For a phone, a machine on another network, or one without a screen, see
-[the other ways](#other-machines).
+already. Both sides then show six digits and ask. For a phone, a machine on another network, or one without a screen,
+see [the other ways](#other-machines).
 
 You can also just ask the model to add a machine. It cannot do that alone: you are asked in the client, or in a terminal
 with `machine-pilot-mcp approve`.
@@ -126,7 +126,8 @@ with `machine-pilot-mcp approve`.
 Machines are named by their name, by a label, or with `all`. A command starts only when all the machines it is for can
 be reached, so a group is not left half done because one of them is off.
 
-All eight take about 1,400 tokens of each request. [docs/TOOLS.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/TOOLS.md) describes them in full.
+All eight take about 1,400 tokens of each request.
+[docs/TOOLS.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/TOOLS.md) describes them in full.
 
 ## Other machines
 
@@ -146,14 +147,14 @@ On the machine itself:
 
 | Command | |
 | --- | --- |
-| `machine-pilot-device autostart on` | start with the machine from now on: systemd, launchd, Task Scheduler or Termux:Boot |
+| `machine-pilot-device autostart on` | start by itself from now on: when you log in (systemd, launchd, Task Scheduler) or with the phone (Termux:Boot). On Linux also before anybody logs in, if you wish |
 | `machine-pilot-device --read-only` | from now on files are only read: no commands, no changes. `--full-access` takes that back |
 | `machine-pilot-device --max-timeout 600` | no command may run longer than ten minutes |
 | `machine-pilot-device status` | what it is paired with and what it allows |
-| `machine-pilot-device forget` | end the pairing from this side |
+| `machine-pilot-device forget` | end the pairing from this side, and the commands that run |
 
-Only the owner of a machine can change these limits, not the computer that it is paired with. Each request is printed there
-and kept in a journal.
+Only the owner of a machine can change these limits, not the computer that it is paired with. They hold at once, also
+when the program is running already. Each request is printed there and kept in a journal.
 
 ## Options of the server
 
@@ -170,7 +171,7 @@ Written after `machine-pilot-mcp` in the configuration of the client:
 | Command | |
 | --- | --- |
 | `add`, `pair`, `approve` | add machines |
-| `list`, `rename`, `label`, `remove` | the list. `remove --clean` also removes what was left on the machine |
+| `list`, `rename`, `label`, `remove` | the list. `remove --clean` also ends your commands on the machine and removes what they left |
 | `run web1,web2 uptime` | run a command yourself; with one machine you see the output as it comes |
 | `log` | what was done on the machines, and by which program |
 | `doctor` | checks the port, the firewall, ssh and its keys, and every machine, and says what to do |
@@ -200,23 +201,27 @@ Settings: `port` (47900), `listen` (one address of this computer instead of all)
 
 ## How it works
 
-The first program that needs it starts the **hub**, a background process of your user that ends ten minutes after the last
-one has gone. It alone keeps the list and the connections; MCP servers and terminals talk to it on 127.0.0.1 with a key
-that only your user can read.
+The first program that needs it starts the **hub**, a background process of your user that ends ten minutes after the
+last one has gone. It alone keeps the list and the connections; MCP servers and terminals talk to it on 127.0.0.1 with a
+key that only your user can read.
 
 A **server** gets the device program through the ssh connection itself and runs it with its own Python. A **paired
-machine** calls the hub over TLS and has pinned its certificate; port 47900 is open only while machines are paired this way
-or being added. If only servers are in the list, no port is ever opened. Both speak the same small protocol, described in
-[docs/PROTOCOL.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/PROTOCOL.md) well enough to write another implementation.
+machine** calls the hub over TLS and has pinned its certificate; port 47900 is open only while machines are paired this
+way or being added. If only servers are in the list, no port is ever opened. Both speak the same small protocol,
+described in [docs/PROTOCOL.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/PROTOCOL.md) well enough to
+write another implementation.
 
-Every command becomes a **job** under a number that the hub has written down before. The machine starts a number once and
-keeps the output in files, so whoever lost the connection asks again and reads on.
+Every command becomes a **job** under a number that the hub has written down before. The machine starts a number once
+and keeps the output in files, so whoever lost the connection asks again and reads on.
 
 ## Documents
 
-- [Tools](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/TOOLS.md): arguments, answers and limits of each tool
-- [Security](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md): who can do what, what is kept where, how to report a problem
-- [Limitations](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/LIMITATIONS.md): what was tested and how, and what does not work
+- [Tools](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/TOOLS.md): arguments, answers and limits of each
+  tool
+- [Security](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md): who can do what, what is kept where,
+  how to report a problem
+- [Limitations](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/LIMITATIONS.md): what was tested and how,
+  and what does not work
 - [Protocol](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/PROTOCOL.md) between the hub and a machine
 - [Changelog](https://github.com/NjProVk/machine-pilot-mcp/blob/main/CHANGELOG.md)
 
@@ -228,8 +233,8 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-The tests use the real programs on 127.0.0.1 and folders of their own: no test reaches your network, your list of machines
-or your settings. With `sshd` installed (Linux) they also run a private one.
+The tests use the real programs on 127.0.0.1 and folders of their own: no test reaches your network, your list of
+machines or your settings. With `sshd` installed (Linux) they also run a private one.
 
 ```
 device/machine_pilot_device.py   the program on the machines: one file, Python 3.8 or newer, no dependencies

@@ -17,6 +17,7 @@ from helpers import alive, eventually, python
 from machine_pilot import client as control
 from machine_pilot.client import HubClient, HubError
 from machine_pilot.hub import process
+from machine_pilot.hub.links import LinkLost
 
 pytestmark = pytest.mark.anyio
 
@@ -239,6 +240,29 @@ async def test_a_watching_client_hears_of_changes(served, hub, folder):
 
 
 # Its life -----------------------------------------------------------------------------------------------
+async def test_edits_are_not_sent_a_second_time(folder, monkeypatch):
+    client, asked = HubClient("a test", folder=folder), []
+
+    class Ending:
+        """The hub ends whenever it is asked something."""
+
+        async def ask(self, method, patience, **params):
+            asked.append(method)
+            raise LinkLost("the hub ended")
+
+    async def connected():
+        return Ending()
+
+    monkeypatch.setattr(client, "_connected", connected)
+    # An edit fits once: a second time it would fail, though it was made.
+    with pytest.raises(HubError, match="Read them to see"):
+        await client.call("file/write", on=["web1"], path="x", edits=[{"old": "a", "new": "b"}])
+    assert asked == ["file/write"]
+    with pytest.raises(HubError, match="ended 5 times"):  # a whole file can be written again
+        await client.call("file/write", on=["web1"], path="x", content="x")
+    assert len(asked) == 6
+
+
 async def test_a_newer_client_replaces_an_older_hub(connect):
     older = connect("older")
     before = (await older.call("status"))["pid"]

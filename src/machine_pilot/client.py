@@ -75,10 +75,11 @@ class HubClient:
         agent: str = "",
         version: str = __version__,
         only: str = "",
+        local_files: str = "",
         folder: Path | None = None,
         launch: Callable[[Path], subprocess.Popen[bytes] | None] = launch_hub,
     ):
-        self.name, self.version, self.only = name, version, only
+        self.name, self.version, self.only, self.local_files = name, version, only, local_files
         self.folder, self.pid = folder or device.state_folder() / "hub", os.getpid()
         self.agent = agent  # the ssh agent of the terminal this program was started in
         self.patience = 20.0  # for a hub to be there
@@ -92,7 +93,7 @@ class HubClient:
     async def call(self, method: str, *, on_progress: Progress | None = None, **params: Any) -> dict[str, Any]:
         """Ask the hub. HubError with the hub's own words when it refuses."""
         began, wait = time.monotonic(), params.get("wait", 0)
-        if method == "run":
+        if method in ("run", "copy"):
             params.setdefault("token", secrets.token_hex(8))
         key = ""
         if on_progress is not None:
@@ -107,7 +108,11 @@ class HubClient:
                     patience = params.get("wait", 0) + PATIENCE.get(method, 120.0)
                     return await link.ask(method, patience=patience, **params)
                 except LinkLost:
-                    continue  # the hub ended: the next one is asked the same
+                    if params.get("edits"):  # they fit only once: the next hub would find nothing to change
+                        raise HubError(
+                            "the hub ended while files were being changed. Read them to see which of them were"
+                        ) from None
+                    continue  # the next hub is asked the same
                 except RpcError as exc:
                     raise HubError(exc.message) from None
         finally:
@@ -207,9 +212,8 @@ class HubClient:
             theirs = bytes.fromhex(hello["nonce"])
             if not hmac.compare_digest(hello["proof"], device.proof(key, "hub", mine, theirs).hex()):
                 raise ValueError("not our hub")
-            await link.ask(
-                "enter", 10, proof=device.proof(key, "client", theirs, mine).hex(), only=self.only, agent=self.agent
-            )
+            proof = device.proof(key, "client", theirs, mine).hex()
+            await link.ask("enter", 10, proof=proof, only=self.only, local_files=self.local_files, agent=self.agent)
         except (LinkLost, RpcError, KeyError, TypeError, ValueError):
             link.close("this is not the hub")
             return None

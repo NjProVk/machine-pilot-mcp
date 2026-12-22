@@ -139,6 +139,7 @@ def test_a_folder_is_its_list(files, tmp_path):
     assert listed["entries"][0]["size"] == 5 and listed["entries"][0]["modified"] > 0
     part = files.read(str(folder), 1, 2)
     assert (part["offset"], [entry["name"] for entry in part["entries"]]) == (1, ["b.txt", "C.txt"])
+    assert files.read(str(folder), 0, 2, line=2) == part and files.read(str(folder), 0, 2, line=-3) == part
 
 
 @pytest.mark.skipif(os.name == "nt", reason="making a link needs rights on Windows")

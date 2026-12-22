@@ -140,7 +140,7 @@ A part of a file, or of the list of what is in a folder.
 | `path` | the file or the folder. A path that does not say where it begins starts in the home folder; `~` is understood |
 | `offset` | the first byte wanted, or the first entry of a folder; 0 by default. A negative number counts from the end |
 | `limit` | how many bytes at most, 65536 by default, 1 MiB at most. Of a folder: how many entries, 2000 at most |
-| `line` | instead of `offset`, the line to begin with: 1 is the first one, -1 the last |
+| `line` | instead of `offset`, the line to begin with, or the entry of a folder: 1 is the first one, -1 the last |
 | `digest` | `true` to get the `sha256` too |
 
 The answer has the `path` in full, `modified` (Unix time) and `kind`.

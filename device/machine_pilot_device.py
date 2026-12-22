@@ -1138,8 +1138,8 @@ class Files:
         with _place_of(path) as place:
             info = os.stat(str(place))
             result: Dict[str, Any] = {"path": str(place), "modified": info.st_mtime}
-            if stat.S_ISDIR(info.st_mode):
-                return dict(result, **self._list(place, offset, limit))
+            if stat.S_ISDIR(info.st_mode):  # its entries are counted like lines
+                return dict(result, **self._list(place, offset if not line else line - (line > 0), limit))
             if not stat.S_ISREG(info.st_mode):  # to read from a pipe or a device may take for ever
                 raise RpcError(FILE_FAILED, "%s is not a file" % place)
             with open(str(place), "rb") as stream:

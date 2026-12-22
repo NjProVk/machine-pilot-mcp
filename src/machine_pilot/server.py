@@ -29,6 +29,8 @@ from .client import HubClient, HubError
 from .hub.links import Progress
 
 MOST_WAIT = 600
+COPY_WAIT = 50.0  # some clients give up after 60 s
+MOST_WRITTEN = 1024 * 1024
 NEXT_MACHINE = 25.0  # how long machine_add waits for a machine that the user is about to start
 
 INSTRUCTIONS = """\
@@ -175,7 +177,7 @@ async def machine_job(
     offset: Offset = None,
     wait: Wait = 0,
 ) -> str:
-    """Read the output of a command that machine_run started, wait for its end, or stop it."""
+    """Read the output of a command that machine_run started, wait for the end of a command or a copy, or stop it."""
     state = await _state(ctx)
     if not id.strip():
         if action == "stop":
@@ -186,6 +188,78 @@ async def machine_job(
     place = {} if offset is None else {"offset": offset}
     call = await state.ask("job/read", on_progress=_progress(ctx, state, wait), job=id, wait=wait, **place)
     return render.call(call, offset=offset)
+
+
+async def machine_read(
+    ctx: Here,
+    on: Machines,
+    path: str,
+    offset: Annotated[int, Field(description="The first line. -100: the last 100 lines")] = 1,
+    limit: Annotated[int, Field(description="How many lines at most", ge=1)] = 2000,
+) -> str:
+    """Read a text file, or list a folder. A path that is not absolute begins in the home folder."""
+    result = await (await _state(ctx)).ask("file/read", on=on, path=path, first=offset, count=limit)
+    text = render.files(result)
+    if all(part["shown"] is None for part in result["parts"]):
+        raise ToolError(text)
+    return text
+
+
+class Edit(BaseModel, extra="forbid"):
+    old: str
+    new: str
+
+
+async def machine_write(
+    ctx: Here,
+    on: Machines,
+    path: str,
+    content: Annotated[str | None, WithJsonSchema({"type": "string"})] = None,
+    edits: list[Edit] = [],
+) -> str:
+    """Write a text file: `content` is the whole new file, or `edits` change places in the one that is there. Each `old`
+    must be in it exactly once. If a machine is away or an edit does not fit on one of them, nothing is written."""
+    if content is not None and len(content.encode("utf-8", "replace")) > MOST_WRITTEN:
+        raise ToolError("the content is too long for one call. machine_copy brings a file there")
+    more: dict[str, Any] = {} if content is None else {"content": content}
+    changes = [edit.model_dump() for edit in edits]
+    result = await (await _state(ctx)).ask("file/write", on=on, path=path, edits=changes, **more)
+    text = render.written(result)
+    if any(part["problem"] for part in result["parts"]):
+        raise ToolError(text)
+    return text
+
+
+async def machine_copy(
+    ctx: Here,
+    source: Annotated[str, Field(description="The name of one machine")],
+    path: str,
+    to: Machines,
+    to_path: Annotated[str, Field(description="The path of the copy, or with / at its end the folder for it")],
+    overwrite: bool = False,
+) -> str:
+    """Copy a file, or a folder with all that is in it, to other machines. Without `overwrite` nothing is copied when
+    one of the files is there already. A long copy goes on after the answer: its number is for machine_job."""
+    state, token = await _state(ctx), secrets.token_hex(8)
+    try:
+        call = await state.ask(
+            "copy",
+            on_progress=_progress(ctx, state, COPY_WAIT),
+            source=source,
+            path=path,
+            to=to,
+            to_path=to_path,
+            overwrite=overwrite,
+            wait=COPY_WAIT,
+            token=token,
+        )
+    except asyncio.CancelledError:
+        state.spawn(state.stop_if_taken_back(ctx.request_id, token))
+        raise
+    text = render.call(call)
+    if all(part["state"] == "skipped" for part in call["parts"]):
+        raise ToolError(text)
+    return text
 
 
 async def machine_label(ctx: Here, on: Machines, add: Labels = [], remove: Labels = []) -> str:
@@ -289,45 +363,60 @@ async def machine_add(
 
 
 # The server ---------------------------------------------------------------------------------------------
-def _without_titles(schema: Any) -> Any:
-    """Every tool's schema goes to the model with every request: a title that repeats the name is waste."""
+def _short(schema: Any, parts: dict[str, Any]) -> Any:
+    """Every tool's schema goes to the model with every request: a title that repeats the name is waste. A reference to
+    another part of the schema, which not every client can follow, becomes that part."""
     if isinstance(schema, dict):
+        if "$ref" in schema:
+            return _short(parts[schema["$ref"].rpartition("/")[2]], parts)
         return {
-            key: {name: _without_titles(one) for name, one in value.items()}
+            key: {name: _short(one, parts) for name, one in value.items()}
             if key == "properties"
-            else _without_titles(value)
+            else _short(value, parts)
             for key, value in schema.items()
-            if key != "title"
+            if key not in ("title", "$defs")
         }
-    return [_without_titles(one) for one in schema] if isinstance(schema, list) else schema
+    return [_short(one, parts) for one in schema] if isinstance(schema, list) else schema
 
 
-def _tool(work: Callable[..., Any], hints: ToolAnnotations) -> Tool:
-    words = " ".join((work.__doc__ or "").split())
+def _tool(work: Callable[..., Any], hints: ToolAnnotations, more: str = "") -> Tool:
+    words = " ".join((work.__doc__ or "").split()) + more
     tool = Tool.from_function(work, description=words, annotations=hints, structured_output=False)
     # A misspelt argument is an error the model can read, not something that is quietly left out.
     arguments = tool.fn_metadata.arg_model
     arguments.model_config["extra"] = "forbid"
     arguments.model_rebuild(force=True)
-    tool.parameters = _without_titles(arguments.model_json_schema(by_alias=True))
+    schema = arguments.model_json_schema(by_alias=True)
+    tool.parameters = _short(schema, schema.get("$defs", {}))
     return tool
 
 
-def _tools(only: str) -> list[Tool]:
+def _tools(only: str, local_files: str) -> list[Tool]:
     """The same list whatever machines there are, so that adding one does not change what the model was told."""
     looks = ToolAnnotations(read_only_hint=True, open_world_hint=False)
     changes = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
     risks = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True)
-    tools = [_tool(machine_list, looks), _tool(machine_run, risks), _tool(machine_job, risks)]
+    replaces = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+    here = f' "local" is the folder {local_files} of this computer.' if local_files else ""
+    tools = [
+        _tool(machine_list, looks),
+        _tool(machine_run, risks),
+        _tool(machine_job, risks),
+        _tool(machine_read, looks),
+        _tool(machine_write, replaces),
+        _tool(machine_copy, replaces, here),
+    ]
     return tools if only else [*tools, _tool(machine_label, changes), _tool(machine_add, changes)]
 
 
-def build(only: str = "") -> MCPServer[State]:
+def build(only: str = "", local_files: str = "") -> MCPServer[State]:
+    """The server. `only` is the label of the machines it is for, `local_files` a folder of this computer from which and
+    to which files may be copied."""
     taken_back = TakenBack()
 
     @asynccontextmanager
     async def lifespan(_: MCPServer[State]) -> AsyncIterator[State]:
-        state = State(HubClient("an MCP client", only=only), taken_back)
+        state = State(HubClient("an MCP client", only=only, local_files=local_files), taken_back)
         if device.read_json(state.hub.folder / "machines.json").get("machines"):
             state.spawn(_wake(state.hub))
         try:
@@ -342,7 +431,7 @@ def build(only: str = "") -> MCPServer[State]:
         device.HUB_PROGRAM,
         instructions=INSTRUCTIONS,
         version=__version__,
-        tools=_tools(only),
+        tools=_tools(only, local_files),
         lifespan=works,
         middleware=[taken_back],
         log_level="WARNING",
@@ -357,9 +446,9 @@ async def _wake(hub: HubClient) -> None:
         logging.getLogger("machine_pilot").warning("%s", exc)
 
 
-def serve(only: str = "") -> int:
+def serve(only: str = "", local_files: str = "") -> int:
     try:
-        build(only.strip().lower()).run("stdio")
+        build(only.strip().lower(), local_files).run("stdio")
     except KeyboardInterrupt:
         pass
     return 0

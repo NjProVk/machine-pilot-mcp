@@ -68,6 +68,12 @@ _UNSEEN = re.compile(
 )
 
 
+def visible(text: str) -> str:
+    """The text of a file as it is, without colours, and with whatever else nobody would see written out."""
+    text = _SEQUENCES.sub("", text).replace("\r\n", "\n")
+    return _UNSEEN.sub(lambda found: "<CR>" if found[0] == "\r" else f"<U+{ord(found[0]):04X}>", text)
+
+
 def plain(text: str) -> str:
     """The text as it would look when the command was done: no colours, and of a progress bar only its last state."""
     lines = _SEQUENCES.sub("", text).split("\n")

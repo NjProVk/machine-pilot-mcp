@@ -21,6 +21,7 @@ from machine_pilot.client import HubClient
 pytestmark = pytest.mark.anyio
 
 ERAS = ["legacy", "2026-07-28"]
+FOR_ALL = ["machine_list", "machine_run", "machine_job", "machine_read", "machine_write", "machine_copy"]
 
 
 @pytest.fixture(autouse=True)
@@ -34,10 +35,10 @@ async def client(request, served):
         yield made
 
 
-def connected(era, only="", **options):
+def connected(era, only="", local_files="", **options):
     """A client of a server in this process, whose hub is in this process too."""
     info = Implementation(name="a-client", version="1")
-    return Client(server.build(only), mode=era, client_info=info, **options)
+    return Client(server.build(only, local_files), mode=era, client_info=info, **options)
 
 
 async def told(client, tool, **arguments):
@@ -49,20 +50,21 @@ async def told(client, tool, **arguments):
 # What is offered ----------------------------------------------------------------------------------------
 async def test_the_tools(client):
     tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-    assert list(tools) == ["machine_list", "machine_run", "machine_job", "machine_label", "machine_add"]
-    assert tools["machine_list"].annotations.read_only_hint is True
-    assert tools["machine_run"].annotations.destructive_hint is True
-    assert all(tool.annotations.read_only_hint is False for name, tool in tools.items() if name != "machine_list")
+    assert list(tools) == [*FOR_ALL, "machine_label", "machine_add"]
+    reads = ["machine_list", "machine_read"]
+    assert [name for name, tool in tools.items() if tool.annotations.read_only_hint] == reads
+    destructive = ["machine_run", "machine_job", "machine_write", "machine_copy"]
+    assert [name for name, tool in tools.items() if tool.annotations.destructive_hint] == destructive
     assert all(tool.output_schema is None for tool in tools.values())
     assert tools["machine_run"].input_schema["required"] == ["command", "on"]
 
 
 async def test_the_descriptions_stay_small(client):
-    # They go to the model with every request. Here 4.2 characters make a token, so this is some 850 of the
-    # 1500 tokens that all the tools of the finished server may take.
+    # They go to the model with every request. Here 4.2 characters make a token, so this is less than 1500 tokens.
     tools = [tool.model_dump(by_alias=True, exclude_none=True) for tool in (await client.list_tools()).tools]
-    assert len(json.dumps(tools, ensure_ascii=False, separators=(",", ":"))) < 3600
-    assert "title" not in json.dumps([tool["inputSchema"] for tool in tools])
+    assert len(json.dumps(tools, ensure_ascii=False, separators=(",", ":"))) < 6200
+    schemas = json.dumps([tool["inputSchema"] for tool in tools])
+    assert "title" not in schemas and "$ref" not in schemas  # not every client can follow a reference
 
 
 @pytest.mark.parametrize("era", ERAS)
@@ -72,7 +74,7 @@ async def test_a_limited_server_offers_and_shows_less(served, hub, programs, era
     hub.machines.relabel([web], ["prod"], [], by="test")
     async with connected(era, only="prod") as client:
         names = [tool.name for tool in (await client.list_tools()).tools]
-        assert names == ["machine_list", "machine_run", "machine_job"]
+        assert names == FOR_ALL
         listed = await told(client, "machine_list")
         assert "web1" in listed and "db1" not in listed
         refused = await told(client, "machine_run", command="echo hi", on=["db1"])
@@ -117,6 +119,69 @@ async def test_mistakes_are_told_to_the_model(client, hub, programs):
         assert words in await told(client, "machine_run", **arguments)
     assert "no job" in await told(client, "machine_job", id="j99")
     assert "id" in await told(client, "machine_job", action="stop")
+
+
+# Files --------------------------------------------------------------------------------------------------
+async def test_files_from_the_question_to_the_answer(client, hub, web):
+    text = await told(client, "machine_write", on=["all"], path="conf/app", content="port = 80\nname = x\n")
+    assert text == "web1, web2 · conf/app · created, 19 B"
+    edits = [{"old": "port = 80", "new": "port = 8080"}]
+    assert "replaced" in await told(client, "machine_write", on=["web2"], path="conf/app", edits=edits)
+    text = await told(client, "machine_read", on=["all"], path="conf/app", limit=1)
+    assert re.fullmatch(
+        r"web1 · conf/app · 19 B, line 1 of 2\n\[output (\w{6})\]\nport = 80\n\[end \1\]\n"
+        r"machine_read with offset=2 reads on\.\n\n"
+        r"web2 · conf/app · 21 B, line 1 of 2\n\[output \1\]\nport = 8080\n\[end \1\]\n"
+        r"machine_read with offset=2 reads on\.",
+        text,
+    )
+    assert "name = x" in await told(client, "machine_read", on="web1", path="conf/app", offset=-1)
+    assert "app  19 B" in await told(client, "machine_read", on="web1", path="conf")
+    assert hub.journal.tail(1)[0]["client"] == "a-client"
+
+
+async def test_a_copy_from_the_question_to_the_answer(client, hub, web):
+    (web["web1"] / "site").mkdir()
+    (web["web1"] / "site" / "index.html").write_text("hello")
+    text = await told(client, "machine_copy", source="web1", path="site", to=["web2"], to_path="www")
+    assert re.fullmatch(r"j1 · copy web1:site to web2:www\nweb2 · copied 1 file, 5 B · [\d.]+ s", text)
+    assert (web["web2"] / "www" / "index.html").read_text() == "hello"
+    again = await told(client, "machine_copy", source="web1", path="site", to=["web2"], to_path="www")
+    assert again.startswith("ERROR") and "overwrite=true" in again and "www/index.html" in again
+    again = await told(client, "machine_copy", source="web1", path="site", to="web2", to_path="www", overwrite=True)
+    assert "copied 1 file" in again and "j3 · copy web1:site" in await told(client, "machine_job")
+    assert "copied 1 file" in await told(client, "machine_job", id="j3")
+
+
+async def test_mistakes_with_files_are_told_to_the_model(client, hub, web):
+    (web["web1"] / "conf").write_text("a")
+    for tool, arguments, words in (
+        ("machine_read", {"on": ["web1"], "path": "nowhere"}, "there is no such file or folder"),
+        ("machine_write", {"on": ["web1"], "path": "conf"}, "content"),
+        ("machine_write", {"on": ["web1"], "path": "x", "content": "", "edits": [{"old": "a", "new": "b"}]}, "content"),
+        ("machine_write", {"on": ["web1"], "path": "conf", "edits": [{"old": "b", "new": "c"}]}, "is not in the file"),
+        ("machine_write", {"on": ["web1"], "path": "conf", "edits": [{"old": "b"}]}, "new"),
+        ("machine_write", {"on": ["web1"], "path": "conf", "edits": [{"old": "a", "new": "b", "all": True}]}, "all"),
+        ("machine_write", {"on": ["web1"], "path": "x", "content": "x" * (5 << 20)}, "too long"),
+        ("machine_copy", {"source": "all", "path": "conf", "to": ["web2"], "to_path": "x"}, "one machine"),
+        ("machine_copy", {"source": "local", "path": "x", "to": ["web2"], "to_path": "x"}, "--local-files"),
+    ):
+        text = await told(client, tool, **arguments)
+        assert text.startswith("ERROR") and words in text, text
+    # One of several is no error: the others gave what was asked for.
+    assert not (await told(client, "machine_read", on=["all"], path="conf")).startswith("ERROR")
+
+
+async def test_a_folder_of_this_computer_can_be_opened(served, hub, web, tmp_path):
+    (tmp_path / "mine").mkdir()
+    (tmp_path / "mine" / "note").write_text("x")
+    async with connected("legacy", local_files=str(tmp_path / "mine")) as client:
+        text = await told(client, "machine_copy", source="local", path="note", to=["web1"], to_path="note")
+        assert "copied 1 file" in text and (web["web1"] / "note").read_text() == "x"
+        text = await told(client, "machine_copy", source="web1", path="note", to=["local"], to_path="../out")
+        assert text.startswith("ERROR") and "--local-files" in text and not (tmp_path / "out").exists()
+        described = next(tool for tool in (await client.list_tools()).tools if tool.name == "machine_copy")
+        assert '"local"' in described.description
 
 
 async def test_labels(client, hub, programs):

@@ -96,11 +96,11 @@ async def test_a_hub_that_has_just_started_waits_for_the_machines_it_knows(hub, 
 
 async def test_a_machine_whose_owner_refuses_commands_is_named(hub, programs):
     program = programs("safe")
-    program.device.limits.no_run = True
+    program.device.limits.read_only = True
     await asyncio.to_thread(program.pair, (await hub.new_line())["line"])
     program.serve()
     await until(lambda: hub.machines.links)
-    with pytest.raises(calls.CallError, match=r"safe.*--no-run"):
+    with pytest.raises(calls.CallError, match=r"safe.*--read-only"):
         await hub.calls.run("echo hi", ["safe"], wait=5)
 
 

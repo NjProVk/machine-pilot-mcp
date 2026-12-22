@@ -245,6 +245,24 @@ async def test_leaving_a_command_ends_it(hub, served, programs, folder):
 
 
 # The hub ------------------------------------------------------------------------------------------------
+async def test_files_in_the_journal(typed, hub, web):
+    await hub.files.write(["web1"], "conf", content="x", client="an agent")
+    await hub.files.read(["all"], "conf", client="an agent")
+    await hub.calls.copy("web1", "conf", ["web2"], "conf", client="an agent")
+    command = typed("log")
+    assert await command.end() == 0
+    lines = [re.sub(r"^\S+ \S+  ", "", line) for line in command.out.splitlines()[-4:]]
+    assert lines[0] == "write   web1              conf, 1 B, created  (an agent)"
+    assert lines[1] == "read    web1, web2        conf  (an agent)"
+    assert lines[2] == "copy    web2              j1  web1:conf to conf  (an agent)"
+    assert re.fullmatch(r"end     web2              j1  1 file, 1 B, exit 0 after [\d.]+ s  \(an agent\)", lines[3])
+
+
+async def test_the_folder_that_is_opened_must_be_there(typed, tmp_path):
+    with pytest.raises(SystemExit):
+        cli.main(["--local-files", str(tmp_path / "nowhere")])
+
+
 async def test_the_journal(typed, hub, programs):
     await paired(hub, programs, "web1")
     await typed("run", "web1", "echo", "hi").end()

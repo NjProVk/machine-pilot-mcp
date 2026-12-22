@@ -290,9 +290,19 @@ def _entry(entry: dict[str, Any]) -> str:
             details = f"{entry['job']}  {device.clean(entry['command'], 200)}"
         case "end":
             how = f"exit {entry['exit_code']}" if entry["reason"] == "exit" else entry["reason"] or entry["state"]
+            if "files" in entry:  # a copy
+                many = "1 file" if entry["files"] == 1 else f"{entry['files']} files"
+                how = f"{many}, {render.size(entry['size'])}, {how}"
             details = f"{entry['job']}  {how} after {render.duration(entry['seconds'])}"
         case "stop":
             details = entry["job"]
+        case "read":
+            details = device.clean(entry["path"], 200)
+        case "write":
+            details = f"{device.clean(entry['path'], 200)}, {render.size(entry['size'])}, {entry['result']}"
+        case "copy":
+            path, to_path = (device.clean(entry[key], 200) for key in ("path", "to_path"))
+            details = f"{entry['job']}  {entry['source']}:{path} to {to_path}"
         case "add":
             details = f"by {entry['how']} at {entry['address']}"
         case "rename":
@@ -387,6 +397,8 @@ def parser() -> argparse.ArgumentParser:
     top.add_argument("--version", action="version", version=f"{PROGRAM} {__version__}")
     only = "see the machines with this label alone; the model then cannot add or label machines either"
     top.add_argument("--only", metavar="LABEL", default="", help=only)
+    local = "let the model copy files between machines and this folder; without it no file of this computer is touched"
+    top.add_argument("--local-files", metavar="FOLDER", default="", help=local)
     commands = top.add_subparsers(dest="command", metavar="COMMAND")
 
     def command(name: str, work: Work, text: str) -> argparse.ArgumentParser:
@@ -404,7 +416,7 @@ def parser() -> argparse.ArgumentParser:
     ways.add_argument("--code", metavar="CODE", help=f"for a machine that shows a code (`{device.PROGRAM} code`)")
     one.add_argument("--name", default="", help="what to call the machine")
     one.add_argument("--label", action="append", default=[], help="a label for it; can be repeated")
-    command("approve", approve, "answer the machines that are waiting, such as one a server a model asked for")
+    command("approve", approve, "answer the machines that are waiting, and the servers that a model asked for")
     one = command("list", list_machines, "list the machines")
     one.add_argument("--json", action="store_true", help="with everything that is known, as JSON")
     one = command("rename", rename, "call a machine something else")
@@ -452,10 +464,14 @@ def main(argv: list[str] | None = None, person: device.Person | None = None) -> 
         return process.main()
     top = parser()
     args = top.parse_args(arguments)
+    if args.local_files:
+        args.local_files = os.path.abspath(os.path.expanduser(args.local_files))
+        if not os.path.isdir(args.local_files):
+            top.error(f"--local-files: there is no folder {args.local_files}")
     if args.command is None and not typed_by_a_person():
         from .server import serve
 
-        return serve(args.only)
+        return serve(args.only, args.local_files)
     if args.command == "run" and not args.words:
         top.error("run: write the command after the machines")
     for stream in (sys.stdout, sys.stderr):

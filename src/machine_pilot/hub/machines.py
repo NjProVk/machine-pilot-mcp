@@ -24,6 +24,8 @@ from .store import Journal, Machine, clean_info, load_machines, save_machines
 SETTLING = 20.0  # machines call again at least every 15 s: for so long one that is away may be on its way back
 IDLE = 600.0  # a connection to a server is closed when nobody has needed it for this long
 RETRY_FIRST, RETRY_MAX = 5.0, 60.0  # between two attempts to reach a server that nobody is waiting for
+ATTEMPTS = 5  # to get the answer to one request over a connection that breaks each time
+BUSY_PAUSE = 2.0
 
 
 @dataclass
@@ -234,6 +236,32 @@ class Machines:
                 continue
         return link
 
+    async def missing(self, rows: Sequence[Machine]) -> list[str]:
+        """Which of the machines cannot be reached, and why. Those that may be on their way back get their time."""
+        found = await asyncio.gather(
+            *(self.reach(row, self.back_by(row.id), patient=False) for row in rows), return_exceptions=True
+        )
+        return [f"{row.name}: {one}" for row, one in zip(rows, found, strict=True) if isinstance(one, NotConnected)]
+
+    async def ask(
+        self, row: Machine, method: str, until: float = 0.0, patience: float = 60.0, **params: Any
+    ) -> dict[str, Any]:
+        """The answer to a request that may be repeated: when the connection breaks, the machine is asked again over
+        the next one. A machine that is away may come back until then (of time.monotonic)."""
+        broken = 0
+        while True:
+            link = await self.reach(row, until or self.back_by(row.id), patient=bool(until))
+            try:
+                return await link.ask(method, patience, **params)
+            except LinkLost as exc:
+                broken += 1
+                if broken == ATTEMPTS:
+                    raise NotConnected(f"the connection broke {broken} times during this request: {exc}") from None
+            except RpcError as exc:
+                if exc.code != device.BUSY:
+                    raise
+                await asyncio.sleep(BUSY_PAUSE)
+
     async def fetch(self, row: Machine | None) -> Link | None:
         """The connection to a machine for somebody who waits for an answer now, if there is one or one can be made."""
         try:
@@ -242,6 +270,7 @@ class Machines:
             return None
 
     async def _call(self, row: Machine, until: float, patient: bool) -> Link:
+        joined = False
         while (link := self.link(row.id)) is None:
             if self.get(row.id) is None:
                 raise NotConnected("it was removed from the list")
@@ -251,14 +280,18 @@ class Machines:
                 if time.monotonic() >= until:
                     raise NotConnected(failure.why)
                 continue
-            dialling = self._dialling.get(row.id)
+            dialling, earlier = self._dialling.get(row.id), joined
+            joined = dialling is not None
             if dialling is None:
                 dialling = self._dialling[row.id] = asyncio.create_task(self._dial(row))
             try:
                 return await asyncio.shield(dialling)
             except NotConnected:
-                if not patient or time.monotonic() >= until:
+                if patient and time.monotonic() < until:
+                    continue
+                if patient or not joined or earlier:
                     raise
+                # This attempt had begun before the question and may have met what is over by now: one more is made.
         return link
 
     async def _dial(self, row: Machine) -> Link:
@@ -301,7 +334,7 @@ async def _replace(old: Link) -> None:
 
 def _allowed(params: dict[str, Any]) -> list[str]:
     given = params.get("allows")
-    return [word for word in ("run",) if isinstance(given, list) and word in given]
+    return [word for word in ("read", "write", "run") if isinstance(given, list) and word in given]
 
 
 def check_protocol(params: dict[str, Any]) -> None:

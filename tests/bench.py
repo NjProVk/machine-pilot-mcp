@@ -99,6 +99,19 @@ class Servers:
         return device.JobStore(self.folder / host / "device" / "jobs")
 
 
+class AtHome:
+    """The files of a machine, all of them in one folder: in a test, the machines share a disk."""
+
+    def __init__(self, inner, folder):
+        self.inner, self.folder = inner, folder
+
+    def answer(self, method, params):
+        return self.inner.answer(method, dict(params, path=str(self.folder / params["path"])))
+
+    def settle(self):
+        self.inner.settle()
+
+
 async def in_thread(call, *arguments):
     return await asyncio.to_thread(call, *arguments)
 

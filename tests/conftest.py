@@ -4,7 +4,7 @@ from pathlib import Path
 
 import machine_pilot_device as device
 import pytest
-from bench import Program, Servers, free_port
+from bench import AtHome, Program, Servers, free_port, paired
 
 from machine_pilot.hub import ssh
 from machine_pilot.hub.control import Control
@@ -62,6 +62,18 @@ def programs(tmp_path):
     yield make
     for program in made:
         program.close()
+
+
+@pytest.fixture
+async def web(hub, programs, monkeypatch, tmp_path):
+    """Two machines, web1 and web2, and the folders in which their files are."""
+    places = {}
+    for name in ("web1", "web2"):
+        program, _ = await paired(hub, programs, name)
+        folder = places[name] = tmp_path / f"{name}-files"
+        folder.mkdir()
+        monkeypatch.setattr(program.device.machine, "files", AtHome(program.device.machine.files, folder))
+    return places
 
 
 @pytest.fixture

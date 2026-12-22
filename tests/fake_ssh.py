@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 
 def main() -> int:
@@ -30,6 +31,7 @@ def main() -> int:
     if server is None:
         sys.stderr.write(f"ssh: Could not resolve hostname {host}: Name or service not known\r\n")
         return 255
+    time.sleep(server.get("delay", 0))
     if "error" in server:
         sys.stderr.write(server["error"] + "\r\n")
         return server.get("code", 255)

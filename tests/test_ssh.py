@@ -29,7 +29,7 @@ def text_of(result, name="web1"):
 async def test_a_server_needs_nothing_but_ssh_and_opens_no_port(hub, servers):
     row = await hub.add_server("maria@web1:2222", labels=["prod"], by="test")
     assert (row.name, row.kind, row.ssh, row.labels, row.how) == ("web1", "ssh", "maria@web1:2222", ["prod"], "ssh")
-    assert row.info["hostname"] == socket.gethostname() and row.allows == ["run"]
+    assert row.info["hostname"] == socket.gethostname() and row.allows == ["read", "write", "run"]
     before = len(servers.calls)
     result = await hub.calls.run("echo hello", ["web1"], wait=30)
     assert text_of(result) == "hello\n" and len(servers.calls) == before  # the same connection
@@ -207,6 +207,23 @@ async def test_a_server_that_went_away_is_not_hammered(hub, servers, monkeypatch
     servers.plan["web1"] = plan
     servers.write()
     assert (await hub.calls.stop("j1"))["parts"][0]["reason"] == "stopped"  # a person asks: it is tried at once
+
+
+async def test_a_question_is_not_answered_by_an_attempt_that_began_before_it(hub, servers, monkeypatch):
+    row = await hub.add_server("web1", by="test")
+    hub.machines.links[row.id].close("the test")
+    await until(lambda: not hub.machines.links)
+    plan = dict(servers.plan["web1"])
+    servers.add("web1", error="ssh: connect to host web1 port 22: No route to host", delay=1.0)
+    before = len(servers.calls)
+    first = asyncio.create_task(hub.calls.run("echo one", ["web1"], wait=30))
+    await until(lambda: len(servers.calls) > before)  # this attempt is on its way, and will fail
+    servers.plan["web1"] = plan
+    servers.write()
+    second = await hub.calls.run("echo two", ["web1"], wait=30)
+    assert text_of(second) == "two\n"
+    with pytest.raises(calls.CallError, match="No route"):
+        await first
 
 
 async def test_a_hub_that_starts_again_finds_the_servers(hub, servers, folder):

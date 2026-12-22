@@ -1,0 +1,383 @@
+"""Files and folders that go from one machine to others, and to and from a folder of this computer."""
+
+import asyncio
+import os
+
+import machine_pilot_device as device
+import pytest
+from bench import AtHome, until
+
+from machine_pilot.hub import copies
+from machine_pilot.hub.calls import CallError
+from machine_pilot.hub.service import Hub
+
+pytestmark = pytest.mark.anyio
+
+
+def tree(folder):
+    """What is in a folder: the content of files, None for folders."""
+    return {
+        path.relative_to(folder).as_posix(): None if path.is_dir() else path.read_bytes()
+        for path in sorted(folder.rglob("*"))
+    }
+
+
+def grow(folder, **files):
+    """Files by their paths, with __ for / and nothing for an empty folder."""
+    for name, content in files.items():
+        path = folder / name.replace("__", "/")
+        (path if content is None else path.parent).mkdir(parents=True, exist_ok=True)
+        if content is not None:
+            path.write_bytes(content)
+
+
+def why(result):
+    """What is told about the first machine: the hub's words, then those of machines."""
+    part = result["parts"][0]
+    return " ".join(words for words in (part["error"], part["words"]) if words)
+
+
+async def copy(hub, path, to_path, source="web1", to=("web2",), **options):
+    return await hub.calls.copy(source, path, list(to), to_path, **{"wait": 30.0, **options})
+
+
+# What arrives -------------------------------------------------------------------------------------------
+async def test_a_file_is_copied(hub, web):
+    grow(web["web1"], app=b"\x00content" * 1000)
+    result = await copy(hub, "app", "new/app2", client="test")
+    part = result["parts"][0]
+    assert (result["job"], result["kind"], result["files"], result["bytes"]) == ("j1", "copy", 1, 8000)
+    assert (part["state"], part["reason"], part["exit_code"], part["files"], part["size"]) == (
+        "ended",
+        "exit",
+        0,
+        1,
+        8000,
+    )
+    assert tree(web["web2"]) == {"new": None, "new/app2": b"\x00content" * 1000}
+    first, last = [entry for entry in hub.journal.tail(10) if entry["action"] in ("copy", "end")]
+    assert (first["source"], first["path"], first["machines"], first["to_path"]) == (
+        "web1",
+        "app",
+        ["web2"],
+        "new/app2",
+    )
+    assert (last["job"], last["machine"], last["reason"], last["client"]) == ("j1", "web2", "exit", "test")
+
+
+async def test_a_path_that_ends_with_a_slash_is_where_it_goes_into(hub, web):
+    grow(web["web1"], conf__app=b"x", site__index=b"y")
+    await copy(hub, "conf/app", "etc/")
+    await copy(hub, "site/", "srv/")
+    assert set(tree(web["web2"])) == {"etc", "etc/app", "srv", "srv/site", "srv/site/index"}
+    with pytest.raises(CallError, match="say what it is to be called"):
+        await copy(hub, "..", "srv/")
+
+
+async def test_a_folder_is_copied_to_several_machines(hub, web, tmp_path):
+    grow(web["web1"], site__index=b"i" * 10, site__css__a=b"", site__css__b=b"b", site__empty__deeper=None)
+    files = tmp_path / "here"
+    files.mkdir()
+    result = await copy(hub, "site", "www", to=["web2", "local"], local=str(files))
+    assert [(part["exit_code"], part["words"]) for part in result["parts"]] == [(0, ""), (0, "")]
+    assert result["files"] == 3
+    assert tree(web["web2"] / "www") == tree(files / "www") == tree(web["web1"] / "site")
+    assert not [name for name in tree(web["web2"]) if "part" in name]
+
+
+async def test_an_empty_folder_is_copied(hub, web):
+    grow(web["web1"], nothing=None)
+    result = await copy(hub, "nothing", "here/nothing")
+    assert result["parts"][0]["exit_code"] == 0 and tree(web["web2"]) == {"here": None, "here/nothing": None}
+
+
+async def test_a_long_file_goes_in_pieces(hub, web, monkeypatch):
+    monkeypatch.setattr(copies, "PIECE", 1000)
+    content = os.urandom(10 * 1000)  # the last piece is an empty one
+    grow(web["web1"], big=content, other=content + b"1")
+    assert (await copy(hub, "big", "big"))["parts"][0]["size"] == 10000
+    await copy(hub, "other", "other")
+    assert tree(web["web2"]) == {"big": content, "other": content + b"1"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="modes and links of POSIX")
+async def test_scripts_stay_scripts_and_links_are_left_out(hub, web):
+    grow(web["web1"], bin__run=b"#!/bin/sh\n", bin__plain=b"x")
+    (web["web1"] / "bin" / "run").chmod(0o755)
+    (web["web1"] / "bin" / "way").symlink_to("/etc")
+    result = await copy(hub, "bin", "bin")
+    assert result["left_out"] == 1 and result["parts"][0]["exit_code"] == 0
+    assert set(tree(web["web2"])) == {"bin", "bin/run", "bin/plain"}
+    assert os.access(web["web2"] / "bin" / "run", os.X_OK) and not os.access(web["web2"] / "bin" / "plain", os.X_OK)
+
+
+async def test_the_machine_itself_is_no_target(hub, web):
+    # "This file of web1, to all": to all the others.
+    grow(web["web1"], conf=b"x")
+    result = await copy(hub, "conf", "conf", to=["all"])
+    assert [part["name"] for part in result["parts"]] == ["web2"] and tree(web["web2"]) == {"conf": b"x"}
+    with pytest.raises(CallError, match="itself"):
+        await copy(hub, "conf", "./conf", to=["web1"])
+    with pytest.raises(CallError, match="itself"):
+        await copy(hub, "site", "site/copy", to=["web1"])
+    result = await copy(hub, "conf", "conf.old", to=["web1"])
+    assert tree(web["web1"]) == {"conf": b"x", "conf.old": b"x"}
+
+
+# What stands in the way ---------------------------------------------------------------------------------
+async def test_nothing_is_replaced_without_being_asked(hub, web):
+    grow(web["web1"], site__a=b"new", site__sub__b=b"new", site__c=b"new")
+    grow(web["web2"], www__a=b"old", www__sub__b=b"old", www__theirs=b"old")
+    before = tree(web["web2"])
+    result = await copy(hub, "site", "www")
+    assert result["parts"][0]["state"] == "skipped" and tree(web["web2"]) == before
+    assert "web2 has 2 of these files already" in why(result) and "www/a" in why(result)
+    assert "Nothing was copied" in why(result) and "overwrite" in why(result)
+    assert (await copy(hub, "site", "www", overwrite=True))["parts"][0]["exit_code"] == 0
+    assert tree(web["web2"]) == {**tree_of(b"new"), "www/theirs": b"old"}
+    assert "already" in why(await copy(hub, "site/a", "www/a"))
+
+
+def tree_of(content):
+    return {"www": None, "www/a": content, "www/c": content, "www/sub": None, "www/sub/b": content}
+
+
+async def test_a_folder_does_not_become_a_file(hub, web):
+    grow(web["web1"], file=b"x", folder__inner=b"x", other__inner__deep=b"x")
+    grow(web["web2"], file=b"x", folder__inner=b"x")
+    assert "is a folder there" in why(await copy(hub, "file", "folder", overwrite=True))
+    assert "is a file there" in why(await copy(hub, "folder", "file", overwrite=True))
+    assert "where a folder" in why(await copy(hub, "other", "folder", overwrite=True))
+    assert tree(web["web2"]) == {"file": b"x", "folder": None, "folder/inner": b"x"}
+
+
+async def test_what_is_not_there_is_not_copied(hub, web):
+    result = await copy(hub, "nowhere", "x")
+    assert why(result) == "web1: there is no such file or folder. Nothing was copied"
+    assert result["parts"][0]["state"] == "skipped"
+
+
+async def test_a_file_that_one_machine_does_not_take_does_not_hold_up_the_rest(hub, web, monkeypatch):
+    grow(web["web1"], site__a=b"a", site__b=b"b", site__c=b"c")
+    answer = AtHome.answer
+
+    def refusing(self, method, params):
+        if method == "file/write" and params["path"].endswith("/b"):
+            raise device.RpcError(device.FILE_FAILED, "www/b: No space left on device")
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", refusing)
+    result = await copy(hub, "site", "www")
+    part = result["parts"][0]
+    assert (part["state"], part["exit_code"], part["files"]) == ("ended", 1, 2)
+    assert part["words"] == "www/b: No space left on device" and set(tree(web["web2"])) == {"www", "www/a", "www/c"}
+
+
+async def test_a_machine_that_takes_nothing_is_given_up(hub, web, monkeypatch):
+    grow(web["web1"], **{f"site__{number}": b"x" for number in range(100)})
+    asked, answer = [], AtHome.answer
+
+    def refusing(self, method, params):
+        if method == "file/write":
+            asked.append(params["path"])
+            raise device.RpcError(device.FILE_FAILED, f"{params['path']}: No space left on device")
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", refusing)
+    part = (await copy(hub, "site", "www"))["parts"][0]
+    assert part["exit_code"] == 1 and part["files"] == 0 and len(asked) < 25
+    assert part["words"].count("No space") == 5 and "given up" in part["error"]
+
+
+async def test_a_file_that_cannot_be_read_is_told(hub, web, monkeypatch):
+    grow(web["web1"], site__a=b"a", site__b=b"b")
+    answer = AtHome.answer
+
+    def refusing(self, method, params):
+        if method == "file/read" and params["path"] == "site/b":
+            raise device.RpcError(device.FILE_FAILED, "site/b: Permission denied")
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", refusing)
+    part = (await copy(hub, "site", "www"))["parts"][0]
+    assert (part["exit_code"], part["files"], part["words"]) == (1, 1, "site/b: Permission denied")
+
+
+async def test_too_much_is_not_begun(hub, web, monkeypatch):
+    monkeypatch.setattr(copies, "MOST", 5)
+    grow(web["web1"], **{f"site__{number}": b"x" for number in range(6)})
+    assert "more than 5 files and folders" in why(await copy(hub, "site", "www")) and not tree(web["web2"])
+
+
+# A machine that means harm ------------------------------------------------------------------------------
+@pytest.mark.parametrize("name", ["..", ".", "", "../../evil", "/etc/evil", "a/b", "a\0b", None, 7])
+async def test_a_name_that_leads_elsewhere_ends_the_copy(hub, web, monkeypatch, name):
+    evil = {"name": name, "kind": "file", "size": 1, "modified": 0}
+    listing = {"kind": "folder", "path": "site", "size": 1, "offset": 0, "modified": 0, "entries": [evil]}
+    answer = AtHome.answer
+    lies = {"file/read": listing}
+    monkeypatch.setattr(
+        AtHome,
+        "answer",
+        lambda self, method, params: (
+            lies[method] if self.folder == web["web1"] and method in lies else answer(self, method, params)
+        ),
+    )
+    result = await copy(hub, "site", "www")
+    assert "web1 sent a name that no file can have" in why(result) and not tree(web["web2"])
+
+
+@pytest.mark.parametrize(
+    "name", ["aux", "nul.txt", "COM1.log", "a:stream", "end.", "end ", 'quo"te', "back\\slash", "a\nb"]
+)
+async def test_names_that_windows_takes_for_something_else(hub, web, monkeypatch, name):
+    entry = {"name": name, "kind": "file", "size": 1, "modified": 0}
+    listing = {"kind": "folder", "path": "site", "size": 1, "offset": 0, "modified": 0, "entries": [entry]}
+    answer = AtHome.answer
+    monkeypatch.setattr(
+        AtHome,
+        "answer",
+        lambda self, method, params: listing if self.folder == web["web1"] else answer(self, method, params),
+    )
+    hub.machines.rows[0].info["os"], hub.machines.rows[1].info["os"] = "Linux", "Windows"
+    result = await copy(hub, "site", "www")
+    assert "web2 cannot have files with these names" in why(result) and not tree(web["web2"])
+
+
+async def test_names_that_differ_only_in_case(hub, web, monkeypatch):
+    entries = [{"name": name, "kind": "file", "size": 1, "modified": 0} for name in ("README", "readme")]
+    listing = {"kind": "folder", "path": "site", "size": 2, "offset": 0, "modified": 0, "entries": entries}
+    answer = AtHome.answer
+    monkeypatch.setattr(
+        AtHome,
+        "answer",
+        lambda self, method, params: listing if self.folder == web["web1"] else answer(self, method, params),
+    )
+    hub.machines.rows[1].info["os"] = "macOS"
+    result = await copy(hub, "site", "www")
+    assert "are one name on web2" in why(result) and result["parts"][0]["words"] == "readme" and not tree(web["web2"])
+
+
+# This computer ------------------------------------------------------------------------------------------
+async def test_files_of_this_computer_need_a_folder_that_was_named(hub, web, tmp_path):
+    folder = tmp_path / "shared"
+    grow(folder, note=b"x")
+    (tmp_path / "secret").write_bytes(b"key")
+    with pytest.raises(CallError, match="--local-files"):
+        await copy(hub, "note", "note", source="local")
+    assert (await copy(hub, "note", "note", source="local", local=str(folder)))["parts"][0]["exit_code"] == 0
+    assert tree(web["web2"]) == {"note": b"x"}
+    for path in ("../secret", str(tmp_path / "secret"), "~/.ssh"):
+        assert "--local-files" in why(await copy(hub, path, "x", source="local", local=str(folder)))
+        result = await copy(hub, "note", path, source="web2", to=["local"], local=str(folder), overwrite=True)
+        assert "--local-files" in why(result)
+    assert (tmp_path / "secret").read_bytes() == b"key" and tree(web["web2"]) == {"note": b"x"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="making a link needs rights on Windows")
+async def test_a_link_does_not_lead_out_of_that_folder(hub, web, tmp_path):
+    folder = tmp_path / "shared"
+    grow(folder, note=b"x")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "secret").write_bytes(b"key")
+    (folder / "way").symlink_to(tmp_path / "outside")
+    assert "--local-files" in why(await copy(hub, "way/secret", "x", source="local", local=str(folder)))
+    result = await copy(hub, "note", "way/new", source="web2", to=["local"], local=str(folder))
+    grow(web["web2"], note=b"x")
+    result = await copy(hub, "note", "way/new", source="web2", to=["local"], local=str(folder))
+    assert "--local-files" in why(result) and not (tmp_path / "outside" / "new").exists()
+
+
+def test_the_long_form_of_a_path_is_the_same_place(monkeypatch, tmp_path):
+    # What Windows says of a path whose folder is being made right now.
+    monkeypatch.setattr(copies.os.path, "realpath", lambda path: f"\\\\?\\{path}")
+    assert copies._real(tmp_path) == tmp_path
+    monkeypatch.setattr(copies.os.path, "realpath", lambda path: "\\\\?\\UNC\\server\\share\\x")
+    assert str(copies._real(tmp_path)) == "\\\\server\\share\\x"
+
+
+# On its way ---------------------------------------------------------------------------------------------
+async def test_a_break_on_either_side_does_no_harm(hub, web, monkeypatch):
+    monkeypatch.setattr(copies, "PIECE", 1000)
+    content, asked = os.urandom(20500), []
+    grow(web["web1"], site__big=content, site__small=b"x")
+    ids, answer, loop = [row.id for row in hub.machines.rows], AtHome.answer, asyncio.get_running_loop()
+
+    def cutting(self, method, params):
+        asked.append(method)
+        if len(asked) in (8, 15, 30):
+            loop.call_soon_threadsafe(hub.machines.links[ids[len(asked) % 2]].stream.close)
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", cutting)
+    result = await copy(hub, "site", "www")
+    assert result["parts"][0]["exit_code"] == 0 and len(asked) > 40
+    assert tree(web["web2"]) == {"www": None, "www/big": content, "www/small": b"x"}
+
+
+@pytest.fixture
+def slow(monkeypatch):
+    """Files take a moment to be written."""
+    monkeypatch.setattr(copies, "PIECE", 1000)
+    answer = AtHome.answer
+
+    def waiting(self, method, params):
+        if method == "file/write":
+            device.threading.Event().wait(0.1)
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", waiting)
+
+
+async def test_a_long_copy_is_followed_and_stopped(hub, web, slow):
+    grow(web["web1"], big=os.urandom(1000 * 1000), small=b"x")
+    told = []
+    result = await copy(hub, "big", "big", wait=0, token="t1")
+    assert result["parts"][0]["state"] in ("waiting", "running") and hub.busy
+    await until(lambda: hub.calls.recent()[0]["parts"][0]["size"] > 2000)
+    result = await hub.calls.read("j1", wait=0.3, progress=lambda *words: told.append(words))
+    assert result["parts"][0]["state"] == "running" and result["bytes"] == 10**6 and told[0][1] == 1
+    result = await hub.calls.stop("j1", by="test")
+    assert (result["parts"][0]["state"], result["parts"][0]["reason"]) == ("ended", "stopped") and not hub.busy
+    assert tree(web["web2"]) == {}  # nothing half-written stays
+    assert (await copy(hub, "big", "big", wait=0, token="t1"))["job"] == "j1"  # the same request, not a new copy
+    assert [row["job"] for row in hub.calls.recent()] == ["j1"]
+
+
+async def test_a_copy_that_is_taken_back_ends(hub, web, slow):
+    grow(web["web1"], big=os.urandom(1000 * 1000))
+    copying = asyncio.create_task(copy(hub, "big", "big", token="t1"))
+    await until(lambda: hub.calls.recent() and hub.calls.recent()[0]["parts"][0]["size"] > 2000)
+    await hub.calls.cancel("t1")
+    assert (await copying)["parts"][0]["reason"] == "stopped" and tree(web["web2"]) == {}
+
+
+async def test_the_end_of_the_hub_is_not_the_end_of_the_story(hub, web, slow, folder):
+    grow(web["web1"], big=os.urandom(1000 * 1000))
+    await copy(hub, "big", "big", wait=0, token="t1")
+    await until(lambda: hub.calls.recent()[0]["parts"][0]["size"] > 2000)
+    await hub.close()
+    again = Hub(folder)
+    try:
+        await again.start()
+        for result in (await again.calls.read("j1"), await copy(again, "big", "big", token="t1")):
+            assert (result["parts"][0]["state"], result["parts"][0]["reason"]) == ("ended", "lost")
+        assert not again.busy
+    finally:
+        await again.close()
+
+
+async def test_who_may_copy(hub, web, programs, tmp_path):
+    grow(web["web1"], conf=b"x")
+    hub.machines.rows[1].allows.remove("write")
+    with pytest.raises(CallError, match=r"web2.*--read-only.*Nothing was started"):
+        await copy(hub, "conf", "conf")
+    hub.machines.rows[1].allows.append("write")
+    hub.machines.relabel([hub.machines.rows[1]], ["prod"], [], "test")
+    with pytest.raises(ValueError, match="web1"):
+        await copy(hub, "conf", "conf", only="prod")
+    result = await copy(hub, "conf", "conf", to=["web2", "local"], local=str(tmp_path))
+    assert [part["exit_code"] for part in result["parts"]] == [0, 0]
+    assert hub.calls.recent(only="prod") == []  # it came from a machine that this client does not know of
+    with pytest.raises(CallError, match="as a whole"):
+        await hub.calls.stop("j1/web2")

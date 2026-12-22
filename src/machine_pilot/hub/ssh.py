@@ -175,7 +175,8 @@ class Session(Stream):
         self.start = ""
         self.noise = ""
         self._process, self._errors, self._stderr = process, bytearray(), process.stderr
-        self._tasks = [asyncio.create_task(self._listen()), asyncio.create_task(self._watch())]
+        self._exit = asyncio.create_task(process.wait())
+        self._tasks = [self._exit, asyncio.create_task(self._listen()), asyncio.create_task(self._watch())]
         self._ending: asyncio.Task[None] | None = None
 
     async def _listen(self) -> None:
@@ -183,9 +184,14 @@ class Session(Stream):
             self._errors += data
             del self._errors[:-8192]
 
+    async def _exited(self) -> None:
+        """Until ssh has ended. Before Python 3.13 wait() waits also for whoever else holds its pipes."""
+        while self._process.returncode is None:
+            await asyncio.wait({self._exit}, timeout=1.0 if sys.version_info < (3, 13) else None)
+
     async def _watch(self) -> None:
         """The end of ssh is the end of the connection, whoever else still holds its pipes."""
-        await self._process.wait()
+        await self._exited()
         await asyncio.sleep(0.5)
         self._reader.feed_eof()
 
@@ -223,13 +229,13 @@ class Session(Stream):
     async def _end(self) -> None:
         try:
             async with asyncio.timeout(3.0):
-                await self._process.wait()
+                await self._exited()
         except TimeoutError:
             try:
                 self._process.kill()
             except ProcessLookupError:
                 pass
-            await self._process.wait()
+            await self._exited()
         _, pending = await asyncio.wait(self._tasks, timeout=1.0)
         for task in pending:
             task.cancel()

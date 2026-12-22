@@ -37,6 +37,14 @@ def ago(seconds: float) -> str:
     return f"{max(seconds, 0):.0f} s ago"
 
 
+def size(count: float) -> str:
+    units = ["B", "KB", "MB", "GB", "TB"]
+    while count >= 999.5 and len(units) > 1:
+        count /= 1024
+        units.pop(0)
+    return f"{count:.1f} {units[0]}" if count < 99.95 and units[0] != "B" else f"{count:.0f} {units[0]}"
+
+
 # Commands -----------------------------------------------------------------------------------------------
 def outcome(part: dict[str, Any], seconds: float | None = None) -> str:
     """How a command stands on one machine. With seconds, also how long it took."""
@@ -86,9 +94,16 @@ def groups(call: dict[str, Any]) -> Iterator[Group]:
         )
 
 
+def framed(words: str, mark: str, about: str = "") -> str:
+    """The words of a machine between two marks. It cannot know the number in them, so it cannot end its part."""
+    return f"\n[output {mark}{about}]\n{words}{'' if words.endswith(chr(10)) else chr(10)}[end {mark}]"
+
+
 def call(call: dict[str, Any], mark: str = "", offset: int | None = None) -> str:
     """One call with its output, for a model. With an offset, it is the answer to a question for that place."""
     mark = mark or secrets.token_hex(3)
+    if call["kind"] == "copy":
+        return _copy(call, mark)
     found = list(groups(call))
     title = f"{call['job']} on {len(call['parts'])} machines"
     texts = [] if len(found) == 1 else [title]
@@ -124,8 +139,7 @@ def _between(group: Group, mark: str, job: str, offset: int | None) -> str:
             missing, place = end - piece["next"], piece["next"]
             what = "bytes left out" if index + 1 < len(pieces) else "bytes more"
             lines.append(f'[{mark}: {missing} {what}. machine_job(id="{job}", offset={place}) reads on]')
-    text = "".join(line if line.endswith("\n") else f"{line}\n" for line in lines if line)
-    return f"\n[output {mark}{about}]\n{text}[end {mark}]"
+    return framed("".join(line if line.endswith("\n") else f"{line}\n" for line in lines if line), mark, about)
 
 
 def _nothing_more(group: Group, offset: int | None) -> str:
@@ -154,12 +168,121 @@ def jobs(calls: list[dict[str, Any]], now: float) -> str:
         together: dict[str, list[str]] = {}
         for part in one["parts"]:
             seconds = part["seconds"] if part["state"] == "running" else None
-            together.setdefault(outcome(part, seconds), []).append(part["name"])
+            how = arrival(one, part) if one["kind"] == "copy" else outcome(part, seconds)
+            together.setdefault(how, []).append(part["name"])
         states = ", ".join(f"{_few(names)} {how}" for how, names in together.items())
         command = clean(one["command"], 10 * COMMAND_SHOWN)
         shown = command if len(command) <= COMMAND_SHOWN else command[:COMMAND_SHOWN] + "..."
         lines.append(f"{one['job']} · {shown} · {states} · {ago(now - one['at'])}")
     return "\n".join(lines) or "No jobs yet."
+
+
+# Copies -------------------------------------------------------------------------------------------------
+def _count(number: int, one: str, many: str) -> str:
+    return f"{number} {one if number == 1 else many}"
+
+
+def arrival(call: dict[str, Any], part: dict[str, Any], seconds: float | None = None) -> str:
+    """How a copy stands on one of the machines that are to get it."""
+    state, reason, whole = part["state"], part["reason"], call["files"]
+    some = f"{part['files']} of {_count(whole, 'file', 'files')}"
+    if state == "skipped":
+        return str(part["error"])
+    if state == "waiting":
+        return "looking at what there is to copy"
+    if state == "running":
+        away = "" if part["connected"] else ", not connected now"
+        return f"{some} so far, {size(part['size'])} of {size(call['bytes'])}{away}"
+    if reason == "exit":
+        files = some if part["files"] < whole or part["exit_code"] else _count(whole, "file", "files")
+        took = f" · {duration(seconds)}" if seconds is not None else ""
+        return f"copied {files}, {size(part['size'])}{took}" + (f": {part['error']}" if part["error"] else "")
+    if reason == "stopped":
+        return f"stopped after {some}"
+    return "the hub ended in the middle of it: some of the files may be there"
+
+
+def _copy(call: dict[str, Any], mark: str) -> str:
+    texts = [f"{call['job']} · {call['command']}"]
+    together: dict[Any, list[dict[str, Any]]] = {}
+    for part in call["parts"]:
+        together.setdefault((arrival(call, part), part["words"]), []).append(part)
+    for (_, words), parts in together.items():
+        how = arrival(call, parts[0], max(part["seconds"] for part in parts))
+        texts.append(f"{', '.join(part['name'] for part in parts)} · {how}" + (framed(words, mark) if words else ""))
+    if call["left_out"]:
+        texts.append(f"{_count(call['left_out'], 'link or special file was', 'links or special files were')} left out.")
+    if any(part["state"] in ("waiting", "running") for part in call["parts"]):
+        texts.append(
+            f'Still copying. machine_job(id="{call["job"]}", wait=50) waits for the end, action="stop" ends it.'
+        )
+    return "\n".join(texts)
+
+
+# Files --------------------------------------------------------------------------------------------------
+def files(result: dict[str, Any], mark: str = "") -> str:
+    """What was read of a file on machines. Those that gave the same are named together."""
+    mark, path = mark or secrets.token_hex(3), result["path"]
+    together: dict[Any, list[str]] = {}
+    for part in result["parts"]:
+        together.setdefault((part["shown"], part["problem"], part["words"]), []).append(part["name"])
+    texts = []
+    for (shown, problem, words), names in together.items():
+        header = f"{', '.join(names)} · {path} · "
+        if shown is None:
+            texts.append(header + problem + (framed(words, mark) if words else ""))
+            continue
+        seen = result["shown"][shown]
+        texts.append(header + _about(seen) + (framed(seen["text"], mark) if seen["text"] else "") + _further(seen))
+    return "\n\n".join(texts)
+
+
+def _about(seen: dict[str, Any]) -> str:
+    """What this is, and which part of it is shown."""
+    first, last, lines = seen["first"], seen["last"], seen["lines"]
+    folder = seen["kind"] == "folder"
+    if not seen["size"] and not seen["text"]:
+        return "an empty folder" if folder else "empty"
+    what = "a folder" if folder else size(seen["size"])
+    one, many = ("entry", "entries") if folder else ("line", "lines")
+    if seen["kind"] == "binary":
+        return f"{what}, not text" + (f", sha256 {seen['sha256']}" if seen["sha256"] else "")
+    if first is None:
+        return f"{what}, {'some of ' if seen['more'] else ''}its last lines"
+    known = f" of {lines}" if lines is not None else ""
+    if last < first:
+        whole = f", {_count(lines, one, many)}" if lines is not None else ""
+        return f"{what}{whole}: nothing from {one} {first} on"
+    if first == 1 and not seen["more"]:
+        return f"{what}, {_count(last, one, many)}"
+    return f"{what}, " + (f"{one} {first}{known}" if first == last else f"{many} {first} to {last}{known}")
+
+
+def _further(seen: dict[str, Any]) -> str:
+    """How to get what is not shown."""
+    if not seen["more"]:
+        return ""
+    if seen["last"] is None:
+        return "\nThe rest comes with an offset nearer to the end."
+    long = f"Line {seen['last']} is longer than fits here: a command can read the rest of it. " if seen["cut"] else ""
+    if seen["cut"] and seen["last"] == seen["lines"]:
+        return f"\n{long.rstrip()}"
+    return f"\n{long}machine_read with offset={seen['last'] + 1} reads on."
+
+
+def written(result: dict[str, Any], mark: str = "") -> str:
+    """How writing a file went on machines."""
+    mark = mark or secrets.token_hex(3)
+    together: dict[Any, list[str]] = {}
+    for part in result["parts"]:
+        how = f"{part['result']}, {size(part['size'])}"
+        if part["result"] == "same":
+            how = "unchanged: it had this content already"
+        together.setdefault((part["problem"] or how, part["words"]), []).append(part["name"])
+    return "\n\n".join(
+        f"{', '.join(names)} · {result['path']} · {how}" + (framed(words, mark) if words else "")
+        for (how, words), names in together.items()
+    )
 
 
 # Machines -----------------------------------------------------------------------------------------------
@@ -193,7 +316,7 @@ def machines(rows: list[dict[str, Any]], now: float, label: str = "") -> str:
         if row["labels"]:
             words.append(f"labels: {', '.join(row['labels'])}")
         if "run" not in row["allows"]:
-            words.append("runs no commands: its owner forbids it")
+            words.append("read only: its owner allows no commands and no changes")
         words.append(standing(row, now)[0])
         lines.append(" · ".join(word for word in words if word))
     return "\n".join(lines)

@@ -96,13 +96,26 @@ def text_of(result):
 
 async def test_a_server_is_added_used_and_left_clean(hub, server):
     row = await hub.add_server("web1", by="test")
-    assert row.info["system"] and row.allows == ["run"] and row.start == "sh" and not hub.network.is_open
+    assert row.info["system"] and "write" in row.allows and row.start == "sh" and not hub.network.is_open
     result = await hub.calls.run("echo $((6 * 7)); echo err >&2; exit 3", ["web1"], wait=30)
     assert text_of(result) == "42\nerr\n" and result["parts"][0]["exit_code"] == 3
     assert [path.name for path in server.home.iterdir()] == [".machine-pilot"]
     await hub.remove(row.id, by="test", clean=True)
     assert list(server.home.iterdir()) == []
     await until(lambda: not server.sessions())  # nothing stays behind there
+
+
+async def test_files_go_to_a_server_and_from_it_to_another(hub, server):
+    await hub.add_server("web1", by="test")
+    await hub.add_server("behind", by="test")
+    await hub.files.write(["web1"], "conf/app", content="port = 80\n")
+    await hub.files.write(["web1"], "conf/app", edits=[("80", "8080")])
+    read = await hub.files.read(["all"], "conf/app")  # the two are one computer
+    assert [one["text"] for one in read["shown"]] == ["port = 8080\n"]
+    (server.home / "conf" / "big").write_bytes(os.urandom(3 << 20))
+    copied = await hub.calls.copy("web1", "conf", ["behind"], "copy", wait=60)
+    assert copied["parts"][0]["exit_code"] == 0 and copied["files"] == 2
+    assert (server.home / "copy" / "big").read_bytes() == (server.home / "conf" / "big").read_bytes()
 
 
 async def test_a_jump_host_of_the_users_configuration_is_used(hub, server):

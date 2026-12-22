@@ -17,6 +17,7 @@ from machine_pilot_device import RpcError
 from ..selection import SelectionError, check_labels, check_name
 from .bluetooth import Bluetooth
 from .calls import Calls
+from .files import Files
 from .links import Link, LinkLost, NotConnected, Stream, WrongSecret
 from .machines import Machines
 from .network import Network
@@ -69,6 +70,7 @@ class Hub:
         self.network = Network(self.identity, self.config, self._caller, self.pairing.question)
         self.bluetooth = Bluetooth(self.identity, self.config, self._caller)
         self.calls = Calls(self.folder / "calls", self.machines, self.journal, self.changed)
+        self.files = Files(self.machines, self.journal)
         self.port_error = ""
         self.watchers: list[Callable[[str], None]] = []
         self.strangers = 0
@@ -77,6 +79,11 @@ class Hub:
         self._port = asyncio.Lock()
         self._keeper: asyncio.Task[None] | None = None
         self._asked: set[asyncio.Task[None]] = set()
+
+    @property
+    def busy(self) -> bool:
+        """There is work that would stop in the middle without this process."""
+        return self.calls.busy or self.files.writing > 0
 
     def changed(self, what: str) -> None:
         """Something a client may be showing is different now: machines, a request, the window, a job."""

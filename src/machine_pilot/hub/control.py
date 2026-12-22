@@ -2,7 +2,7 @@
 
 Another user of the computer can reach the port but cannot read the file. Neither side sends the key: each proves
 with it that it has read the file, so a program that got the port of a dead hub learns nothing. After that it is
-JSON-RPC as with machines (docs/PROTOCOL.md, "Messages"). Requests that change something can be repeated safely.
+JSON-RPC as with machines (docs/PROTOCOL.md, "Messages"). A request can be repeated safely, except for edits of files.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ from .. import __version__
 from ..selection import SelectionError
 from . import API
 from .calls import CallError
+from .files import BUDGET as FILES_BUDGET
+from .files import FileError
 from .links import LinkLost, NotConnected, Progress, Stream
 from .output import BUDGET
 from .pairing import WINDOW_SECONDS, NoRequest
@@ -46,6 +48,7 @@ class Client:
     version: str = ""
     pid: int = 0
     only: str = ""  # the label of the machines it may see; empty for all
+    local_files: str = ""  # the folder of this computer that its user opened for copies; empty for none
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
     def spawn(self, work: Any) -> None:
@@ -90,6 +93,18 @@ class Params:
             raise RpcError(device.INVALID_PARAMS, f"{name} is a number, 0 or more")
         return min(value, most)
 
+    def whole(self, name: str, default: int) -> int:
+        value = self._given.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int) or abs(value) > 1 << 50:
+            raise RpcError(device.INVALID_PARAMS, f"{name} is a whole number")
+        return value
+
+    def objects(self, name: str) -> list[Params]:
+        value = self._given.get(name) or []
+        if not isinstance(value, (list, tuple)):
+            raise RpcError(device.INVALID_PARAMS, f"{name} is a list of objects")
+        return [Params(item) for item in value]
+
     def flag(self, name: str) -> bool:
         value = self._given.get(name, False)
         if not isinstance(value, bool):
@@ -122,6 +137,9 @@ class Control:
             "job/stop": self._stop_job,
             "job/cancel": self._cancel,
             "jobs": self._jobs,
+            "file/read": self._read_file,
+            "file/write": self._write_file,
+            "copy": self._copy,
             "watch": self._watch,
             "retire": self._retire,
             "introduce": self._introduce,
@@ -163,7 +181,7 @@ class Control:
         """Until it is told to end, or nobody has been here for a while and nothing is left to do."""
         free_since = time.monotonic()
         while not self._done.is_set():
-            if self.clients or self.hub.calls.busy or self.hub.pairing.needed_until():
+            if self.clients or self.hub.busy or self.hub.pairing.needed_until():
                 free_since = time.monotonic()
             left = free_since + idle - time.monotonic()
             if left <= 0:
@@ -239,9 +257,8 @@ class Control:
         except (RpcError, ValueError):
             raise LinkLost("this is not a client of the hub") from None
         name, version = device.clean(about.text("name", ""), 60), device.clean(about.text("version", ""), 20)
-        return Client(
-            stream, name, version, int(about.number("pid", 0, 1 << 32)), params.text("only", "").strip().lower()
-        )
+        only, local_files = params.text("only", "").strip().lower(), params.text("local_files", "")
+        return Client(stream, name, version, int(about.number("pid", 0, 1 << 32)), only, local_files)
 
     async def _handle(self, client: Client, message: dict[str, Any]) -> None:
         number, name = message.get("id"), message.get("method")
@@ -251,7 +268,7 @@ class Control:
             return
         except RpcError as exc:
             refusal = exc
-        except (SelectionError, CallError, NoRequest, NotConnected, PortError, ValueError) as exc:
+        except (SelectionError, CallError, FileError, NoRequest, NotConnected, PortError, ValueError) as exc:
             refusal = RpcError(REFUSED, str(exc))
         except Exception:
             log.exception("%s failed", name)
@@ -325,8 +342,8 @@ class Control:
         return {}
 
     async def _retire(self, client: Client, _: Params) -> dict[str, Any]:
-        """A newer client starts a newer hub in place of this one. Only a rollout cannot be handed over."""
-        if self.hub.calls.busy:
+        """A newer client starts a newer hub in place of this one, unless there is work that cannot be handed over."""
+        if self.hub.busy:
             return {"retiring": False}
         log.info("%s %s starts a newer hub", client.name, client.version)
         self._finish_soon()
@@ -467,6 +484,46 @@ class Control:
     async def _cancel(self, client: Client, params: Params) -> dict[str, Any]:
         await self.hub.calls.cancel(params.text("token"), by=client.name)
         return {}
+
+    # Files -----------------------------------------------------------------------------------------------
+    async def _read_file(self, client: Client, params: Params) -> dict[str, Any]:
+        return await self.hub.files.read(
+            params.texts("on"),
+            params.text("path"),
+            first=params.whole("first", 1),
+            count=params.whole("count", 2000),
+            only=client.only,
+            client=client.name,
+            budget=int(params.number("budget", FILES_BUDGET, device.MAX_READ)),
+        )
+
+    async def _write_file(self, client: Client, params: Params) -> dict[str, Any]:
+        edits = [(one.text("old"), one.text("new")) for one in params.objects("edits")]
+        if params.has("content") == bool(edits):
+            raise CallError("give either content, for the whole file, or edits, to change places in it")
+        return await self.hub.files.write(
+            params.texts("on"),
+            params.text("path"),
+            content=params.text("content") if params.has("content") else None,
+            edits=edits,
+            only=client.only,
+            client=client.name,
+        )
+
+    async def _copy(self, client: Client, params: Params) -> dict[str, Any]:
+        return await self.hub.calls.copy(
+            params.text("source"),
+            params.text("path"),
+            params.texts("to"),
+            params.text("to_path"),
+            overwrite=params.flag("overwrite"),
+            wait=params.number("wait", 50, MOST_WAIT),
+            token=params.text("token", ""),
+            client=client.name,
+            only=client.only,
+            local=client.local_files,
+            progress=self._progress(client, params),
+        )
 
     async def _jobs(self, client: Client, params: Params) -> dict[str, Any]:
         return {"jobs": self.hub.calls.recent(int(params.number("count", 20, 200)), client.only)}

@@ -109,6 +109,7 @@ _INFO = {
     "home": 200,
     "shell": 16,
     "encoding": 16,
+    "file_encoding": 16,
     "program": 16,
     "python": 16,
 }
@@ -127,10 +128,11 @@ def clean_info(given: Any) -> dict[str, str]:
         info[key] = " ".join(_ODD.sub("", info[key]).split())
     if not re.fullmatch(r"[a-z]+", info["shell"]):
         info["shell"] = "sh"
-    try:
-        "".encode(info["encoding"])
-    except LookupError:
-        info["encoding"] = "utf-8"
+    for key in ("encoding", "file_encoding"):
+        try:
+            "".encode(info[key])
+        except (LookupError, ValueError):
+            info[key] = "utf-8"
     return info
 
 

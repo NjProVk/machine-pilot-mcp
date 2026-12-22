@@ -15,7 +15,7 @@ from typing import Any
 
 import machine_pilot_device as device
 
-from . import __version__, guide, render
+from . import __version__, doctor, guide, render
 from .client import HubClient, HubError
 
 PROGRAM = device.HUB_PROGRAM
@@ -362,6 +362,13 @@ async def status(hub: HubClient, args: argparse.Namespace) -> int:
     return 0
 
 
+async def examine(hub: HubClient, args: argparse.Namespace) -> int:
+    found = await doctor.examine(hub)
+    for one in found:
+        say(str(one))
+    return 1 if any(one.state == doctor.PROBLEM for one in found) else 0
+
+
 async def stop(hub: HubClient, args: argparse.Namespace) -> int:
     if not await hub.running():
         say("The hub is not running.")
@@ -442,6 +449,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("key", nargs="?", default="")
     one.add_argument("value", nargs="?")
     command("status", status, "show the state of the hub and of the machines")
+    command("doctor", examine, "check all that a connection needs, and say what to do where it is missing")
     command("stop", stop, "end the hub process; it starts again when it is needed")
     return top
 

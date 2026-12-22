@@ -273,6 +273,44 @@ class Ssh:
                 problem = failure
         raise problem
 
+    async def look(self, targets: dict[str, Target]) -> dict[str, Any]:
+        """For `doctor`: which ssh this is, where its agent was found, and for which of the servers ~/.ssh/config names
+        another one. That comes before all others, and ssh sees to it itself."""
+
+        def ask(*arguments: str) -> tuple[int, str]:
+            try:
+                done = subprocess.run(
+                    [*command, *arguments],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                    creationflags=_NO_WINDOW,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return 127, str(exc)
+            return done.returncode, (done.stdout or done.stderr).decode("utf-8", "replace").strip()
+
+        def look() -> dict[str, Any]:
+            code, words = ask("-V")
+            found = agent.find(self.agent_told)
+            told = {"program": command[-1], "version": words if code == 0 else "", "trouble": words if code else ""}
+            named = {}
+            for name, target in targets.items() if code == 0 else ():
+                match = re.search(r"^identityagent (.+)$", ask("-G", *target.arguments())[1], re.MULTILINE)
+                if match and match[1].strip() != agent.VARIABLE:
+                    named[name] = match[1].strip()
+            return {
+                **told,
+                "where": found.where,
+                "agent": found.path,
+                "keys": agent.keys(command[0], found),
+                "named": named,
+            }
+
+        command = program(self.config.ssh)
+        return await asyncio.to_thread(look)
+
     async def _begin(self, target: Target, name: str, found: agent.Agent) -> Session:
         environment = {key: value for key, value in os.environ.items() if key != agent.VARIABLE}
         if found.path:

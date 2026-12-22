@@ -9,6 +9,12 @@ import time
 
 
 def main() -> int:
+    if sys.argv[1:] == ["-V"]:
+        sys.stderr.write("OpenSSH_9.6p1, for tests\n")
+        return 0
+    asked = sys.argv[1] == "-G"  # what ~/.ssh/config says about a server
+    if asked:
+        del sys.argv[1]
     with open(os.environ["FAKE_SSH"], encoding="utf-8") as stream:
         plan = json.load(stream)
     arguments, options, user, port = sys.argv[1:], {}, "", ""
@@ -22,6 +28,10 @@ def main() -> int:
             port = value
         else:
             sys.exit(f"an argument nobody expected: {flag}")
+    if asked:
+        identity = plan.get(arguments[1], {}).get("identity", "SSH_AUTH_SOCK")
+        print(f"host {arguments[1]}\nidentityagent {identity}\nport 22")
+        return 0
     _, host, command = arguments
     call = {"host": host, "user": user, "port": port, "options": options, "command": command, "pid": os.getpid()}
     call["agent"] = os.environ.get("SSH_AUTH_SOCK", "")

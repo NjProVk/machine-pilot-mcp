@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 VARIABLE = "SSH_AUTH_SOCK"
 
@@ -53,6 +54,20 @@ def ask_system() -> str:
         return done.stdout.strip()
     found = re.search(rf"^{VARIABLE}=(.+)$", done.stdout, re.MULTILINE)
     return found.group(1).strip("\"'") if found else ""
+
+
+def keys(ssh: str, found: Agent) -> int | None:
+    """How many keys the agent holds; None when no agent answers. Asked through the ssh-add that belongs to this ssh."""
+    beside = Path(ssh).with_name("ssh-add" + Path(ssh).suffix)
+    command = str(beside) if beside.exists() else "ssh-add"
+    environment = {**os.environ, **({VARIABLE: found.path} if found.path else {})}
+    try:
+        done = subprocess.run(
+            [command, "-l"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False, env=environment
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: len(done.stdout.splitlines()), 1: 0}.get(done.returncode)
 
 
 def find(told: str) -> Agent:

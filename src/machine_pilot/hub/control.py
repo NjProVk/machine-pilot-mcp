@@ -8,14 +8,17 @@ JSON-RPC as with machines (docs/PROTOCOL.md, "Messages"). A request can be repea
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hmac
 import json
 import logging
 import os
 import secrets
+import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import machine_pilot_device as device
@@ -31,6 +34,7 @@ from .links import LinkLost, NotConnected, Progress, Stream
 from .output import BUDGET
 from .pairing import WINDOW_SECONDS, NoRequest
 from .service import Hub, PortError
+from .ssh import Target
 from .store import Machine
 
 REFUSED = 3001
@@ -118,6 +122,22 @@ class Params:
         return value
 
 
+def _image() -> str:
+    """The program that a firewall knows this process by. In a virtual environment of Windows sys.executable is only
+    what has started it."""
+    if sys.platform == "win32":
+        name = ctypes.create_unicode_buffer(32768)
+        ctypes.windll.kernel32.GetModuleFileNameW(None, name, len(name))
+        return name.value
+    return sys.executable
+
+
+def _readable_by_others(folder: Path) -> bool:
+    if sys.platform == "win32":
+        return False  # the home folder of a user is closed to others there
+    return bool(folder.stat().st_mode & 0o077 and folder.parent.stat().st_mode & 0o077)
+
+
 Method = Callable[[Client, Params], Awaitable[dict[str, Any]]]
 
 
@@ -157,6 +177,8 @@ class Control:
             "pair/answer": self._answer,
             "requests": self._requests,
             "journal": self._journal,
+            "examine": self._examine,
+            "machine/try": self._try,
             "config": self._config,
             "stop": self._stop,
         }
@@ -317,6 +339,24 @@ class Control:
             "window_until": hub.pairing.window_until if hub.pairing.window_open else 0,
             "clients": [{"name": one.name, "version": one.version, "pid": one.pid} for one in self.clients],
         }
+
+    async def _examine(self, client: Client, _: Params) -> dict[str, Any]:
+        """What only the hub can see, for `doctor`."""
+        servers = {row.name: Target.read(row.ssh) for row in self.hub.machines.rows if row.kind == "ssh"}
+        return {
+            "ssh": await self.hub.ssh.look(servers),
+            "image": _image(),
+            "readable_by_others": _readable_by_others(self.hub.folder),
+        }
+
+    async def _try(self, client: Client, params: Params) -> dict[str, Any]:
+        """Reach a machine now, or say why that does not work."""
+        began, problem = time.monotonic(), ""
+        try:
+            await self.hub.machines.reach(self._one(client, params), began, patient=False)
+        except NotConnected as exc:
+            problem = str(exc)
+        return {"problem": problem, "seconds": round(time.monotonic() - began, 2)}
 
     async def _introduce(self, client: Client, params: Params) -> dict[str, Any]:
         client.name = device.clean(params.text("name"), 60)

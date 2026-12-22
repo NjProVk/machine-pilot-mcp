@@ -58,14 +58,17 @@ would hide, is shown with its words.
 
 ```
 3 machines, 1 not connected
+[output 5d0c2e]
 web1 · Ubuntu 24.04.1 LTS · bash · maria · labels: web, prod
 laptop · Windows 11 · powershell · maria · not connected, last seen 2 hours ago
 db1 · Debian GNU/Linux 12 (bookworm) · bash · maria · labels: db · by ssh, when it is needed
+[end 5d0c2e]
 ```
 
+The list stands between the marks, since machines describe themselves in it: system, shell and user are their words.
+
 A server that is reached over ssh is connected when something is to be done there, and ten minutes after the last use
-the connection is closed. If the last attempt failed, the list says why. What the server or `ssh` said stands between
-marks.
+the connection is closed. If the last attempt failed, the list says why, and what the server or `ssh` said.
 
 ## machine_run
 
@@ -115,7 +118,7 @@ switch questions off (`-y`, `sudo -n`, `--noconfirm`).
 | `id="j12/web1"` | one machine of it |
 | `offset=N` | the output of one machine from byte N on |
 | `wait=N` | wait up to N seconds for the end first |
-| `action="stop"` | end the command and everything it started |
+| `action="stop"` | end the command and everything it started. A machine that is away is told as soon as it is back |
 
 Copies have numbers too. They can be waited for and stopped, as a whole.
 
@@ -131,6 +134,7 @@ The state of a command is the machine's. It stays right when the hub, the client
 | `something it started still runs` | the command has ended and left a process in the background, which `stop` ends |
 | `its output is on the machine, which is not connected` | how it ended is known here; ask again when the machine is back |
 | `the machine no longer has its output` | a machine keeps the outputs of its last 100 commands, for seven days |
+| `the machine did not give its output in time` | the others are not held up by it; ask for `j12/NAME` alone |
 
 ## machine_read
 
@@ -217,8 +221,11 @@ web2, web3 · copied 14 files, 61.2 KB · 0.9 s
 - A copy that takes longer than 50 seconds goes on under its number.
 - A file that cannot be read or written does not stop the others. The answer counts and names them. After ten files that
   a machine does not take it gets no more. A folder that cannot be listed ends the copy before anything was written.
-- A file that is replaced or rewritten while it is copied is copied once more. If it does not hold still then either, it
-  counts as not copied. One that only grows, like a log, is copied as far as it went.
+- What arrives is what the file held at one moment, never the beginning of one version with the end of the next: that is
+  checked by its content. A file that is changed while it is copied is copied once more, and if it does not hold still
+  then either, it counts as not copied. One that only grows, like a log, is copied as far as it went.
+- Each piece is read once and goes to all targets, at the pace of the slowest. A target that takes nothing for 20
+  seconds falls behind: the others go on, and it gets the rest afterwards, if it is back within five minutes.
 - Links and special files are left out. Scripts stay executable, and a folder that only its owner may enter stays one.
   Times are not kept.
 - At most 20,000 files and folders. For more, pack them into one file there and copy that.

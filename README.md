@@ -153,8 +153,9 @@ On the machine itself:
 | `machine-pilot-device status` | what it is paired with and what it allows |
 | `machine-pilot-device forget` | end the pairing from this side, and the commands that run |
 
-Only the owner of a machine can change these limits, not the computer that it is paired with. They hold at once, also
-when the program is running already. Each request is printed there and kept in a journal.
+Only the owner of a machine can change these limits, not the computer that it is paired with. They hold at once for all
+that is asked from then on, also when the program is running already. Each request is printed there and kept in a
+journal.
 
 ## Options of the server
 

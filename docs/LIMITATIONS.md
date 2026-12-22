@@ -2,7 +2,7 @@
 
 ## Tested
 
-The tests run the real programs against each other on 127.0.0.1, more than 750 of them: breaks at every point of a
+The tests run the real programs against each other on 127.0.0.1, more than 800 of them: breaks at every point of a
 start, garbled and hostile messages from both sides, a hub that is killed, two hubs on one server, a private `sshd`.
 Before the first release they were run on
 
@@ -47,6 +47,8 @@ And by hand, without any stand-in:
 - On a line that is very slow or keeps breaking, an answer can come too late: the tool says that the machine is there
   and did not answer. A command goes on all the same, under its number.
 - Of a long output the first 1 MiB and the last 2 MiB are kept. Write what you need in full into a file.
+- `--read-only` and `--max-timeout` on a machine hold for what is asked from then on. A command that runs already goes
+  on; `machine-pilot-device forget` ends it.
 - After a restart of a machine a command that ran is `lost`: nobody saw how it ended.
 - The clock of `stop_after` stands still while a laptop sleeps, on some systems.
 
@@ -57,10 +59,11 @@ And by hand, without any stand-in:
 - A name that is not UTF-8 is shown in a list and cannot be read, written or copied.
 - Where a file cannot be replaced in one step, its content is written over: when it has several names (hard links),
   another owner, stands on a mount of its own (a file in a Docker container), or lies in a folder where nothing can be
-  made. A power cut in just that moment can leave half of it.
+  made. A power cut in just that moment, or an end of the program by force, can leave half of it. If the disk fails, the
+  answer says so and names the place where the whole new content is.
 - Copies leave out links, sockets, devices and files whose name is not UTF-8, and do not keep times or owners.
-- A file that is rewritten in its place while it is copied, and is longer than before at each look, passes for one that
-  has grown: its copy is then a mixture of the two.
+- A copy has what the file held at one moment. Of a file that somebody rewrites slowly in its place that can be half of
+  the new version, as for every program that reads it just then.
 - A copy ends when the hub ends. What had been copied is there; start it again with `overwrite`.
 - Everything passes through the computer with the hub, so between two servers far away a copy is as slow as your own
   line.

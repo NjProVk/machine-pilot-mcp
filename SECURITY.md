@@ -21,7 +21,7 @@ The server does not decide which commands are good. That is done by:
   every command;
 - **`--only LABEL`**, which limits what one client can reach, such as test machines for a model that works alone;
 - **the owner of a paired machine**, with `--read-only` and `--max-timeout`. The hub cannot change these. They hold at
-  once, also for the program that is running already.
+  once for everything that is asked from then on, also when the program is running already.
 
 `--only` limits the tools of one MCP server. It is no wall against a model that also has a shell on this computer: that
 model can run `machine-pilot-mcp run` like you.

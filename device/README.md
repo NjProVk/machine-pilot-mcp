@@ -40,8 +40,8 @@ Both sides show six digits and ask. Say yes only if they are the same.
 | `--name NAME` | what this machine calls itself |
 | `--bluetooth ADDRESS` | pair over Bluetooth |
 
-The limits stay until you change them here. The other computer cannot. Changes hold at once, also when the program is
-running.
+The limits stay until you change them here. The other computer cannot. Changes hold at once for all that is asked from
+then on, also when the program is running.
 
 - The program calls the other computer and opens no port. The connection is TLS, and the certificate of the paired
   computer is pinned.

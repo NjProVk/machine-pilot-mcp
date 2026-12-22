@@ -26,8 +26,8 @@ Both sides may send requests, and each side numbers its own. Answers come in any
 may be left out when it would be empty. A receiver ignores the fields and the notifications it does not know, and
 answers a request it does not know with the error `-32601`.
 
-A line that is not such an object ends the connection. The machine then comes back by itself. `NaN`, `Infinity` and
-numbers that no double can hold are not JSON either.
+A line that is not such an object ends the connection. The machine then comes back by itself. `NaN`, `Infinity`, numbers
+that no double can hold and integers of more than 20 digits are not taken either.
 
 ## The connection
 
@@ -76,7 +76,8 @@ The hub keeps the SHA-256 of the secret, not the secret.
 
 A hub begins the id of everything it starts with its **mark**, 4 to 32 characters of `a-z` and `0-9`: `job-MARK-...` for
 a command, `write-MARK-...` and `copy-MARK-...` for a file. Two hubs may log in to one account of a server, and the mark
-is how [`clean`](#clean) tells what is whose. This hub takes the first eight digits of its fingerprint.
+is how [`clean`](#clean) tells what is whose. A hub that machines are paired with takes the first eight digits of its
+fingerprint: when the pairing ends, a machine knows by them which jobs end with it.
 
 A machine answers `1002` to any request but `ping` when its owner has ended the pairing there, and then closes the
 connection.
@@ -150,23 +151,23 @@ A part of a file, or of the list of what is in a folder.
 | `limit` | how many bytes at most, 65536 by default, 1 MiB at most. Of a folder: how many entries, 2000 at most |
 | `line` | instead of `offset`, the line to begin with, or the entry of a folder: 1 is the first one, -1 the last |
 | `digest` | `true` to get the `sha256` too |
+| `steady` | `true` to get what was there as a whole at one moment. The machine reads until two looks in a row have seen the same |
+| `after` | of a folder: what `next` said on the page before. A page by name misses nothing when files come and go meanwhile |
 
 The answer has the `path` in full, `modified` (Unix time) and `kind`.
 
 `mode` has the rights of a file or a folder as a number, except on Windows.
 
-With `"kind": "file"`: `size` in bytes, `offset` and `data`, the bytes from there in base64. `identity` is a text that
-another file at the same path would not have: whoever reads a file in many pieces notices by it, by `size` and by
-`modified` that it was replaced or rewritten meanwhile. An answer to `line` has the number of that `line` and how many
-`lines` there are; a program need not count the lines of a file over 64 MiB and then gives `null`. `sha256` is empty for
-such a file. To read a whole file, ask until an answer has fewer bytes than the limit: some files do not tell their
-size.
+With `"kind": "file"`: `size` in bytes, `offset` and `data`, the bytes from there in base64. An answer to `line` has the
+number of that `line` and how many `lines` there are; a program need not count the lines of a file over 64 MiB and then
+gives `null`. `sha256` is empty for such a file. `steady`, if it was asked for, is `false` when the file changed at
+every look. To read a whole file, ask until an answer has fewer bytes than the limit: some files do not tell their size.
 
 Lines are also found in a file that begins with the mark of UTF-16. The answer to `line` then has UTF-8 in `data`, and
 `offset` counts in that.
 
-With `"kind": "folder"`: `size` is the number of entries, `offset` the first one given, and `entries` a list of objects
-sorted by name:
+With `"kind": "folder"`: `size` is the number of entries, `offset` the first one given, `next` a text for the page that
+follows if there is one, and `entries` a list of objects sorted by name:
 
 | Field | Meaning |
 | --- | --- |
@@ -178,6 +179,12 @@ sorted by name:
 A link in a path is followed. A pipe or a device is not read. On Windows a path to another computer (`\\server\share`)
 is refused with `-32602`, here and in the requests that follow: only to look would already hand that computer the user's
 login.
+
+### `file/digest`
+
+The SHA-256 of the first `size` bytes of the file `path`. The answer has the `sha256` and the `size`, which is smaller
+when the file is shorter by now. Whoever has read a file in many pieces learns by it whether the file ever had all of
+them at one moment, or was replaced or rewritten in between.
 
 ### `file/write`
 
@@ -212,7 +219,8 @@ user's umask forbids; its owner can write into it in any case, as something is t
 ### `clean`
 
 Ends the jobs of one hub and removes them with their outputs, and the pieces of files that it did not finish. `hub` is
-its mark. The answer is `{"others": true}` when jobs of another hub are left.
+its mark. The answer is `{"others": true}` when something of another hub is left. Nothing that another hub begins
+meanwhile is touched.
 
 Over SSH, when there are no others, the copies of the program and the journal go too, and the folder if nothing is left
 in it. On a paired machine the journal stays, since it is the record of the owner. What the owner decided
@@ -236,7 +244,7 @@ in it. On a paired machine the journal stays, since it is the record of the owne
 
 Notifications, without an answer:
 
-- `revoked`: the user removed this machine. It ends all jobs, erases the pairing and stops.
+- `revoked`: the user removed this machine. It ends the jobs of this hub, erases the pairing and stops.
 - `replaced`: another connection said hello as this machine. The program that hears it stops, as two that come back in
   turns would push each other out without end.
 
@@ -386,7 +394,7 @@ Nothing that comes over UDP is trusted. The digits, the line and the code decide
 | 1006 | `NOT_PAIRING` | the hub's user is not adding machines now |
 | 2001 | `NOT_ALLOWED` | the owner of the machine does not permit this |
 | 2002 | `NO_SUCH_JOB` | the machine has no job with this id |
-| 2003 | `BUSY` | too many requests are waiting |
+| 2003 | `BUSY` | too many requests are waiting, or the program is ending: nothing was done, and the hub asks again |
 | 2004 | `NO_SUCH_FILE` | there is no such file or folder |
 | 2005 | `EXISTS` | there is something at that path already |
 | 2006 | `CHANGED` | the file is not the one that was read |
@@ -400,7 +408,7 @@ Nothing that comes over UDP is trusted. The digits, the line and the code decide
 | --- | --- |
 | the machine calls again after a break | after 1, 2, 4, 8 and then every 15 seconds |
 | silence after which a machine drops the connection | 75 seconds |
-| time after which the hub does | 60 seconds in which nothing came and nothing that waits to be sent could leave |
+| time after which the hub does | 60 seconds in which nothing came and nothing that waits to be sent could leave; up to two minutes more when much was sent just before |
 | time the hub gives an answer | 30 to 65 seconds by the kind of request, from when the request has left, and anew while bytes arrive. A late answer is dropped, and the connection stays |
 | requests a machine works on at the same time | 64 |
 | the hub waits for the first message | 30 seconds |

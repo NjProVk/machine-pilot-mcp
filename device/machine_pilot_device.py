@@ -26,6 +26,8 @@ How it is kept safe:
   * Every request is printed and written to ~/.machine-pilot/device/journal.log.
 
 The protocol is described in docs/PROTOCOL.md of https://github.com/NjProVk/machine-pilot-mcp
+
+MIT License. Copyright (c) 2026 NjProVk
 """
 
 from __future__ import annotations
@@ -3035,8 +3037,8 @@ def _describe(device: Device) -> str:
         where = "Bluetooth " + pairing.bluetooth if pairing.bluetooth else ", ".join(places)
         lines.append("Paired with %s (%s)." % (pairing.name, where))
     user = info["user"] or "this user"
-    allowed = "Commands run, and files are read and changed, as %s." % user
-    only_read = "Files are read as %s. Commands and changes are refused (--read-only)." % user
+    allowed = "A paired computer can run commands, and read and change files, as %s." % user
+    only_read = "A paired computer can only read files, as %s (--read-only)." % user
     lines.append(only_read if limits.read_only else allowed)
     if limits.max_timeout:
         lines.append("A command may run for at most %d s (--max-timeout)." % limits.max_timeout)

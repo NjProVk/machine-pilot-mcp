@@ -8,7 +8,7 @@ from machine_pilot import render
 
 
 def part(name, state="ended", reason="exit", exit_code=0, output=0, **more):
-    fields = {"error": "", "size": 6, "seconds": 0.42, "left_running": False, "connected": True}
+    fields = {"error": "", "size": 6, "seconds": 0.42, "left_running": False, "connected": True, "starting": False}
     return {"name": name, "state": state, "reason": reason, "exit_code": exit_code, "output": output, **fields, **more}
 
 
@@ -108,6 +108,7 @@ NOTHING = {"reason": "", "exit_code": None, "output": None}
         ({**NOTHING, "state": "skipped", "error": "not started: a1 failed"}, "not started: a1 failed"),
         ({**NOTHING, "state": "waiting"}, "not started yet"),
         ({**NOTHING, "state": "unknown", "connected": False}, "whether it started is not known"),
+        ({**NOTHING, "state": "unknown", "starting": True}, "starting, and the machine has not answered yet"),
         ({**NOTHING, "state": "running", "connected": False}, "not connected now"),
         ({"left_running": True}, "something it started still runs"),
     ],

@@ -1,1 +1,244 @@
-# machine-pilot-mcp
+# machine-pilot — your other computers for an AI model (MCP)
+
+An MCP server through which an AI model works on your servers, PCs, laptops and phones: it runs commands, follows
+long jobs, and reads, changes and copies files, on one machine or on a whole group at once.
+
+**What you give away.** On every machine you add, the model can do what you can do there yourself. That is as much as
+an SSH key gives. So let your MCP client ask you before commands run, and read [Security](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md) before you add a
+machine that matters.
+
+- **Servers need no installation.** Whatever you reach with `ssh` is added with one command.
+- **PCs, laptops and phones** run one small program without dependencies. It calls your computer and opens no port. Two
+  people, or one at both screens, compare six digits and say yes on both sides.
+- **A broken connection neither loses a command nor runs it twice.** Commands belong to the machine: they go on, and
+  their output waits there.
+- **One list of machines** for all your MCP clients and for the terminal.
+- No cloud, no account, no telemetry. Connections go to your machines and nowhere else.
+
+```
+MCP client ──► machine-pilot-mcp ──┐                 ┌── ssh ──► server (nothing is installed)
+MCP client ──► machine-pilot-mcp ──┼──► the hub, ────┤
+terminal   ──► machine-pilot-mcp ──┘    one per user └── TLS ◄── machine-pilot-device on a PC, laptop or phone
+                                                                 (it calls the hub, and opens no port)
+```
+
+## What it looks like
+
+> Which of the web servers still run the old version?
+
+```
+machine_run(command="myapp --version", on=["label:web"])
+
+j12 on 3 machines
+
+web1, web3 · exit 0 · 0.2 s
+[output 4f4f24]
+myapp 2.4.1
+[end 4f4f24]
+
+web2 · exit 0 · 0.2 s
+[output 4f4f24]
+myapp 2.5.0
+[end 4f4f24]
+```
+
+Equal answers are given once, and of a long output the beginning and the end are shown with a note on how to read the
+rest. What stands between the two marks came from a machine. The number in them is new in every answer, so a machine
+cannot make its own text look like another machine or like this server.
+
+## Quick start
+
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/). It brings the right Python along.
+
+### 1. Connect your MCP client
+
+**Claude Code**
+
+```
+claude mcp add --scope user machine-pilot -- uvx machine-pilot-mcp
+```
+
+**Codex CLI**
+
+```
+codex mcp add machine-pilot -- uvx machine-pilot-mcp
+```
+
+**Claude Desktop, Cursor and others** with an `mcpServers` section in a JSON file. In VS Code the same entry goes into
+`mcp.json` under `servers`:
+
+```json
+{
+  "mcpServers": {
+    "machine-pilot": {
+      "command": "uvx",
+      "args": ["machine-pilot-mcp"]
+    }
+  }
+}
+```
+
+If the client does not find `uvx`, write its full path there: `which uvx` tells it, or `where uvx` on Windows.
+
+### 2. Add machines
+
+**A server that you reach with `ssh`:**
+
+```
+uvx machine-pilot-mcp add maria@web1.example.com --label web
+```
+
+Your own keys, `~/.ssh/config`, jump hosts and known hosts are used. You must be able to log in without typing a password,
+and the server needs Python 3.8 or newer, which most have.
+
+**A PC or a laptop on your network:**
+
+```
+uvx machine-pilot-mcp pair
+```
+
+This shows what to run on the other machine: `uvx machine-pilot-device`, or one file with the Python that is there
+already. Both sides then show six digits and ask. For a phone, a machine on another network, or one without a screen, see
+[the other ways](#other-machines).
+
+You can also just ask the model to add a machine. It cannot do that alone: you are asked in the client, or in a terminal
+with `machine-pilot-mcp approve`.
+
+### 3. Ask
+
+- “Which of my servers have less than 10 % of disk left?”
+- “Copy the nginx configuration of web1 to the other web servers, test it there, and reload them one by one.”
+- “Run the tests on the Windows laptop too and tell me what differs.”
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `machine_list` | the machines: name, system, shell, user, labels, and whether each is connected |
+| `machine_run` | runs a command on machines, at once or `one_by_one` up to the first failure. After `wait` seconds (50) it answers with a number, and the command goes on |
+| `machine_job` | reads the output of a command, waits for its end, or stops it with everything it started |
+| `machine_read` | reads lines of a text file, or lists a folder, on several machines at once |
+| `machine_write` | writes a file, or changes places in it that must be there exactly once |
+| `machine_copy` | copies a file or a folder from one machine to others |
+| `machine_label` | names groups: `label:web`, `label:web+prod` |
+| `machine_add` | asks you to add a machine, also one whose code the model sees on a screenshot |
+
+Machines are named by their name, by a label, or with `all`. A command starts only when all the machines it is for can
+be reached, so a group is not left half done because one of them is off.
+
+All eight take about 1,400 tokens of each request. [docs/TOOLS.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/TOOLS.md) describes them in full.
+
+## Other machines
+
+| Machine | How it is added |
+| --- | --- |
+| Server with SSH | `machine-pilot-mcp add user@host`. Nothing is installed; one folder, `~/.machine-pilot`, appears there |
+| PC or laptop with [uv](https://docs.astral.sh/uv/) or pipx | `uvx machine-pilot-device` or `pipx run machine-pilot-device` |
+| Linux or macOS with Python | `curl -fsSLO https://github.com/NjProVk/machine-pilot-mcp/releases/latest/download/machine_pilot_device.py && python3 machine_pilot_device.py` |
+| Windows without Python | install uv in PowerShell with `irm https://astral.sh/uv/install.ps1 \| iex`, open a new window, then `uvx machine-pilot-device` |
+| Android in [Termux](https://termux.dev) | `pkg install python`, then as on Linux |
+| iPhone or iPad in [iSH](https://ish.app) | `apk add python3 curl`, then as on Linux with `--hub ADDRESS`. It works while iSH is on the screen |
+| Another network, a VPN, no terminal | `machine-pilot-mcp pair --line` prints a line that is good for one machine and ten minutes: `machine-pilot-device pair mp1:...` |
+| You sit at the other machine | `machine-pilot-device code` shows a code there. Type it here, `machine-pilot-mcp pair --code MP-...`, or give the model a screenshot of it |
+| No network at all | Bluetooth between Windows and Linux computers, after `machine-pilot-mcp config bluetooth on`. It is off by default |
+
+On the machine itself:
+
+| Command | |
+| --- | --- |
+| `machine-pilot-device autostart on` | start with the machine from now on: systemd, launchd, Task Scheduler or Termux:Boot |
+| `machine-pilot-device --read-only` | from now on files are only read: no commands, no changes. `--full-access` takes that back |
+| `machine-pilot-device --max-timeout 600` | no command may run longer than ten minutes |
+| `machine-pilot-device status` | what it is paired with and what it allows |
+| `machine-pilot-device forget` | end the pairing from this side |
+
+Only the owner of a machine can change these limits, not the computer that it is paired with. Each request is printed there
+and kept in a journal.
+
+## Options of the server
+
+Written after `machine-pilot-mcp` in the configuration of the client:
+
+- `--only LABEL`: this client sees the machines with that label and no others, and cannot add or label any.
+- `--local-files FOLDER`: `machine_copy` may then copy between machines and this one folder of the computer you sit at,
+  which it calls `local`. Without the option no file of this computer is touched.
+
+## In a terminal
+
+`uvx machine-pilot-mcp` followed by:
+
+| Command | |
+| --- | --- |
+| `add`, `pair`, `approve` | add machines |
+| `list`, `rename`, `label`, `remove` | the list. `remove --clean` also removes what was left on the machine |
+| `run web1,web2 uptime` | run a command yourself; with one machine you see the output as it comes |
+| `log` | what was done on the machines, and by which program |
+| `doctor` | checks the port, the firewall, ssh and its keys, and every machine, and says what to do |
+| `config`, `status`, `stop` | settings, state, and the end of the background process |
+
+Settings: `port` (47900), `listen` (one address of this computer instead of all), `name` (what it calls itself), `ssh`
+(another ssh program), `bluetooth` and `bluetooth_channel`.
+
+## When something does not connect
+
+`machine-pilot-mcp doctor` finds most reasons. The usual ones:
+
+- **Windows Firewall.** Windows asks once whether Python may be reached. After a no, or on a network that is marked as
+  public, machines do not get through. `doctor` prints the command that repairs it.
+- **Guest networks** often keep devices apart. Use a VPN such as Tailscale, with `pair --line`.
+- **Keys with a passphrase.** MCP clients start programs without the variables of your terminal, so the hub may not know
+  your ssh agent. Run any `machine-pilot-mcp` command once in a terminal: it tells the hub where the agent is.
+
+## When to take something else
+
+- **One server, now and then:** a client with a shell can run `ssh` itself.
+- **Hundreds of servers in a described state:** Ansible and the like. This is for asking and doing, not for keeping.
+- **The screen and mouse of another computer:** a remote desktop. For the computer you sit at there is
+  [desktop-pilot-mcp](https://github.com/NjProVk/desktop-pilot-mcp).
+- **Programs that ask questions**, such as `sudo` with a password or `vim`: nothing can be typed into a command here.
+- **Machines in different networks without SSH or a VPN:** there is no relay server.
+
+## How it works
+
+The first program that needs it starts the **hub**, a background process of your user that ends ten minutes after the last
+one has gone. It alone keeps the list and the connections; MCP servers and terminals talk to it on 127.0.0.1 with a key
+that only your user can read.
+
+A **server** gets the device program through the ssh connection itself and runs it with its own Python. A **paired
+machine** calls the hub over TLS and has pinned its certificate; port 47900 is open only while machines are paired this way
+or being added. If only servers are in the list, no port is ever opened. Both speak the same small protocol, described in
+[docs/PROTOCOL.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/PROTOCOL.md) well enough to write another implementation.
+
+Every command becomes a **job** under a number that the hub has written down before. The machine starts a number once and
+keeps the output in files, so whoever lost the connection asks again and reads on.
+
+## Documents
+
+- [Tools](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/TOOLS.md): arguments, answers and limits of each tool
+- [Security](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md): who can do what, what is kept where, how to report a problem
+- [Limitations](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/LIMITATIONS.md): what was tested and how, and what does not work
+- [Protocol](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/PROTOCOL.md) between the hub and a machine
+- [Changelog](https://github.com/NjProVk/machine-pilot-mcp/blob/main/CHANGELOG.md)
+
+## Development
+
+```
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+```
+
+The tests use the real programs on 127.0.0.1 and folders of their own: no test reaches your network, your list of machines
+or your settings. With `sshd` installed (Linux) they also run a private one.
+
+```
+device/machine_pilot_device.py   the program on the machines: one file, Python 3.8 or newer, no dependencies
+src/machine_pilot/
+  server.py                      the MCP server and its tools
+  render.py                      answers as text
+  cli.py, doctor.py, guide.py    the terminal
+  client.py                      finds the hub, starts it, comes back to it
+  hub/                           machines, pairing, ssh, commands, files, copies
+```
+
+MIT license.

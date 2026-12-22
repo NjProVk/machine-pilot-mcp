@@ -53,6 +53,8 @@ def outcome(part: dict[str, Any], seconds: float | None = None) -> str:
         return str(part["error"])  # the hub's own words
     if state == "waiting":
         return "not started yet"
+    if state == "unknown" and part["starting"]:
+        return "starting, and the machine has not answered yet"
     if state == "unknown":
         return "the connection broke at the start: whether it started is not known yet"
     if state == "running":

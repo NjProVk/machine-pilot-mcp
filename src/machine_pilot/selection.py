@@ -81,24 +81,26 @@ def _listed(words: Iterable[str]) -> str:
 def select(machines: Sequence[Machine], on: Sequence[str]) -> list[Machine]:
     """The machines that a call names: by name or id, by "label:web" or "label:web+prod" (both), or "all".
 
-    They add up, in the order of the list. One name that fits nothing is an error for the whole call: running
-    a command on half of the machines somebody meant is worse than on none.
+    They add up, in the order in which they are named: whoever goes one by one says who is first. One name that fits
+    nothing is an error for the whole call: running a command on half of the machines somebody meant is worse than on
+    none.
     """
     if not machines:
         how = "with the tool machine_add, or with `machine-pilot-mcp pair` in a terminal"
         raise SelectionError(f"there are no machines yet. One is added {how}")
-    chosen: set[str] = set()
+    chosen: dict[str, Machine] = {}
     unknown: list[str] = []
     wanted = [item.strip() for item in on if item.strip()]
     for item in wanted:
         if item.casefold() == "all":
-            found = [machine.id for machine in machines]
+            found = list(machines)
         elif item.casefold().startswith("label:"):
             labels = {label.strip().casefold() for label in item[len("label:") :].split("+")}
-            found = [machine.id for machine in machines if labels <= set(machine.labels)]
+            found = [machine for machine in machines if labels <= set(machine.labels)]
         else:
-            found = [machine.id for machine in machines if item.casefold() in (machine.id, machine.name.casefold())]
-        chosen.update(found)
+            found = [machine for machine in machines if item.casefold() in (machine.id, machine.name.casefold())]
+        for machine in found:
+            chosen.setdefault(machine.id, machine)
         if not found:
             unknown.append(item)
     if unknown or not wanted:
@@ -109,4 +111,4 @@ def select(machines: Sequence[Machine], on: Sequence[str]) -> list[Machine]:
             f"{problem}. Machines: {names}. Labels: {labels_known}. "
             'Name machines, "label:NAME", "label:ONE+TWO" for both labels, or "all"'
         )
-    return [machine for machine in machines if machine.id in chosen]
+    return list(chosen.values())

@@ -10,6 +10,7 @@ import pytest
 from bench import paired, until
 from helpers import eventually, python
 
+from machine_pilot import render
 from machine_pilot.hub import calls, output
 from machine_pilot.hub.service import Hub
 from machine_pilot.selection import SelectionError
@@ -102,6 +103,21 @@ async def test_a_machine_whose_owner_refuses_commands_is_named(hub, programs):
     await until(lambda: hub.machines.links)
     with pytest.raises(calls.CallError, match=r"safe.*--read-only"):
         await hub.calls.run("echo hi", ["safe"], wait=5)
+
+
+async def test_a_machine_that_is_slow_to_start_is_not_a_broken_connection(hub, programs, monkeypatch):
+    program, _ = await paired(hub, programs, "web1")
+    start = program.device.machine.jobs.start
+
+    def slowly(*arguments, **more):
+        device.time.sleep(1.5)
+        return start(*arguments, **more)
+
+    monkeypatch.setattr(program.device.machine.jobs, "start", slowly)
+    result = await hub.calls.run("echo hi", ["web1"], wait=0.5)
+    assert result["parts"][0]["starting"] and "starting" in render.call(result)
+    result = await hub.calls.read("j1", wait=30)
+    assert states(result)["web1"] == ("ended", "exit", 0) and not result["parts"][0]["starting"]
 
 
 async def test_a_wrong_name_starts_nothing(hub, programs):

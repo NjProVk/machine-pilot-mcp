@@ -1,10 +1,11 @@
 [project]
 name = "machine-pilot-device"
 version = "0.1.0"
-description = "The program that lets machine-pilot-mcp on another computer run commands on this machine. One file, no dependencies."
+description = "The program that lets machine-pilot-mcp on another computer work on this machine. One file, no dependencies."
 readme = "README.md"
 requires-python = ">=3.8"
 license = "MIT"
+license-files = ["LICENSE"]
 keywords = ["mcp", "remote", "agent"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -14,9 +15,22 @@ classifiers = [
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: System :: Systems Administration",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/NjProVk/machine-pilot-mcp"
+Changelog = "https://github.com/NjProVk/machine-pilot-mcp/blob/main/CHANGELOG.md"
+Security = "https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md"
 
 [project.scripts]
 machine-pilot-device = "machine_pilot_device:main"
@@ -29,4 +43,4 @@ build-backend = "hatchling.build"
 only-include = ["machine_pilot_device.py"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["machine_pilot_device.py", "README.md"]
+only-include = ["machine_pilot_device.py", "README.md", "LICENSE"]

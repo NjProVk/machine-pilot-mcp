@@ -1,1 +1,50 @@
 # machine-pilot-device
+
+The program that lets [machine-pilot-mcp](https://github.com/NjProVk/machine-pilot-mcp) on another computer work on this
+machine. One file, no dependencies, Python 3.8 or newer: Windows, macOS, Linux, Android in Termux, iPhone and iPad in iSH.
+
+**Pairing gives the other computer what an SSH key gives:** it can run commands here and read and change files, as the user
+who started this program. Pair only with a computer that you trust.
+
+On the other computer run `uvx machine-pilot-mcp pair`. Then, here:
+
+```
+uvx machine-pilot-device
+```
+
+or, with the Python that is there:
+
+```
+curl -fsSLO https://github.com/NjProVk/machine-pilot-mcp/releases/latest/download/machine_pilot_device.py
+python3 machine_pilot_device.py
+```
+
+Both sides show six digits and ask. Say yes only if they are the same.
+
+| Command | |
+| --- | --- |
+| `machine-pilot-device` | connect, or pair first when this machine is not paired yet |
+| `machine-pilot-device pair mp1:...` | pair with a line from the other computer: over a VPN, or without a terminal |
+| `machine-pilot-device code` | show a code to pair by |
+| `machine-pilot-device autostart on` | start with this machine from now on. `off` and `status` do what they say |
+| `machine-pilot-device status` | what this machine is paired with and what it allows |
+| `machine-pilot-device forget` | end the pairing |
+
+| Option | |
+| --- | --- |
+| `--read-only` | refuse commands and changes: files are only read, keys and passwords included |
+| `--full-access` | take that back |
+| `--max-timeout SECONDS` | the longest that a command may run |
+| `--hub HOST[:PORT]` | where the other computer is, when it is not found by itself |
+| `--name NAME` | what this machine calls itself |
+| `--bluetooth ADDRESS` | pair over Bluetooth |
+
+The limits stay until you change them here. The other computer cannot.
+
+- The program calls the other computer and opens no port. The connection is TLS, and the certificate of the paired computer is
+  pinned.
+- Each request is printed and kept in `~/.machine-pilot/device/journal.log`.
+- Commands that run go on when the connection breaks or this program ends.
+
+How it is kept safe, and how to report a problem: [SECURITY.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md).
+MIT license.

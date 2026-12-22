@@ -1,0 +1,124 @@
+# A tag such as v0.1.0 starts this: all tests, one build, proof of where it comes from, PyPI, and the release on GitHub.
+#
+# Before the first one, at pypi.org: a trusted publisher for each of the two projects, machine-pilot-device and
+# machine-pilot-mcp, with the owner NjProVk, the repository machine-pilot-mcp, the workflow release.yml and the
+# environment pypi. In the settings of this repository: the environment pypi, with a person who has to agree. No token
+# is kept anywhere.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+
+  build:
+    name: Build
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # GitHub signs that these files came from this workflow and this commit.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: The tag, the versions and the changelog agree
+        run: |
+          mkdir -p out/device out/server out/file
+          python3 scripts/release.py "$GITHUB_REF_NAME" > out/notes.md
+      - name: The packages and the file
+        run: |
+          uv build --package machine-pilot-device --out-dir out/device
+          uv build --package machine-pilot-mcp --out-dir out/server
+          rm -f out/device/.gitignore out/server/.gitignore
+          cp device/machine_pilot_device.py out/file/
+      - name: They install and start
+        run: |
+          uv venv --python 3.11 "$RUNNER_TEMP/env"
+          uv pip install --python "$RUNNER_TEMP/env" out/device/*.whl out/server/*.whl
+          "$RUNNER_TEMP/env/bin/machine-pilot-mcp" --version
+          "$RUNNER_TEMP/env/bin/machine-pilot-device" --version
+          python3 out/file/machine_pilot_device.py --version
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            out/device/*
+            out/server/*
+            out/file/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+  pypi-device:
+    # First: the server asks for the device package of its own version.
+    name: PyPI, machine-pilot-device
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: out/device
+
+  pypi-server:
+    name: PyPI, machine-pilot-mcp
+    needs: pypi-device
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: out/server
+
+  github:
+    # The device program under a name that never changes: people fetch it from releases/latest/download.
+    name: Release on GitHub
+    needs: pypi-server
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" out/file/machine_pilot_device.py --repo "$GITHUB_REPOSITORY" --verify-tag
+          --title "machine-pilot-mcp ${GITHUB_REF_NAME#v}" --notes-file out/notes.md

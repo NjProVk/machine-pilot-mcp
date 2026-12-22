@@ -26,10 +26,10 @@ def test_a_machine_is_meant_by_its_name_or_id_in_any_case():
     assert names("пк") == ["ПК"]
 
 
-def test_labels_and_names_add_up_and_nobody_comes_twice():
+def test_labels_and_names_add_up_in_their_order_and_nobody_comes_twice():
     assert names("label:web") == ["web1", "web2"]
     assert names("label:web+prod") == ["web1"] == names("label: Web + PROD")
-    assert names("db1", "label:web", "web1") == ["web1", "web2", "db1"]
+    assert names("db1", "label:web", "web1") == ["db1", "web1", "web2"]  # who goes one by one says who is first
     assert names("all") == ["web1", "web2", "db1", "ПК"]
 
 

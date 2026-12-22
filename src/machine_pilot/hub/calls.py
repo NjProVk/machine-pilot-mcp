@@ -581,7 +581,11 @@ class Calls:
             "bytes": call.bytes,
             "left_out": call.left_out,
             "parts": [
-                dict(asdict(part), connected=part.machine == copies.LOCAL or self.machines.online(part.machine))
+                {
+                    **asdict(part),
+                    "connected": part.machine == copies.LOCAL or self.machines.online(part.machine),
+                    "starting": part.job in self._starting,  # asked for, and not answered yet
+                }
                 for part in parts
             ],
         }

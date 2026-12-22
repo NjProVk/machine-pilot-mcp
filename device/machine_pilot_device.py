@@ -678,6 +678,7 @@ class JobStore:
             elif child.poll() is not None or time.monotonic() > deadline:
                 if _is_first(folder / "begun"):  # else it has come up just now, and tells the rest itself
                     _write_end(folder, "failed", None, "the supervising process did not start (code %s)" % child.poll())
+                    _give_room(folder)
                 break
             time.sleep(0.01)
         return dict(self.status(job_id), new=True)
@@ -829,12 +830,19 @@ def _take_room(folder: Path) -> None:
         (folder / ("spare." + name)).write_bytes(bytes(size))
 
 
+def _give_room(folder: Path) -> None:
+    for name in SPARE:
+        _unlink(folder / ("spare." + name))
+
+
 def _put_down(folder: Path, name: str, what: Dict[str, Any]) -> None:
     """Write one of the files of a job, on a full disk into the room that was taken for it."""
     text, spare = json.dumps(what), folder / ("spare." + name)
     try:
         write_private(folder / name, text)
     except OSError:
+        if not spare.exists():
+            raise
         with open(str(spare), "r+b") as stream:
             stream.write(text.encode("utf-8"))
             stream.truncate()
@@ -1096,8 +1104,7 @@ def supervise(folder: Path) -> int:
             _write_end(folder, "failed", None, traceback.format_exc().strip().splitlines()[-1])
         return 1
     finally:
-        for name in SPARE:
-            _unlink(folder / ("spare." + name))
+        _give_room(folder)
     return 0
 
 

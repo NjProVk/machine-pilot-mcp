@@ -344,6 +344,7 @@ class Target:
     refused: int = 0
     over: str = ""  # why nothing more is sent to it
     behind: bool = False  # the others go on without it
+    ready: bool = False  # it has all the folders, as far as it took them
     settled: set[Way] = field(default_factory=set)  # files that it has got, or that it will not get
     coming: dict[str, Coming] = field(default_factory=dict)  # by the id of the write
 
@@ -352,8 +353,9 @@ class Target:
         try:
             await self.side.ask(method, path=join(self.base, way), **params)
         except (NotConnected, CopyError) as exc:
-            self.over = str(exc)
-            self.troubles += [exc.words] if exc.words else []
+            if not self.over:
+                self.over = str(exc)
+                self.troubles += [exc.words] if exc.words else []
             return False
         return True
 
@@ -363,8 +365,9 @@ class Target:
         except RpcError as exc:
             return self._refuse(way, exc)
 
-    async def write(self, way: Way, piece: dict[str, Any], size: int) -> bool:
-        """Give it a piece of a file, of which it then has so much."""
+    async def write(self, way: Way, piece: dict[str, Any], size: int, again: bool = False) -> bool:
+        """Give it a piece of a file, of which it then has so much. again: it may not have those before any more, and
+        then the whole of it is sent anew."""
         identifier = piece["id"]
         coming = self.coming.setdefault(identifier, Coming(way))
         coming.end = (piece, size) if "last" in piece else None
@@ -373,8 +376,9 @@ class Target:
                 self._arrived(identifier, size)
                 return True
         except RpcError as exc:
-            self._refuse(way, exc)
-            self.settled.add(way)
+            if not again or exc.code != device.INVALID_PARAMS:
+                self._refuse(way, exc)
+                self.settled.add(way)
         self._forget(identifier)
         return False
 
@@ -401,16 +405,10 @@ class Target:
         return False
 
     async def finish(self) -> None:
-        """Of these files it has all, and nobody waited until it had looked whether they are whole. Asked for the end
-        once more, it says what came of them. Those that it does not have after all are sent anew."""
-
-        async def ask(identifier: str, way: Way, piece: dict[str, Any], size: int) -> None:
-            with contextlib.suppress(RpcError):
-                if await self._ask(way, "file/write", piece):
-                    self._arrived(identifier, size)
-
-        ended = [ask(one, coming.way, *coming.end) for one, coming in self.coming.items() if coming.end is not None]
-        await asyncio.gather(*ended)
+        """Of some files it has got the end, and nobody waited until it had looked whether they are whole. Given that
+        piece once more, it says what came of them."""
+        ended = [(one.way, *one.end) for one in self.coming.values() if one.end is not None]
+        await asyncio.gather(*(self.write(*what, again=True) for what in ended))
 
     async def take_back(self, identifiers: Iterable[str]) -> None:
         """The pieces of files that will not be finished. A machine that is away removes them by itself in a day."""
@@ -479,16 +477,15 @@ class Transfer:
 
     async def _make_folders(self) -> None:
         """All of them first, each after the one it lies in: a private folder is private before something is in it."""
-        if self.plan.single:
-            return
-        ways = [(), *sorted(self.plan.folders, key=len)]
+        targets = [target for target in self.targets if not target.ready]
+        ways = [(), *sorted(self.plan.folders, key=len)] if targets and not self.plan.single else []
         while ways:
             some = [way for way in ways[:AT_ONCE] if len(way) == len(ways[0])]
             del ways[: len(some)]
-            await asyncio.gather(*(self._make(way) for way in some))
-
-    async def _make(self, way: Way) -> None:
-        await self._all(self.targets, partial(Target.make, way=way, mode=self.plan.modes.get(way)))
+            making = [partial(Target.make, way=way, mode=self.plan.modes.get(way)) for way in some]
+            await asyncio.gather(*(self._all(targets, make) for make in making))
+        for target in targets:
+            target.ready = not target.behind
 
     async def _copy(self, way: Way) -> None:
         """One file. If it was changed by the time it had been read, it is copied once more."""

@@ -47,6 +47,9 @@ And by hand, without any stand-in:
 - On a line that is very slow or keeps breaking, an answer can come too late: the tool says that the machine is there
   and did not answer. A command goes on all the same, under its number.
 - Of a long output the first 1 MiB and the last 2 MiB are kept. Write what you need in full into a file.
+- **On a full disk no command starts.** It needs about 100 KB in the home folder of the machine, for its output and the
+  note how it ended. The answer then says that no space is left: make some by hand, over `ssh`. A command that fills the
+  disk itself still tells its exit code and its last words.
 - `--read-only` and `--max-timeout` on a machine hold for what is asked from then on. A command that runs already goes
   on; `machine-pilot-device forget` ends it.
 - After a restart of a machine a command that ran is `lost`: nobody saw how it ended.

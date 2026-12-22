@@ -409,6 +409,7 @@ def test_a_start_that_was_given_up_does_not_happen_later(tmp_path, jobs, monkeyp
     trace = tmp_path / "trace"
     told = jobs.start("job-00000001", python("open(%r, 'w').close()" % str(trace)))
     assert (told["state"], told["reason"]) == ("ended", "failed")
+    assert not list((tmp_path / "jobs" / "job-00000001").glob("spare*"))
     jobs._children[0].wait(30)
     time.sleep(0.5)
     assert not trace.exists() and jobs.status("job-00000001")["reason"] == "failed"

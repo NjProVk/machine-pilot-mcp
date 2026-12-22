@@ -560,6 +560,50 @@ async def test_only_files_that_came_are_counted(monkeypatch, trouble):
     assert not any(target.coming for target in targets)
 
 
+@pytest.mark.parametrize("became", ["there", "gone", "no room"])
+async def test_the_end_of_a_file_that_was_not_waited_for(monkeypatch, became):
+    """What came of it is asked for when it is the turn of that machine again. The file is sent anew only if its pieces
+    are not there any more, and the folders are not made a second time."""
+    monkeypatch.setattr(copies, "LAG", 0.2)
+    monkeypatch.setattr(copies, "PIECE", 10)
+    content, asked = b"1" * 25, []
+
+    async def source(method, patience=0.0, **params):
+        if method == "file/digest":
+            return {"size": 25, "sha256": hashlib.sha256(content).hexdigest()}
+        begin = params["offset"]
+        data = base64.b64encode(content[begin : begin + params["limit"]]).decode()
+        return {"kind": "file", "size": 25, "data": data, "offset": begin, "steady": True}
+
+    async def quick(method, patience=0.0, **params):
+        return {}
+
+    async def slow(method, patience=0.0, **params):
+        asked.append((method, params.get("offset")))
+        if params.get("last") and asked.count((method, 20)) == 1:
+            await asyncio.sleep(3600)
+        if params.get("last") and asked.count((method, 20)) == 2 and became != "there":
+            gap = became == "gone"
+            raise device.RpcError(device.INVALID_PARAMS if gap else device.FILE_FAILED, "a gap" if gap else "no room")
+        return {}
+
+    ways = [("sub", "film")]
+    plan = copies.Plan("/a", files=ways, folders=[("sub",)], sizes={ways[0]: 25}, modes={(): None}, size=25)
+    targets = [
+        copies.Target(copies.Side(name, name, "Linux", ask), "/b", SimpleNamespace(files=0, size=0))
+        for name, ask in (("web1", quick), ("web2", slow))
+    ]
+    await copies.Transfer(plan, copies.Side("web3", "web3", "Linux", source), targets, False, "aaaa").run()
+    first, second = ((target.tally.files, target.tally.size) for target in targets)
+    writes = [offset for method, offset in asked if method == "file/write"]
+    assert first == (1, 25) and [method for method, _ in asked].count("folder/make") == 2
+    if became == "no room":
+        assert second == (0, 0) and writes == [0, 10, 20, 20] and "no room" in targets[1].words
+    else:
+        assert second == (1, 25) and not targets[1].words
+        assert writes == [0, 10, 20, 20] + ([0, 10, 20] if became == "gone" else [])
+
+
 # This computer ------------------------------------------------------------------------------------------
 async def test_files_of_this_computer_need_a_folder_that_was_named(hub, web, tmp_path):
     folder = tmp_path / "shared"

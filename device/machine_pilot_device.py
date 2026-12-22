@@ -8,15 +8,15 @@
                                           a screenshot of it
     machine-pilot-device autostart on     start this program by itself from now on
     machine-pilot-device status           what this machine is paired with and what it allows
-    machine-pilot-device forget           erase the pairing
+    machine-pilot-device forget           end the pairing, and the commands that run
 
 Started from the file it is `python3 machine_pilot_device.py ...`. It needs Python 3.8 or newer and
 nothing else: Windows, macOS, Linux, Android in Termux, iPhone and iPad in iSH.
 
 What pairing gives away: the paired computer can run any command here as the user who started this
 program, and read and change that user's files, as with an SSH key of its owner in ~/.ssh/authorized_keys.
-The owner of this machine can narrow that with --read-only and --max-timeout; the other side cannot change
-them. --read-only still lets it read every file this user can read, keys and passwords included.
+The owner of this machine can narrow that with --read-only and --max-timeout, at any time; the other side
+cannot change them. --read-only still lets it read every file this user can read, keys and passwords included.
 
 How it is kept safe:
   * This program only dials out and opens no port. The connection is TLS, and the certificate of the paired
@@ -3347,7 +3347,7 @@ def _parser() -> argparse.ArgumentParser:
     starting = commands.add_parser("autostart", help="start this program at login or with the phone: on, off or status")
     starting.add_argument("switch", nargs="?", choices=["on", "off", "status"], default="status")
     commands.add_parser("status", help="what this machine is paired with and what it allows")
-    commands.add_parser("forget", help="erase the pairing")
+    commands.add_parser("forget", help="end the pairing, and the commands that run")
     return parser
 
 

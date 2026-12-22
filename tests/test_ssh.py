@@ -5,6 +5,7 @@ import asyncio
 import os
 import re
 import socket
+import sys
 from multiprocessing.connection import Listener
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from bench import paired, until
 from helpers import python
 
 from machine_pilot.hub import agent, calls, ssh
+from machine_pilot.hub.links import LinkLost
 from machine_pilot.hub.pairing import NoRequest
 from machine_pilot.hub.service import Hub
 from machine_pilot.selection import SelectionError
@@ -421,6 +423,22 @@ async def test_a_connection_that_breaks_while_it_is_cleaned(hub, servers, monkey
     monkeypatch.setattr(link, "ask", breaking)
     await hub.remove(row.id, clean=True)
     assert not hub.machines.rows and not (servers.folder / "web1" / "device" / "jobs").exists()
+
+
+async def test_the_end_of_ssh_is_the_end_whoever_else_writes_into_its_pipe(tmp_path):
+    # Such as a program that ssh has started for a proxy.
+    go = tmp_path / "go"
+    child = f"import os, time\nwhile not os.path.exists({str(go)!r}): print('here', flush=True); time.sleep(0.05)"
+    script = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}], stdout=sys.stdout)"
+    pipe = asyncio.subprocess.PIPE
+    process = await asyncio.create_subprocess_exec(sys.executable, "-c", script, stdin=pipe, stdout=pipe, stderr=pipe)
+    session = ssh.Session(process, ssh.Target("web1"))
+    with pytest.raises(LinkLost, match="closed"):
+        while True:
+            await session._line(1000)
+    await asyncio.sleep(0.5)  # what comes now is nobody's
+    go.touch()
+    await session.end()
 
 
 # What a server says ---------------------------------------------------------------------------------------

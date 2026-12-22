@@ -194,7 +194,7 @@ class Session(Stream):
         """The end of ssh is the end of the connection, whoever else still holds its pipes."""
         await self._exited()
         await asyncio.sleep(0.5)
-        self._reader.feed_eof()
+        self._reader.set_exception(LinkLost("the connection was closed"))
 
     async def begin(self, mark: str) -> None:
         """Send the program and wait until it speaks."""

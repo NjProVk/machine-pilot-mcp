@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import sys
 import time
@@ -139,9 +140,13 @@ class Stream:
             waiting, self._closed = self.unsent, True
             self._writer.close()
             if waiting:
-                asyncio.get_running_loop().call_later(FLUSH, self._writer.transport.abort)
+                asyncio.get_running_loop().call_later(FLUSH, self._drop)
         except (OSError, RuntimeError):
             pass
+
+    def _drop(self) -> None:
+        with contextlib.suppress(AttributeError):  # what a pipe says that has come to its end meanwhile
+            self._writer.transport.abort()
 
 
 class Link:

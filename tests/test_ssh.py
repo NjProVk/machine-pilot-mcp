@@ -441,6 +441,20 @@ async def test_the_end_of_ssh_is_the_end_whoever_else_writes_into_its_pipe(tmp_p
     await session.end()
 
 
+async def test_what_ssh_did_not_take_before_it_ended_is_dropped(monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.links.FLUSH", 0.3)
+    pipe = asyncio.subprocess.PIPE
+    waiting = "import time; time.sleep(60)"
+    process = await asyncio.create_subprocess_exec(sys.executable, "-c", waiting, stdin=pipe, stdout=pipe, stderr=pipe)
+    session = ssh.Session(process, ssh.Target("web1"))
+    session._writer.write(b"x" * 3_000_000)
+    await asyncio.sleep(0.1)
+    process.kill()
+    session.close()  # some of that is still here
+    await asyncio.sleep(0.8)
+    await session.end()
+
+
 # What a server says ---------------------------------------------------------------------------------------
 async def test_a_server_does_not_speak_as_the_hub(hub, servers, tmp_path):
     # What stands on the error output of ssh may come from the server. It must never look like words of this program.

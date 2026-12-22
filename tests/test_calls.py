@@ -1,7 +1,6 @@
 """Commands on machines through the hub: once on each, whatever happens to the connection or to the hub."""
 
 import asyncio
-import json
 import re
 import shutil
 import threading
@@ -449,18 +448,9 @@ async def test_one_by_one_goes_on_when_nobody_waits_any_more(hub, programs):
     assert states(hub.calls.recent()[0])["a2"] == ("waiting", "", None) and hub.calls.busy
     ended = await hub.calls.read("j1", wait=60)
     assert set(states(ended).values()) == {("ended", "exit", 0)} and not hub.calls.busy
-    first, second = (
-        json.loads((path / "started.json").read_text())["at"]
-        for path in sorted(
-            (
-                folder
-                for name in ("a1", "a2")
-                for folder in (hub.folder.parent.parent / name / "device" / "jobs").iterdir()
-            ),
-            key=lambda folder: folder.parts[-4],
-        )
-    )
-    assert second - first >= 1.4
+    first, second = (next((hub.folder.parent.parent / name / "device" / "jobs").iterdir()) for name in ("a1", "a2"))
+    # A file says when it was made, whatever else this computer has to do.
+    assert (first / "ended.json").stat().st_mtime <= (second / "begun").stat().st_mtime
 
 
 async def test_a_stopped_rollout_does_not_reach_a_machine_that_it_waited_for(hub, programs, tmp_path):

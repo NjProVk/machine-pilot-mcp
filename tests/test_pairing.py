@@ -260,10 +260,9 @@ async def test_a_line_ends_after_five_wrong_keys(hub, programs):
 
 
 async def test_an_old_line_is_refused(hub, programs, monkeypatch):
-    monkeypatch.setattr(pairing, "LINE_SECONDS", 1)
+    monkeypatch.setattr(pairing, "LINE_SECONDS", -60)  # no waiting: the clock on the wall may be set back meanwhile
     text = (await hub.new_line())["line"]
     await hub.open_window(60)
-    device.time.sleep(1.2)
     with pytest.raises(device.PairError, match="new one"):
         await in_thread(programs("late").pair, text)
 

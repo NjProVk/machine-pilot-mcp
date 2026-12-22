@@ -202,6 +202,11 @@ class Hub:
         target = Target.read(text)
         name, labels = self._check_server(target, name, labels or [])
         session = await self.ssh.open(target)
+        try:
+            self._check_server(target, name, labels)  # it may have been added meanwhile
+        except SelectionError:
+            session.close()
+            raise
         info = clean_info(session.hello.get("machine"))
         # A name says more than an address, and what the user typed more than what a server calls itself.
         shown = info["hostname"] if re.fullmatch(r"[0-9.]+|.*:.*", target.host) else target.host

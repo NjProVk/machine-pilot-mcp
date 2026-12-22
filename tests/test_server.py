@@ -93,11 +93,17 @@ async def test_a_command_from_the_question_to_the_answer(client, hub, programs):
     assert hub.journal.tail(1)[0]["client"] == "a-client"
 
 
-async def test_a_long_command_is_followed_by_its_number(client, hub, programs):
+async def test_a_long_command_is_followed_by_its_number(client, hub, programs, tmp_path):
     await paired(hub, programs, "web1")
-    script = python("import time; print('early', flush=True); time.sleep(3); print('late')")
-    first = await told(client, "machine_run", command=script, on="web1", wait=1.5)  # one name needs no list
-    assert "running for" in first and "early" in first and "late" not in first
+    go = tmp_path / "go"
+    wait = f"\nwhile not os.path.exists({str(go)!r}): time.sleep(0.05)\n"
+    script = python(f"import os, time; print('early', flush=True){wait}print('late')")
+    first = await told(client, "machine_run", command=script, on="web1", wait=0.5)  # one name needs no list
+    async with asyncio.timeout(30):
+        while "early" not in first:
+            first = await told(client, "machine_job", id="j1", wait=0.2)
+    assert "running for" in first and "late" not in first
+    go.touch()
     place = int(re.search(r'machine_job\(id="j1", offset=(\d+), wait=50\)', first).group(1))
     rest = await told(client, "machine_job", id="j1", offset=place, wait=30)
     assert "exit 0" in rest and "late" in rest and "early" not in rest
@@ -281,6 +287,8 @@ async def test_a_server_that_a_model_asks_for_needs_the_users_yes(served, hub, s
     async with connected(era, elicitation_callback=user) as client:
         text = await told(client, "machine_add", ssh="maria@web1", name="front", labels=["prod"])
         assert text.startswith("Added front (") and "prod" in text and "maria@web1" in user.questions[0]
+        # A label decides which programs may use the machine, and it was the model that chose it.
+        assert "as front" in user.questions[0] and "prod" in user.questions[0]
         assert "exit 0" in await told(client, "machine_run", command="echo hi", on=["front"])
         user.answers = ["decline"]
         before = len(servers.calls)
@@ -317,6 +325,7 @@ async def test_six_digits_from_the_first_word_to_the_yes(served, hub, programs, 
         pairing.end()
     digits = re.search(r"\d{3} \d{3}", program.person.text).group()
     assert digits in user.questions[0] and [row.name for row in hub.machines.rows] == ["maria-laptop"]
+    assert "as maria-laptop" in user.questions[0]
 
 
 @pytest.mark.parametrize("era", ERAS)

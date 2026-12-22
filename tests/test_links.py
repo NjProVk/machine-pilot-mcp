@@ -160,7 +160,9 @@ async def test_a_link_that_is_not_needed_is_closed(peer, link):
     assert "nobody needed" in link.why
 
 
-async def test_a_machine_that_comes_back_is_served_though_its_old_connection_is_frozen(hub, programs, monkeypatch):
+async def test_a_machine_that_comes_back_is_served_though_its_old_connection_is_frozen(
+    hub, programs, monkeypatch, tmp_path
+):
     monkeypatch.setattr(links, "SILENCE", 60.0)
     program, row = await paired(hub, programs, "web1")
     old = hub.machines.links[row.id]
@@ -170,9 +172,9 @@ async def test_a_machine_that_comes_back_is_served_though_its_old_connection_is_
         await stuck.wait()
 
     monkeypatch.setattr(old.stream, "tell", nowhere)  # what is said to it does not leave any more
-    again = programs("web1-again", present=False)
-    again.device.pairing = program.device.pairing
-    again.serve()
+    home = device.make_private(tmp_path / "web1-again" / "device")
+    program.device.pairing.save(home / "pairing.json")
+    programs("web1-again", present=False).serve()
     await until(lambda: hub.machines.links[row.id] is not old)
     result = await hub.calls.run("echo hello", ["web1"], wait=20)
     assert result["parts"][0]["exit_code"] == 0

@@ -148,7 +148,7 @@ class Plan:
 
 
 def _count(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value < 1 << 50 else 0
 
 
 def _mode(answer: dict[str, Any]) -> int | None:
@@ -353,12 +353,6 @@ def _line(path: str, exc: RpcError | CopyError) -> str:
 Look = tuple[str, int, Any]  # which file it was, its size, and when it was changed
 
 
-def _another(first: Look, now: Look) -> bool:
-    """Whether this is not the file any more of which the first piece came. One that only grows is a log, and what came
-    of it is right. Some disks give a file another number each time: that alone means nothing."""
-    return now[1:] != first[1:] and (now[0] != first[0] or now[1] <= first[1])
-
-
 class Transfer:
     """The way of the files. It goes on when a machine does not take one of them, and when a connection breaks."""
 
@@ -430,7 +424,7 @@ class Transfer:
                 last = len(data) < asked
                 now = (str(answer.get("identity")), _count(answer.get("size")), answer.get("modified"))
                 first = first or now
-                if _another(first, now):
+                if await self._is_another(path, first, now):
                     await self._take_back(identifier, takers, place)
                     return False
                 if place > most:
@@ -461,6 +455,16 @@ class Transfer:
         finally:
             reading.cancel()
             await asyncio.gather(reading, return_exceptions=True)
+
+    async def _is_another(self, path: str, first: Look, now: Look) -> bool:
+        """Whether this is not the file any more of which the first piece came. One that only grows is a log, and what
+        came of it is right."""
+        if now[0] != first[0]:
+            # Some disks are not a disk but a program, and number a file anew each time somebody looks at it.
+            again = await self._read(path, 0, 0)
+            if str(again.get("identity")) == now[0]:
+                return True
+        return now[1] < first[1] or (now[1] == first[1] and now[2] != first[2])
 
     async def _take_back(self, identifier: str, takers: Sequence[Target], size: int) -> None:
         for target in takers:

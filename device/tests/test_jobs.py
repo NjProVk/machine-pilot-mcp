@@ -261,9 +261,9 @@ def test_a_command_past_its_time_is_ended(jobs):
 
 
 def test_the_owner_caps_the_time(tmp_path):
-    store = device.JobStore(tmp_path / "jobs", max_timeout=2)
+    store = device.JobStore(tmp_path / "jobs")
     for number, asked in enumerate((3600, 0)):
-        store.start("job-0000000%d" % number, python("import time; time.sleep(60)"), stop_after=asked)
+        store.start("job-0000000%d" % number, python("import time; time.sleep(60)"), stop_after=asked, most=2)
     for number in range(2):
         assert finish(store, "job-0000000%d" % number)["reason"] == "time"
 
@@ -369,3 +369,14 @@ def test_a_supervisor_on_its_way_out_is_not_something_left_running(jobs):
     assert jobs.status("old-00000001")["left_running"] is True
     lock.release()
     assert jobs.status("old-00000001")["left_running"] is False
+
+
+def test_old_jobs_go_when_the_program_starts(tmp_path, jobs):
+    # Somebody was told that outputs are kept for seven days, and may never run another command here.
+    for number in range(2):
+        run(jobs, "echo hi", "job-0000000%d" % number)
+    job = tmp_path / "jobs" / "job-00000000" / "job.json"
+    told = json.loads(job.read_text(encoding="utf-8"))
+    device.write_private(job, json.dumps(dict(told, created=told["created"] - 8 * 86400)))
+    device.JobStore(tmp_path / "jobs")
+    assert [path.name for path in (tmp_path / "jobs").iterdir()] == ["job-00000001"]

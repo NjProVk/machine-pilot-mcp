@@ -229,6 +229,31 @@ def test_a_refusal_of_the_system_is_told_and_leaves_nothing(monkeypatch, system,
     assert not list((tmp_path / ".config").rglob("*.service")) and not (folder / "machine_pilot_device.py").exists()
 
 
+@pytest.mark.parametrize("kind", ["Systemd", "Launchd", "TaskScheduler"])
+def test_what_works_already_is_not_broken_by_a_second_attempt(monkeypatch, system, folder, tmp_path, kind):
+    use(monkeypatch, getattr(device, kind))
+    system.codes = {"show-user": (0, ""), "print": (113, "")}
+    device.autostart("on", folder)
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    system.codes.update({"--user enable": (1, "no"), "bootstrap": (5, "no"), "/Create": (1, "no")})
+    system.asked.clear()
+    with pytest.raises(device.AutostartError, match="as it was"):
+        device.autostart("on", folder)
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+    assert "disable" not in system and "/Delete" not in system
+    assert {"Systemd": "start", "Launchd": "bootstrap", "TaskScheduler": "/Run"}[kind] in system.asked[-1]
+    system.codes = {"print": (113, "")}
+    assert "is on" in device.autostart("status", folder)
+
+
+def test_launchd_is_asked_again_while_the_old_one_is_on_its_way_out(monkeypatch, system, folder):
+    use(monkeypatch, device.Launchd)
+    monkeypatch.setattr(device, "OUT_WAIT", 0.0)
+    answers = iter([(5, "Input/output error"), (5, "Input/output error"), (0, "")])
+    monkeypatch.setattr(device, "_call", lambda *command: next(answers) if "bootstrap" in command else system(*command))
+    assert "From now on" in device.autostart("on", folder)
+
+
 # The program that the system starts ---------------------------------------------------------------------
 def service(folder):
     command = [sys.executable, "-I", device.__file__, "_service", str(folder.parent)]

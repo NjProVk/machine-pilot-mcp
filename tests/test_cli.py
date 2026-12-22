@@ -146,15 +146,17 @@ async def test_a_server_is_added_and_removed(typed, hub, servers, tmp_path):
     assert await command.end() == 0 and not (tmp_path / "servers" / "web1").exists() and not hub.machines.rows
     assert await typed("add", "web1").end() == 0
     command = typed("remove", "web1")
-    assert await command.end() == 0 and "~/.machine-pilot" in command.out and (tmp_path / "servers" / "web1").exists()
+    assert await command.end() == 0 and "Commands that run there go on" in command.out
+    assert "~/.machine-pilot" in command.out and (tmp_path / "servers" / "web1").exists()
 
 
 async def test_a_server_that_a_model_asked_for_is_answered_here(typed, hub, servers):
-    hub.ask_for_server("maria@web1", by="an agent")
+    hub.ask_for_server("maria@web1", by="an agent", name="front", labels=["prod", "db"])
     person = Someone("y")
     command = typed("approve", person=person)
     assert await command.end() == 0 and "maria@web1" in command.out + person.questions[0]
-    assert "an agent" in command.out and [row.name for row in hub.machines.rows] == ["web1"]
+    assert "an agent" in command.out and "as front with the labels prod, db" in command.out
+    assert [(row.name, row.labels) for row in hub.machines.rows] == [("front", ["prod", "db"])]
 
 
 async def test_the_list_tells_servers_apart(typed, hub, servers):

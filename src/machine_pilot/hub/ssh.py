@@ -115,10 +115,11 @@ class Target:
     @classmethod
     def read(cls, text: str) -> Target:
         text = text.strip()
-        try:
-            return cls(str(ipaddress.IPv6Address(text)))  # the one kind of address with colons and no brackets
-        except ValueError:
-            pass
+        if re.fullmatch(r"[0-9A-Fa-f:.]+(%[A-Za-z0-9_.-]+)?", text):  # else the zone could hold anything
+            try:
+                return cls(str(ipaddress.IPv6Address(text)))  # the one kind of address with colons and no brackets
+            except ValueError:
+                pass
         found = _TARGET.fullmatch(text) if len(text) < 256 else None
         port = int(found["port"]) if found and found["port"] else 0
         if found is None or (found["port"] and not 0 < port < 65536):

@@ -113,7 +113,7 @@ def test_files_over_the_wire(hub, program, tmp_path):
 
 def test_the_owner_can_let_others_only_read(hub, tmp_path):
     program = paired_with(hub)
-    program.limits.read_only = True
+    device.Limits(read_only=True).save(program.folder / "limits.json")
     Running(program.serve)
     caller, hello = welcome(hub)
     assert hello["allows"] == ["read"]
@@ -253,7 +253,7 @@ def test_the_hub_is_found_at_its_new_place(hub):
 
 # The end of a pairing -----------------------------------------------------------------------------------
 def test_a_revoked_machine_forgets_the_hub_and_ends_its_jobs(hub, program):
-    program.limits.save(program.folder / "limits.json")
+    device.Limits(max_timeout=90).save(program.folder / "limits.json")
     serving = Running(program.serve)
     caller, _ = welcome(hub)
     caller.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(60)"))
@@ -295,6 +295,135 @@ def test_the_program_runs_once_on_a_machine(hub, program):
     welcome(hub)
     second = device.Device(person=Someone(present=False))
     assert second.serve() == 1 and "already" in second.person.text
+
+
+# What its owner says in another terminal ------------------------------------------------------------------
+@pytest.fixture
+def watchful(monkeypatch):
+    monkeypatch.setattr(device, "WATCH_EVERY", 0.2)
+
+
+def test_forgetting_ends_the_program_that_is_running(hub, program, watchful, capsys):
+    serving = Running(program.serve)
+    caller, _ = welcome(hub)
+    caller.ask(1, "job/start", id="job-aaaa-1", command=python("import time; time.sleep(60)"))
+    assert device.main(["forget"]) == 0
+    assert serving.end().value == 3 and "ended on this machine" in program.person.text
+    assert not (program.folder / "pairing.json").exists() and hub.quiet(1.0)
+    assert eventually(lambda: program.machine.jobs.status("job-aaaa-1")["reason"] == "stopped")
+    assert "has ended" in capsys.readouterr().out
+
+
+def test_after_forgetting_not_one_more_request_is_answered(hub, program, monkeypatch):
+    monkeypatch.setattr(device, "WATCH_EVERY", 60.0)  # so that only the request itself can notice
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    (program.folder / "pairing.json").unlink()
+    refused = caller.ask(1, "job/start", id="job-aaaa-1", command=python("print('hi')"))["error"]
+    assert refused["code"] == device.REVOKED and program.machine.jobs.list() == []
+
+
+def test_a_pairing_that_is_gone_is_not_written_again(hub, program, watchful):
+    program.pairing.addresses = ["127.0.0.9", "127.0.0.1"]  # it finds the hub at the second and would note that
+    dial = program._dial
+
+    def forgetting(pairing):
+        (program.folder / "pairing.json").unlink()
+        return dial(pairing)
+
+    program._dial = forgetting
+    serving = Running(program.serve)
+    welcome(hub)
+    assert serving.end().value == 3 and not (program.folder / "pairing.json").exists()
+
+
+def test_forgetting_ends_a_program_that_only_waits_for_its_hub(hub, program, watchful, monkeypatch):
+    monkeypatch.setattr(device, "RETRY_FIRST", 60.0)
+    hub.close()
+    serving = Running(program.serve)
+    assert eventually(lambda: "Not connected" in program.person.text)
+    assert device.main(["forget"]) == 0 and serving.end(5).value == 3
+
+
+def test_forgetting_ends_a_program_whose_hub_says_nothing(hub, program, watchful):
+    serving = Running(program.serve)
+    caller = hub.caller()
+    assert caller.read()["method"] == "hello"  # and there is no answer to it
+    assert device.main(["forget"]) == 0 and serving.end(5).value == 3
+    caller.close()
+
+
+def test_a_new_pairing_is_taken_up(hub, program, watchful):
+    serving = Running(program.serve)
+    welcome(hub)
+    other = StandInHub()
+    new = device.Pairing(other.fingerprint, ["127.0.0.1"], other.port, "m2", "s", "OFFICE")
+    new.save(program.folder / "pairing.json")  # `pair LINE` in another terminal
+    _, hello = welcome(other)
+    assert hello["id"] == "m2" and serving.thread.is_alive()
+    program.stop()
+    other.close()
+
+
+def test_the_hub_before_cannot_end_the_new_pairing(hub, program, monkeypatch):
+    monkeypatch.setattr(device, "WATCH_EVERY", 60.0)  # so that it has not noticed by itself yet
+    serving = Running(program.serve)
+    caller, _ = welcome(hub)
+    other = StandInHub()
+    new = device.Pairing(other.fingerprint, ["127.0.0.1"], other.port, "m2", "s", "OFFICE")
+    new.save(program.folder / "pairing.json")
+    caller.write({"jsonrpc": "2.0", "method": "revoked"})
+    _, hello = welcome(other)
+    assert hello["id"] == "m2" and (program.folder / "pairing.json").exists() and serving.thread.is_alive()
+    program.stop()
+    other.close()
+
+
+def test_whoever_pairs_beside_the_running_program_is_told_that_it_goes_on(hub, program, monkeypatch, capsys):
+    Running(program.serve)
+    welcome(hub)
+
+    def pair(self, line):
+        self.pairing = device.Pairing.load(self.folder / "pairing.json")
+
+    monkeypatch.setattr(device.Device, "pair_by_line", pair)
+    assert device.main(["pair", "a line"]) == 0
+    assert "running here" in capsys.readouterr().out
+
+
+def test_new_limits_hold_at_once_and_the_hub_hears_of_them(hub, program, watchful, capsys):
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    assert device.main(["--read-only"]) == 0 and "goes by it from now on" in capsys.readouterr().out
+    refused = caller.ask(1, "job/start", id="job-aaaa-1", command="echo hi").get("error")
+    assert refused and refused["code"] == device.NOT_ALLOWED
+    caller, hello = welcome(hub)
+    assert hello["allows"] == ["read"] and "Not connected" not in program.person.text
+    assert device.main(["--full-access", "--max-timeout", "1"]) == 0
+    caller, hello = welcome(hub)
+    assert "run" in hello["allows"] and hello["max_timeout"] == 1
+    caller.ask(1, "job/start", id="job-aaaa-2", command=python("import time; time.sleep(60)"))
+    assert caller.ask(2, "job/read", id="job-aaaa-2", wait=30, until="end")["result"]["reason"] == "time"
+
+
+def test_limits_that_cannot_be_read_allow_less_and_not_more(program):
+    (program.folder / "limits.json").write_text('{"read_only": tr')
+    assert program.machine.limits.read_only and program.machine.introduction()["allows"] == ["read"]
+
+
+# Its journal --------------------------------------------------------------------------------------------
+def test_no_way_of_reading_is_left_out_of_the_journal(hub, program, tmp_path):
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    path, ways = tmp_path / "key", [{"offset": -(1 << 40)}, {"offset": 3}, {"line": -1}, {"digest": True, "limit": 0}]
+    for number, how in enumerate(ways):
+        file = path.with_name("key%d" % number)
+        file.write_text("secret")
+        caller.ask(number, "file/read", path=str(file), **how)
+    for offset in (100, 200, 300):  # a long file is read in many pieces: that is told once
+        caller.ask(offset, "file/read", path=str(path.with_name("key1")), offset=offset)
+    journal = (program.folder / "journal.log").read_text(encoding="utf-8")
+    assert [journal.count("key%d" % number) for number in range(4)] == [1, 1, 1, 1]
 
 
 # The stream ---------------------------------------------------------------------------------------------

@@ -318,7 +318,9 @@ def _who(request: dict[str, Any]) -> str:
     return f"{machine['name']} ({render.machine(machine)}, at {request['address']})"
 
 
-async def _question(ctx: Here, found: Annotated[Found, Resolve(_find)]) -> Elicit[Answer] | None:
+async def _question(
+    ctx: Here, found: Annotated[Found, Resolve(_find)], name: str, labels: list[str]
+) -> Elicit[Answer] | None:
     request = found.request
     if request is None or not _can_ask(ctx):
         return None
@@ -328,8 +330,10 @@ async def _question(ctx: Here, found: Annotated[Found, Resolve(_find)]) -> Elici
         proof = "It is reached by ssh, with your own keys."
     else:
         proof = "It showed the code that was given here."
-    who = _who(request)
-    return Elicit(f"Add {who} to your machines? {proof} From then on commands can be run on it from here.", Answer)
+    # Who may use the machine depends on its labels, and here it is a model that chooses them.
+    wanted = render.wanted(name or request["name"], labels or request["labels"])
+    after = "From then on commands can be run on it from here."
+    return Elicit(f"Add {_who(request)} to your machines{wanted}? {proof} {after}", Answer)
 
 
 async def machine_add(

@@ -108,9 +108,6 @@ class AtHome:
     def answer(self, method, params):
         return self.inner.answer(method, dict(params, path=str(self.folder / params["path"])))
 
-    def settle(self):
-        self.inner.settle()
-
 
 async def in_thread(call, *arguments):
     return await asyncio.to_thread(call, *arguments)

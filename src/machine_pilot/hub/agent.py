@@ -2,11 +2,13 @@
 
 `ssh` finds it through SSH_AUTH_SOCK, and the hub often has none: whoever needs the hub first starts it, and MCP
 clients give the programs they start a bare environment. An IdentityAgent in ~/.ssh/config comes before all of this,
-and ssh sees to that itself. Windows has one agent, on a pipe that its own ssh knows.
+and ssh sees to that itself. Windows has one agent, on a pipe that its own ssh knows; the variable is there only for
+those on another pipe.
 """
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import socket
@@ -28,8 +30,12 @@ class Agent:
 def alive(path: str) -> bool:
     """A socket of this user that somebody listens to. What a terminal told of long ago may be gone by now, or its
     name may belong to somebody else."""
-    if sys.platform == "win32" or not path:
+    if not path:
         return False
+    if sys.platform == "win32":
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        pipe = path.lower().startswith("\\\\.\\pipe\\")
+        return pipe and bool(kernel.WaitNamedPipeW(path, 1) or ctypes.get_last_error() == 121)  # it is, but is busy
     try:
         found = os.stat(path)
         if not stat.S_ISSOCK(found.st_mode) or found.st_uid != os.getuid():
@@ -60,7 +66,9 @@ def keys(ssh: str, found: Agent) -> int | None:
     """How many keys the agent holds; None when no agent answers. Asked through the ssh-add that belongs to this ssh."""
     beside = Path(ssh).with_name("ssh-add" + Path(ssh).suffix)
     command = str(beside) if beside.exists() else "ssh-add"
-    environment = {**os.environ, **({VARIABLE: found.path} if found.path else {})}
+    environment = {key: value for key, value in os.environ.items() if key != VARIABLE}
+    if found.path:
+        environment[VARIABLE] = found.path
     try:
         done = subprocess.run(
             [command, "-l"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False, env=environment
@@ -72,10 +80,10 @@ def keys(ssh: str, found: Agent) -> int | None:
 
 def find(told: str) -> Agent:
     """The agent for a connection that is about to be made. told: the path that a terminal brought last."""
-    if sys.platform == "win32":
-        return Agent("", "windows")
     for path, where in ((os.environ.get(VARIABLE, ""), "environment"), (told, "terminal")):
         if alive(path):
             return Agent(path, where)
+    if sys.platform == "win32":
+        return Agent("", "windows")
     path = ask_system()
     return Agent(path, "system") if alive(path) else Agent("", "none")

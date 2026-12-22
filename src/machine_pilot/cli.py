@@ -67,6 +67,9 @@ class Asker:
             question = f"Does {who} show {request['digits']}? [y/N] "
         elif request["how"] == "code":
             question = f"It showed the code that was given here. Add {who}? [y/N] "
+        wanted = render.wanted(self.name or request["name"], self.labels or request["labels"])
+        if wanted:
+            say(f"It is to be added{wanted}.")
         try:
             yes = await self._ask(question, request["id"])
         except device.Interrupted as exc:
@@ -216,9 +219,12 @@ async def label(hub: HubClient, args: argparse.Namespace) -> int:
 async def remove(hub: HubClient, args: argparse.Namespace) -> int:
     machine = (await hub.call("machine/remove", machine=args.machine, clean=args.clean))["machine"]
     if args.clean:
-        say(f"Removed {machine['name']}, and what was left on it.")
+        say(f"Removed {machine['name']}, and what this computer had left there.")
     elif machine["kind"] == "ssh":
-        say(f"Removed {machine['name']}. Outputs of commands stay there in ~/.machine-pilot; --clean removes them too.")
+        say(
+            f"Removed {machine['name']}. Commands that run there go on, and their outputs stay in ~/.machine-pilot: "
+            "--clean ends them and removes those."
+        )
     else:
         say(f"Removed {machine['name']}. It erases its half of the pairing, now or when it is connected next.")
     return 0

@@ -314,8 +314,7 @@ def test_a_code_ends(hub, monkeypatch, tmp_path):
 # What stays ---------------------------------------------------------------------------------------------
 def test_the_owners_limits_outlive_a_pairing(hub):
     program = make(Someone("y"), hub)
-    program.limits.read_only = True
-    program.limits.save(program.folder / "limits.json")
+    device.Limits(read_only=True).save(program.folder / "limits.json")
     Running(program.pair_by_digits)
     request = Request(hub)
     request.caller.result(request.reveal)
@@ -323,7 +322,7 @@ def test_the_owners_limits_outlive_a_pairing(hub):
     assert eventually(saved)
     program.forget()
     assert saved() is None
-    assert make(Someone()).limits.read_only is True
+    assert make(Someone()).machine.limits.read_only is True
 
 
 def test_a_pairing_is_for_this_user_only(tmp_path):

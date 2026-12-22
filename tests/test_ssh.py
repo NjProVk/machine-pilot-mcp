@@ -5,6 +5,7 @@ import asyncio
 import os
 import re
 import socket
+from multiprocessing.connection import Listener
 from pathlib import Path
 
 import machine_pilot_device as device
@@ -72,12 +73,19 @@ async def test_a_target_is_a_host_and_nothing_else(hub, servers, target):
         ("maria@corp.example@web1", ("web1", "maria@corp.example", 0)),
         ("CORP\\maria@web1", ("web1", "CORP\\maria", 0)),
         ("2001:db8::7", ("2001:db8::7", "", 0)),
+        ("fe80::1%eth0", ("fe80::1%eth0", "", 0)),
         ("root@[fe80::1%eth0]:2222", ("fe80::1%eth0", "root", 2222)),
     ],
 )
 def test_the_ways_to_write_a_target(text, parts):
     target = ssh.Target.read(f" {text} ")
     assert (target.host, target.user, target.port) == parts and ssh.Target.read(str(target)) == target
+
+
+async def test_a_server_that_is_added_twice_at_once_is_one(hub, servers):
+    both = await asyncio.gather(*(hub.add_server("web1", by="test") for _ in range(2)), return_exceptions=True)
+    assert sorted(type(one).__name__ for one in both) == ["Machine", "SelectionError"]
+    assert [row.name for row in hub.machines.rows] == ["web1"] and len(hub.machines.links) == 1
 
 
 async def test_the_same_server_is_added_once(hub, servers):
@@ -343,8 +351,33 @@ async def test_ssh_gets_the_agent_the_terminal_told_of(hub, servers, sockets, fo
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows")
-def test_windows_uses_the_ssh_that_knows_its_agent():
+def test_windows_uses_the_ssh_that_knows_its_agent(monkeypatch):
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
     assert ssh.program("")[0].lower().endswith(r"system32\openssh\ssh.exe") and agent.find("x").where == "windows"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="pipes of Windows")
+def test_a_pipe_that_the_environment_of_windows_names_is_used(monkeypatch):
+    # Some password managers have an agent on a pipe of their own, and ssh.exe goes there when it is told so.
+    name = rf"\\.\pipe\machine-pilot-test-{os.getpid()}"
+    with Listener(name, family="AF_PIPE"):
+        monkeypatch.setenv("SSH_AUTH_SOCK", name)
+        assert agent.find("") == agent.Agent(name, "environment")
+        monkeypatch.delenv("SSH_AUTH_SOCK")
+        assert agent.find(name) == agent.Agent(name, "terminal")
+    assert agent.find(name).where == "windows"  # it is gone
+    for other in ("/tmp/ssh-x/agent.1", r"C:\Windows\win.ini", r"\\server\pipe\x"):
+        assert agent.find(other).where == "windows"
+
+
+def test_the_keys_are_not_asked_of_an_agent_that_is_gone(monkeypatch):
+    # Git Bash names one of its own, which the ssh-add of Windows cannot reach.
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-gone/agent.1")
+    asked = []
+    monkeypatch.setattr(agent.subprocess, "run", lambda *_, env, **more: asked.append(env) or 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        agent.keys("ssh", agent.Agent("", "none"))
+    assert "SSH_AUTH_SOCK" not in asked[0]
 
 
 async def test_two_computers_clean_only_their_own(hub, servers, tmp_path):

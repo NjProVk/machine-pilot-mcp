@@ -10,6 +10,7 @@ import machine_pilot_device as device
 import pytest
 from bench import AtHome, until
 
+from machine_pilot import render
 from machine_pilot.hub import copies
 from machine_pilot.hub.calls import CallError
 from machine_pilot.hub.service import Hub
@@ -316,6 +317,22 @@ async def test_a_file_that_never_ends_is_given_up(hub, web, monkeypatch):
     assert tree(web["web2"]) == {"www": None}
 
 
+async def test_sizes_that_no_file_can_have(hub, web, monkeypatch):
+    grow(web["web1"], site__x=b"x")
+    answer = AtHome.answer
+
+    def boasting(self, method, params):
+        result = answer(self, method, params)
+        if self.folder == web["web1"]:
+            result["size"] = 10**400 if result["kind"] == "file" else 1
+            result["entries"] = [dict(one, size=10**400) for one in result.get("entries", [])]
+        return result
+
+    monkeypatch.setattr(AtHome, "answer", boasting)
+    result = await copy(hub, "site", "www")
+    assert result["parts"][0]["exit_code"] == 0 and render.size(result["bytes"]) == "0 B"
+
+
 async def test_a_name_that_is_too_long_is_none(hub, web, monkeypatch):
     entry = {"name": "x" * 100_000, "kind": "file", "size": 5, "modified": 0}
     listing = {"kind": "folder", "path": "site", "size": 1, "offset": 0, "modified": 0, "entries": [entry]}
@@ -439,6 +456,26 @@ def test_the_long_form_of_a_path_is_the_same_place(monkeypatch, tmp_path):
     assert copies._real(tmp_path) == tmp_path
     monkeypatch.setattr(copies.os.path, "realpath", lambda path: "\\\\?\\UNC\\server\\share\\x")
     assert str(copies._real(tmp_path)) == "\\\\server\\share\\x"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="making a link needs rights on Windows")
+async def test_a_folder_that_becomes_a_way_out_is_not_followed(hub, web, tmp_path, monkeypatch):
+    folder = tmp_path / "shared"
+    grow(folder, site__inner__key=b"harmless", site__other=b"x")
+    grow(tmp_path / "outside", key=b"secret")
+    survey = copies.survey
+
+    async def surveyed(*arguments):
+        plan = await survey(*arguments)
+        (folder / "site" / "inner" / "key").unlink()
+        (folder / "site" / "inner").rmdir()
+        (folder / "site" / "inner").symlink_to(tmp_path / "outside")
+        return plan
+
+    monkeypatch.setattr(copies, "survey", surveyed)
+    part = (await copy(hub, "site", "www", source="local", local=str(folder)))["parts"][0]
+    assert (part["state"], part["exit_code"], part["files"]) == ("ended", 1, 1) and "--local-files" in part["words"]
+    assert tree(web["web2"]) == {"www": None, "www/inner": None, "www/other": b"x"}
 
 
 # On its way ---------------------------------------------------------------------------------------------

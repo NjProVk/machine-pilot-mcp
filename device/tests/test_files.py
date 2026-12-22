@@ -235,6 +235,24 @@ def test_a_piece_or_an_end_that_comes_twice_does_no_harm(files, tmp_path):
     assert refused.value.code == device.INVALID_PARAMS
 
 
+def test_an_end_that_another_process_has_reached_first(files, tmp_path, monkeypatch):
+    # The connection of a server broke. The old program there is still at the last piece when the new one gets it again.
+    target, content = tmp_path / "file", b"abcdef"
+    old = device.Files(tmp_path / "kept")
+    old.write(str(target), "write-0001", 0, content[:3], False)
+    digest = device._digest
+
+    def slowly(path):
+        monkeypatch.setattr(device, "_digest", digest)
+        assert old.write(str(target), "write-0001", 3, content[3:], True, sha256=sha(content))["result"] == "created"
+        return digest(path)
+
+    monkeypatch.setattr(device, "_digest", slowly)
+    answer = files.write(str(target), "write-0001", 3, content[3:], True, sha256=sha(content))
+    assert answer["result"] == "same" and target.read_bytes() == content
+    assert not list((tmp_path / "kept").iterdir())
+
+
 def test_what_arrived_damaged_is_not_put_in_place(files, tmp_path):
     (tmp_path / "file").write_bytes(b"old")
     with pytest.raises(device.RpcError, match="damaged"):

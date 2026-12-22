@@ -1,8 +1,10 @@
 """The program at the end of an ssh session: the same protocol over its standard input and output."""
 
 import base64
+import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -154,3 +156,49 @@ def test_old_copies_of_the_program_are_removed(tmp_path):
         os.utime(str(folder / (name + ".py")), (moment, moment))
     Session(tmp_path / "server").close()
     assert eventually(lambda: [path.name for path in folder.iterdir()] == ["recent.py"], 5)
+
+
+@pytest.mark.parametrize("pause", [0.0, 0.005, 0.02, 0.05])
+def test_a_job_that_was_claimed_is_started_though_the_session_ends(tmp_path, pause):
+    # Else the machine would say later that nobody knows how it ended.
+    store = device.JobStore(tmp_path / "server" / "device" / "jobs")
+    for number in range(3):
+        session = Session(tmp_path / "server")
+        session.write(id=session.hello["id"], result={"protocol": 1})
+        params = {"id": "job-aaaa-%d" % number, "command": python("print('hi')")}
+        session.write(id=1, method="job/start", params=params)
+        time.sleep(pause)
+        session.close()
+        if (store.folder / params["id"]).exists():
+            ended = store.read(params["id"], wait=30, until="end")
+            assert (ended["reason"], ended["exit_code"]) == ("exit", 0)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ends programs without a word")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_a_file_that_is_being_written_over_is_finished_first(session, tmp_path, name):
+    target, size = tmp_path / "file", 300 << 20
+    with open(str(target), "wb") as stream:
+        stream.write(b"o" * size)
+    os.link(str(target), str(tmp_path / "other name"))  # so it is written over and not replaced
+    part, digest = b"n" * (1 << 20), hashlib.sha256()
+    for number in range(size >> 20):
+        digest.update(part)
+        more = {"last": True, "sha256": digest.hexdigest()} if number == (size >> 20) - 1 else {}
+        data = base64.b64encode(part).decode()
+        ask = dict(more, id="write-aaaa-1", path=str(target), offset=number << 20, data=data)
+        session.write(id=number, method="file/write", params=ask)
+        if not more:
+            assert "result" in session.read()
+
+    def begins():
+        with open(str(target), "rb") as stream:
+            return stream.read(1) == b"n"
+
+    assert eventually(begins, 30)
+    for _ in range(3):  # the system may say it more than once
+        session.process.send_signal(getattr(signal, name))
+        time.sleep(0.02)
+    session.process.wait(60)
+    with open(str(target), "rb") as stream:
+        assert set(stream.read()) == {ord("n")}

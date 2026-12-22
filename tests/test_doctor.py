@@ -53,6 +53,16 @@ async def test_nothing_is_wrong_where_nothing_is_yet(served, folder, servers):
     assert str(found[0]).startswith("[ok] ")
 
 
+def test_a_port_that_machines_have_just_left_is_free():
+    # The system keeps the ends of its connections for a minute. The hub opens the port all the same.
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port)) as caller:
+            server.accept()[0].close()
+            caller.recv(1)
+    assert not doctor._taken(port)
+
+
 async def test_a_port_that_another_program_has(served, hub, folder, servers):
     with socket.socket() as other:
         other.bind(("0.0.0.0", 0))

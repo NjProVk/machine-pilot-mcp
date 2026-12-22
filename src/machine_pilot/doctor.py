@@ -142,6 +142,8 @@ def _taken(port: int) -> bool:
             try:
                 if sys.platform == "win32":
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                elif kind == socket.SOCK_STREAM:  # as the hub does: connections that have ended hold up nobody
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 probe.bind(("0.0.0.0", port))  # it does not listen, so no firewall asks about it
             except OSError:
                 return True

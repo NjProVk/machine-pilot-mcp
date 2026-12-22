@@ -326,3 +326,8 @@ def machines(rows: list[dict[str, Any]], now: float, label: str = "", mark: str 
         lines.append(" · ".join(word for word in words if word))
     said = [f"{row['name']}: {row['words']}" for row in rows if row["words"] and not row["online"]]
     return "\n".join(lines) + framed("\n".join(said), mark)
+
+
+def wanted(name: str, labels: Sequence[str]) -> str:
+    """What a machine that is being added would be called here, for the person who is asked."""
+    return (f" as {name}" if name else "") + (f" with the labels {', '.join(labels)}" if labels else "")

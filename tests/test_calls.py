@@ -97,7 +97,7 @@ async def test_a_hub_that_has_just_started_waits_for_the_machines_it_knows(hub, 
 
 async def test_a_machine_whose_owner_refuses_commands_is_named(hub, programs):
     program = programs("safe")
-    program.device.limits.read_only = True
+    device.Limits(read_only=True).save(program.device.folder / "limits.json")
     await asyncio.to_thread(program.pair, (await hub.new_line())["line"])
     program.serve()
     await until(lambda: hub.machines.links)
@@ -127,12 +127,18 @@ async def test_a_wrong_name_starts_nothing(hub, programs):
 
 
 # Longer than the wait -----------------------------------------------------------------------------------
-async def test_a_long_command_gives_its_number_and_goes_on(hub, programs):
+async def test_a_long_command_gives_its_number_and_goes_on(hub, programs, tmp_path):
     await paired(hub, programs, "web1")
-    command = python("import time; print('early', flush=True); time.sleep(4); print('late')")
-    began = time.monotonic()
-    result = await hub.calls.run(command, ["web1"], wait=1.5)
-    assert time.monotonic() - began < 4 and states(result)["web1"][0] == "running" and text_of(result) == "early\n"
+    go = tmp_path / "go"
+    wait = f"\nwhile not os.path.exists({str(go)!r}): time.sleep(0.05)\n"
+    command = python(f"import os, time; print('early', flush=True){wait}print('late')")
+    result = await hub.calls.run(command, ["web1"], wait=0.5)
+    assert result["job"] == "j1" and states(result)["web1"][0] != "ended"
+    async with asyncio.timeout(30):
+        while result["parts"][0]["output"] is None or text_of(result) != "early\n":
+            result = await hub.calls.read("j1", wait=0.1)
+    assert states(result)["web1"][0] == "running"
+    go.touch()
     ended = await hub.calls.read("j1", wait=30)
     assert states(ended)["web1"] == ("ended", "exit", 0) and text_of(ended) == "early\nlate\n"
     assert (await hub.calls.read("J1/WEB1"))["parts"][0]["name"] == "web1"

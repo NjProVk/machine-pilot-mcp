@@ -5,6 +5,7 @@ import ipaddress
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import machine_pilot_device as device
@@ -71,6 +72,30 @@ def test_the_limits_are_kept(tmp_path):
     said = command("status").stdout
     assert "--read-only" in said and "30" in said
     assert "--read-only" not in command("--full-access", "status").stdout
+
+
+def test_what_was_decided_is_read_while_it_is_written(tmp_path):
+    # The running program looks at each request, and the owner may be changing it in another terminal.
+    path, over, wrong = tmp_path / "limits.json", threading.Event(), []
+    device.write_private(path, '{"number": 0}')
+
+    def look():
+        while not over.wait(0.001):
+            if "number" not in device.read_json(path):
+                wrong.append(1)
+
+    readers = [threading.Thread(target=look) for _ in range(3)]
+    for reader in readers:
+        reader.start()
+    try:
+        for number in range(300):
+            device.write_private(path, '{"number": %d}' % number)
+    finally:
+        over.set()
+        for reader in readers:
+            reader.join(20)
+    assert not wrong and device.read_json(path) == {"number": 299}
+    assert [one.name for one in tmp_path.iterdir()] == ["limits.json"]
 
 
 def test_status_and_forget_with_a_pairing():

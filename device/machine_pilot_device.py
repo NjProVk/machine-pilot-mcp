@@ -44,6 +44,7 @@ if __name__ == "__main__" and sys.path:
 import argparse
 import base64
 import contextlib
+import functools
 import getpass
 import hashlib
 import hmac
@@ -105,6 +106,7 @@ MAX_REQUESTS = 64
 CONNECT_SECONDS = 8.0
 ANSWER_SECONDS = 30.0
 IDLE = 75.0  # the hub pings every 20 s: after this long without a word the connection is dead
+WATCH_EVERY = 3.0  # for what the owner does in another terminal
 RETRY_FIRST, RETRY_MAX = 1.0, 15.0  # a hub that has just started waits 20 s for the machines it knows
 ASK_EVERY = 2.0
 SEEK_SECONDS = 2.0
@@ -370,13 +372,26 @@ def make_private(folder: Path) -> Path:
     return folder
 
 
+T = TypeVar("T")
+
+
+def _when_free(action: Callable[[], T]) -> T:
+    """Windows refuses to open or to replace a file at the moment when another program does the other of the two."""
+    for _ in range(100 if sys.platform == "win32" else 0):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.01)
+    return action()
+
+
 def write_private(path: Path, text: str) -> None:
     """The whole file or nothing of it, for this user only."""
     temporary = path.with_name("%s.%d-%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
     handle = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
         stream.write(text)
-    os.replace(str(temporary), str(path))
+    _when_free(lambda: os.replace(str(temporary), str(path)))
 
 
 def append(path: Path, line: str) -> None:
@@ -394,7 +409,7 @@ def append(path: Path, line: str) -> None:
 
 def read_json(path: Path) -> Dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(_when_free(lambda: path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
@@ -526,6 +541,30 @@ def command_environment() -> Dict[str, str]:
     return env
 
 
+class Unbroken:
+    """Work that is worse half done than not done at all: to start a job, to write over a file. Before the program ends
+    it waits for such work, and begins no more of it."""
+
+    def __init__(self) -> None:
+        self._changed, self._running, self._over = threading.Condition(), 0, False
+
+    def __enter__(self) -> None:
+        with self._changed:
+            if self._over:
+                raise RpcError(BUSY, "this program is ending")
+            self._running += 1
+
+    def __exit__(self, *_: object) -> None:
+        with self._changed:
+            self._running -= 1
+            self._changed.notify_all()
+
+    def finish(self, wait: float = 120.0) -> None:
+        with self._changed:
+            self._over = True
+            self._changed.wait_for(lambda: not self._running, wait)
+
+
 class JobStore:
     """The jobs of this machine, each a folder:
 
@@ -539,11 +578,12 @@ class JobStore:
     The supervisor is this same program in a process of its own, so a job does not notice when the connection
     breaks or the program that started it ends."""
 
-    def __init__(self, folder: Path, max_timeout: int = 0):
-        self.folder, self.max_timeout = folder, max_timeout
+    def __init__(self, folder: Path, unbroken: Optional[Unbroken] = None):
+        self.folder, self._unbroken = folder, unbroken or Unbroken()
         self._children: List["subprocess.Popen[bytes]"] = []
         self._file = Path(os.path.abspath(__file__))
         self._source = self._file.read_bytes()
+        self._prune()
 
     def _place(self, job_id: Any) -> Path:
         if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
@@ -556,9 +596,11 @@ class JobStore:
             raise RpcError(NO_SUCH_JOB, "there is no job %s on this machine" % job_id)
         return folder
 
-    def start(self, job_id: Any, command: Any, cwd: str = "", stop_after: float = STOP_AFTER) -> Dict[str, Any]:
+    def start(
+        self, job_id: Any, command: Any, cwd: str = "", stop_after: float = STOP_AFTER, most: float = 0.0
+    ) -> Dict[str, Any]:
         """Start a command under an id. An id that is known already starts nothing: whoever lost the answer
-        to a start can ask again and learns what became of it."""
+        to a start can ask again and learns what became of it. most: the longest its owner lets it run, 0 for ever."""
         folder = self._place(job_id)
         if not isinstance(command, str) or not command.strip():
             raise RpcError(INVALID_PARAMS, "the command is empty")
@@ -567,19 +609,16 @@ class JobStore:
                 INVALID_PARAMS, "the command is longer than %d bytes: put it into a file and run that" % MAX_COMMAND
             )
         make_private(self.folder)
-        try:
-            folder.mkdir(mode=0o700)  # the claim: of all who ask, one gets past this line, once
-        except FileExistsError:
-            return dict(self.status(job_id), new=False)
+        limits = [seconds for seconds in (stop_after, most) if seconds > 0]
+        job = {"command": command, "cwd": cwd, "stop_after": min(limits) if limits else 0, "created": time.time()}
+        with self._unbroken:
+            try:
+                folder.mkdir(mode=0o700)  # the claim: of all who ask, one gets past this line, once
+            except FileExistsError:
+                return dict(self.status(job_id), new=False)
+            write_private(folder / "job.json", json.dumps(job))
+            child = self._supervisor(folder)
         self._prune()
-        limits = [seconds for seconds in (stop_after, self.max_timeout) if seconds > 0]
-        write_private(
-            folder / "job.json",
-            json.dumps(
-                {"command": command, "cwd": cwd, "stop_after": min(limits) if limits else 0, "created": time.time()}
-            ),
-        )
-        child = self._supervisor(folder)
         self._children = [other for other in self._children if other.poll() is None] + [child]
         deadline = time.monotonic() + START_WAIT
         while not (folder / "started.json").exists() and not (folder / "ended.json").exists():
@@ -1160,9 +1199,9 @@ class Files:
     last of them is there and the digest fits. Each request may come twice, as it does when a connection broke and
     nobody knows what had arrived."""
 
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, unbroken: Optional[Unbroken] = None):
         self.folder = folder  # for the pieces of a file that lies where nothing new can be made
-        self._guard, self._placing = threading.Lock(), threading.Lock()
+        self._guard, self._unbroken = threading.Lock(), unbroken or Unbroken()
         self._writes: Dict[str, threading.Lock] = {}
         self.sweep()
 
@@ -1447,18 +1486,13 @@ class Files:
         return True
 
     def _write_into(self, part: Path, target: Path) -> None:
-        with self._placing, open(str(part), "rb") as source, open(str(target), "r+b") as out:
+        with self._unbroken, open(str(part), "rb") as source, open(str(target), "r+b") as out:
             try:
                 shutil.copyfileobj(source, out, BLOCK)
                 out.truncate()
             except OSError as exc:
                 raise RpcError(FILE_FAILED, "%s is damaged now: writing it broke off, %s" % (target, exc)) from None
         _unlink(part)
-
-    def settle(self) -> None:
-        """Wait for a file that is being written over right now, so that the program does not end in the middle."""
-        with self._placing:
-            pass
 
     def _drop(self, target: Path, identifier: str) -> None:
         for folder in (target.parent, self.folder):
@@ -1566,6 +1600,8 @@ class Limits:
     @classmethod
     def load(cls, path: Path) -> "Limits":
         data = read_json(path)
+        if not data and os.path.lexists(str(path)):  # it is damaged: rather too little is allowed than too much
+            return cls(True)
         limit = data.get("max_timeout")
         return cls(bool(data.get("read_only")), limit if isinstance(limit, int) and limit > 0 else 0)
 
@@ -1586,27 +1622,29 @@ def _number(params: Dict[str, Any], name: str, default: Number, least: float, mo
 class Machine:
     """What a hub can ask of this machine."""
 
-    def __init__(
-        self,
-        folder: Path,
-        limits: Limits,
-        name: str = "",
-        say: Callable[[str], None] = print,
-        guest: bool = False,
-    ):
-        self.folder, self.limits, self.name, self.say = folder, limits, name, say
+    def __init__(self, folder: Path, name: str = "", say: Callable[[str], None] = print, guest: bool = False):
+        self.folder, self.name, self.say = folder, name, say
         self.guest = guest  # started over ssh by the hub's own user, and by nobody on this machine
-        self.jobs = JobStore(folder / "jobs", limits.max_timeout)
-        self.files = Files(folder / "pieces")
+        self.unbroken = Unbroken()
+        self.jobs = JobStore(folder / "jobs", self.unbroken)
+        self.files = Files(folder / "pieces", self.unbroken)
         self._journal = threading.Lock()
+        self._read: Dict[str, float] = {}  # when a file was read last
 
-    def introduction(self) -> Dict[str, Any]:
+    @property
+    def limits(self) -> Limits:
+        """Read each time: the owner may change them in another terminal, and means this program too."""
+        return Limits.load(self.folder / "limits.json")
+
+    def permits(self) -> Dict[str, Any]:
+        limits = self.limits
         return {
-            "protocols": list(PROTOCOLS),
-            "machine": machine_info(self.name),
-            "allows": ["read"] if self.limits.read_only else ["read", "write", "run"],
-            "max_timeout": self.limits.max_timeout,
+            "allows": ["read"] if limits.read_only else ["read", "write", "run"],
+            "max_timeout": limits.max_timeout,
         }
+
+    def introduction(self, permits: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return dict(permits or self.permits(), protocols=list(PROTOCOLS), machine=machine_info(self.name))
 
     def answer(self, method: str, params: Dict[str, Any], gone: threading.Event) -> Dict[str, Any]:
         if method == "ping":
@@ -1639,7 +1677,7 @@ class Machine:
         if not isinstance(cwd, str):
             raise RpcError(INVALID_PARAMS, "cwd is the path of a folder")
         stop_after = _number(params, "stop_after", float(STOP_AFTER), 0, 1e9)
-        result = self.jobs.start(params.get("id"), command, cwd, stop_after)
+        result = self.jobs.start(params.get("id"), command, cwd, stop_after, self.limits.max_timeout)
         if result["new"]:
             self.log("run", "%s  %s" % (params["id"], command))
         return result
@@ -1653,12 +1691,22 @@ class Machine:
         path = str(params.get("path"))
         if method != "file/read":
             self._need_more_than_reading("%s %s" % (method, path))
-        elif not params.get("offset"):  # a long file is read in many pieces, and one line tells of them
-            self.log("read", path)
+        else:
+            self._note_reading(path, params)
         result = self.files.answer(method, params)
         if result.get("created") or result.get("result") in ("created", "replaced"):
             self.log("write", str(result["path"]))
         return result
+
+    def _note_reading(self, path: str, params: Dict[str, Any]) -> None:
+        """A long file is read in many pieces, and one line of the journal tells of them. Whatever does not go on with
+        what was read a moment ago begins anew."""
+        now, offset = time.monotonic(), params.get("offset", 0)
+        if not isinstance(offset, int) or offset <= 0 or now - self._read.get(path, -1e9) > 600:
+            self.log("read", path)
+        if len(self._read) > 1000:
+            self._read.clear()
+        self._read[path] = now
 
     def _clean(self, hub: Any) -> Dict[str, Any]:
         """Remove what is left here of one hub: its jobs with their outputs, and its pieces of files. Several may use
@@ -2153,7 +2201,7 @@ def bluetooth_connect(address: str, channel: int, timeout: float) -> socket.sock
 # ==========================================================================================================
 # Answering a hub
 # ==========================================================================================================
-def serve_hub(link: Wire, machine: Machine) -> str:
+def serve_hub(link: Wire, machine: Machine, still_paired: Callable[[], bool] = lambda: True) -> str:
     """Answer the requests of a hub until it says goodbye: "revoked" or "replaced". ConnectionError when the
     connection breaks before."""
     gone, slots = threading.Event(), threading.BoundedSemaphore(MAX_REQUESTS)
@@ -2163,6 +2211,8 @@ def serve_hub(link: Wire, machine: Machine) -> str:
         try:
             if not isinstance(params, dict):
                 raise RpcError(INVALID_REQUEST, "params is an object")
+            if method != "ping" and not still_paired():
+                raise RpcError(REVOKED, "the pairing was ended on that machine")
             reply["result"] = machine.answer(method, params, gone)
         except RpcError as exc:
             reply["error"] = {"code": exc.code, "message": exc.message}
@@ -2211,7 +2261,8 @@ def serve_pipes(mark: str) -> int:
             msvcrt.setmode(handle, os.O_BINARY)
     folder = make_private(state_folder() / "device")
     _remove_old_programs(folder / "programs")
-    machine = Machine(folder, Limits.load(folder / "limits.json"), say=lambda text: None, guest=True)
+    machine = Machine(folder, say=lambda text: None, guest=True)
+    heed_signals()
     link = Pipes(reading, writing)
     try:
         # A shell may have written something of its own before this program began: the hub skips all before the mark.
@@ -2220,8 +2271,25 @@ def serve_pipes(mark: str) -> int:
         serve_hub(link, machine)
     except (OSError, RpcError):
         pass  # the hub has gone. The jobs go on
-    machine.files.settle()
+    finally:
+        machine.unbroken.finish()
     return 0
+
+
+def heed_signals() -> None:
+    """End in order when the system says so, instead of in the middle of something. A signal that whoever started the
+    program had switched off, as nohup does, stays so."""
+    numbers = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+    def end(*_: object) -> None:
+        for number in numbers:  # said once is enough: what is being finished must not be broken off by the next one
+            signal.signal(number, signal.SIG_IGN)
+        raise SystemExit(0)
+
+    if threading.current_thread() is threading.main_thread():
+        for number in numbers:
+            if signal.getsignal(number) == signal.SIG_DFL:
+                signal.signal(number, end)
 
 
 def _remove_old_programs(folder: Path) -> None:
@@ -2363,13 +2431,17 @@ class Device:
         self.hub, self.name, self.bluetooth = hub, name, bluetooth
         self.folder = make_private(state_folder() / "device")
         self.pairing = Pairing.load(self.folder / "pairing.json")
-        self.limits = Limits.load(self.folder / "limits.json")
-        self.machine = Machine(self.folder, self.limits, name, self.person.say)
-        self.stopping = threading.Event()
+        self.machine = Machine(self.folder, name, self.person.say)
+        self.stopping, self._again = threading.Event(), threading.Event()  # the second: there is no need to wait
         self._link: Optional[Connection] = None
+        self._told: Optional[Dict[str, Any]] = None  # what the hub at the other end believes to be permitted
 
     def stop(self) -> None:
         self.stopping.set()
+        self._connect_anew()
+
+    def _connect_anew(self) -> None:
+        self._again.set()
         link = self._link
         if link is not None:
             link.close()
@@ -2394,7 +2466,7 @@ class Device:
             "Paired with %s. From now on it can %s here as %s."
             % (
                 self.pairing.name,
-                "read files" if self.limits.read_only else "run commands and change files",
+                "read files" if self.machine.limits.read_only else "run commands and change files",
                 _user() or "this user",
             )
         )
@@ -2716,8 +2788,18 @@ class Device:
         addresses = ([address] + [other for other in pairing.addresses if other != address])[:8]
         if (addresses, port) != (pairing.addresses, pairing.port):
             pairing.addresses, pairing.port = addresses, port
-            pairing.save(self.folder / "pairing.json")
+            if self._still_paired(pairing):
+                pairing.save(self.folder / "pairing.json")
         return link
+
+    def _still_paired(self, pairing: Pairing) -> bool:
+        """The owner may have ended the pairing in another terminal, or made a new one. A file that is there and cannot
+        be read says neither."""
+        path = self.folder / "pairing.json"
+        now = Pairing.load(path)
+        if now is None:
+            return os.path.lexists(str(path))
+        return (now.device_id, now.fingerprint) == (pairing.device_id, pairing.fingerprint)
 
     def serve(self) -> int:
         """Stay connected to the hub until stopped. Gives the exit code: 3 when the pairing has ended."""
@@ -2727,42 +2809,57 @@ class Device:
         if not alone.acquire():
             self.person.say("%s is already running on this machine." % PROGRAM)
             return 1
+        over = threading.Event()
+        threading.Thread(target=self._watch, args=(over,), daemon=True).start()
         try:
             return self._serve(self.pairing)
         finally:
+            over.set()
             alone.release()
 
     def _serve(self, pairing: Pairing) -> int:
         pause, said = RETRY_FIRST, ""
         while not self.stopping.is_set():
+            self._again.clear()
+            if not self._still_paired(pairing):
+                new = Pairing.load(self.folder / "pairing.json")
+                if new is None:
+                    return self._forgotten(pairing)
+                pairing = self.pairing = new
             problem = ""
             try:
                 with self._dial(pairing) as link:
                     self._link = link
                     if self.stopping.is_set():
                         break
-                    link.ask("hello", id=pairing.device_id, secret=pairing.secret, **self.machine.introduction())
+                    self._told = self.machine.permits()
+                    introduction = self.machine.introduction(self._told)
+                    link.ask("hello", id=pairing.device_id, secret=pairing.secret, **introduction)
                     pause, said = RETRY_FIRST, ""
                     self._greet(link, pairing)
                     code = self._session(link, pairing)
                     if code is not None:
                         return code
             except RpcError as exc:
-                if exc.code in (UNKNOWN_DEVICE, REVOKED):
-                    return self._ended(pairing, "%s" % exc)  # the pinned hub itself says so
+                if exc.code in (UNKNOWN_DEVICE, REVOKED):  # the pinned hub itself says so
+                    code = self._ended(pairing, "%s" % exc)
+                    if code is not None:
+                        return code
                 problem = "%s" % exc
                 if exc.code == NO_COMMON_PROTOCOL:
                     problem += ". Update this program: `uvx %s@latest`, or the file from %s" % (PROGRAM, RELEASE)
             except OSError as exc:
                 problem = "%s" % exc
             finally:
-                self._link = None
+                self._link = self._told = None
             if self.stopping.is_set():
                 break
+            if self._again.is_set():
+                continue
             if problem and problem != said:
                 said = problem
                 self.person.say("%s  Not connected to %s: %s" % (time.strftime("%H:%M:%S"), pairing.name, problem))
-            self.stopping.wait(pause * random.uniform(0.8, 1.2))
+            self._again.wait(pause * random.uniform(0.8, 1.2))
             pause = min(pause * 2, RETRY_MAX)
         return 0
 
@@ -2776,8 +2873,28 @@ class Device:
                 "iOS pauses iSH while another app is in front: this machine goes offline then and comes back by itself."
             )
 
-    def _ended(self, pairing: Pairing, why: str) -> int:
+    def _forgotten(self, pairing: Pairing) -> int:
         self.machine.jobs.stop_all()
+        self.pairing = None
+        self.person.say("The pairing with %s was ended on this machine." % pairing.name)
+        return 3
+
+    def _watch(self, over: threading.Event) -> None:
+        """Whatever the owner does in another terminal holds for this program too: to end the pairing, to make a new
+        one, to allow less or more. The hub hears of the last with the next hello."""
+        while not over.wait(WATCH_EVERY):
+            pairing, told = self.pairing, self._told
+            if pairing is None:
+                return
+            if not self._still_paired(pairing) or (told is not None and self.machine.permits() != told):
+                self._connect_anew()
+
+    def _ended(self, pairing: Pairing, why: str) -> Optional[int]:
+        """The hub has ended the pairing. That says nothing about a new one that was made meanwhile."""
+        self.machine.jobs.stop_all()
+        if not self._still_paired(pairing):
+            self._again.set()
+            return None
         self.forget()
         self.person.say(
             "%s ended the pairing (%s). It is erased here too; to come back, pair again." % (pairing.name, why)
@@ -2786,7 +2903,7 @@ class Device:
 
     def _session(self, link: Connection, pairing: Pairing) -> Optional[int]:
         """Answer the hub until the connection breaks (an exception) or the hub says goodbye (an exit code)."""
-        if serve_hub(link, self.machine) == "revoked":
+        if serve_hub(link, self.machine, functools.partial(self._still_paired, pairing)) == "revoked":
             return self._ended(pairing, "this machine was removed there")
         self.person.say(
             "Another program connected to %s as this machine: its pairing was copied to "
@@ -2798,7 +2915,7 @@ class Device:
 # ==========================================================================================================
 # Starting with the machine
 # ==========================================================================================================
-SERVICE_WAIT = 5.0
+SERVICE_WAIT, OUT_WAIT = 5.0, 1.0
 SERVICE_PAUSE = 60.0
 
 
@@ -2833,9 +2950,13 @@ class Starter:
     when = "when you log in"
     at_once = True  # it can start the program now
     more = ""
+    files: Tuple[Path, ...] = ()  # those in which the system finds it
 
     def on(self, command: List[str]) -> None:
         raise NotImplementedError
+
+    def again(self) -> None:
+        """Start what was set up before, after its files were put back: a new one could not be set up."""
 
     def off(self) -> None:
         raise NotImplementedError
@@ -2850,6 +2971,7 @@ class Systemd(Starter):
     def __init__(self) -> None:
         config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
         self.path = Path(config) / "systemd" / "user" / (PROGRAM + ".service")
+        self.files = (self.path,)
 
     @staticmethod
     def unit(command: List[str]) -> str:
@@ -2884,6 +3006,10 @@ class Systemd(Starter):
         if "Linger=no" in _call("loginctl", "show-user", _user(), "--property=Linger")[1]:
             self.more = "To have it start with the machine, before anybody logs in, run once:  loginctl enable-linger"
 
+    def again(self) -> None:
+        _call("systemctl", "--user", "daemon-reload")
+        _call("systemctl", "--user", "start", PROGRAM)
+
     def off(self) -> None:
         _call("systemctl", "--user", "disable", "--now", PROGRAM)
         _unlink(self.path)
@@ -2898,6 +3024,7 @@ class Launchd(Starter):
 
     def __init__(self) -> None:
         self.path = Path(os.path.expanduser("~")) / "Library" / "LaunchAgents" / (PROGRAM + ".plist")
+        self.files = (self.path,)
         self.domain = "gui/%d" % getattr(os, "getuid", lambda: 0)()
 
     def on(self, command: List[str]) -> None:
@@ -2911,7 +3038,14 @@ class Launchd(Starter):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_bytes(plistlib.dumps(agent))
         _call("launchctl", "bootout", "%s/%s" % (self.domain, PROGRAM))  # an older one, if there is one
+        for _ in range(5):  # it may still be on its way out
+            if _call("launchctl", "bootstrap", self.domain, str(self.path))[0] == 0:
+                return
+            time.sleep(OUT_WAIT)
         _need("launchctl", "bootstrap", self.domain, str(self.path))
+
+    def again(self) -> None:
+        _call("launchctl", "bootstrap", self.domain, str(self.path))
 
     def off(self) -> None:
         _call("launchctl", "bootout", "%s/%s" % (self.domain, PROGRAM))
@@ -2960,13 +3094,21 @@ class TaskScheduler(Starter):
         silent = Path(command[0]).with_name(Path(command[0]).name.replace("python", "pythonw"))
         if silent.exists():  # the one without a window
             command = [str(silent), *command[1:]]
-        file = state_folder() / "device" / "task.xml"
+        file, older = state_folder() / "device" / "task.xml", self.is_on()
         file.write_bytes(self.task(command, _account()))
         try:
             _need("schtasks", "/Create", "/TN", PROGRAM, "/XML", str(file), "/F")
         finally:
             _unlink(file)
+        if older:  # two of them would not run at once
+            _call("schtasks", "/End", "/TN", PROGRAM)
+            running, deadline = state_folder() / "device" / "running.lock", time.monotonic() + SERVICE_WAIT
+            while FileLock.held(running) and time.monotonic() < deadline:
+                time.sleep(0.1)
         _need("schtasks", "/Run", "/TN", PROGRAM)
+
+    def again(self) -> None:
+        _call("schtasks", "/Run", "/TN", PROGRAM)
 
     def off(self) -> None:
         _call("schtasks", "/End", "/TN", PROGRAM)
@@ -2987,6 +3129,7 @@ class TermuxBoot(Starter):
 
     def __init__(self) -> None:
         self.path = Path(os.path.expanduser("~")) / ".termux" / "boot" / PROGRAM
+        self.files = (self.path,)
 
     def on(self, command: List[str]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -3057,17 +3200,24 @@ def autostart(action: str, folder: Path) -> str:
         return "Autostart is off."
     if Pairing.load(folder / "pairing.json") is None:
         raise AutostartError("this machine is not paired yet. Start this program without `autostart` and pair it first")
-    another = FileLock.held(running) and not starter.is_on()
+    was_on = starter.is_on()
+    another = FileLock.held(running) and not was_on
+    kept = {path: path.read_bytes() for path in (program, settings, *starter.files) if path.exists()}
     try:
         # A copy of its own: this file may lie in a downloads folder or in a cache.
         write_private(program, Path(os.path.abspath(__file__)).read_text(encoding="utf-8"))
         write_private(settings, json.dumps({"path": command_environment().get("PATH", "")}))
         starter.on(_service_command(program, folder))
     except (AutostartError, OSError) as exc:
-        starter.off()
-        _unlink(program)
-        _unlink(settings)
-        raise AutostartError("%s" % exc) from None
+        if not was_on:
+            starter.off()
+            _unlink(program)
+            _unlink(settings)
+            raise AutostartError("%s" % exc) from None
+        for path, content in kept.items():
+            path.write_bytes(content)
+        starter.again()
+        raise AutostartError("%s. It is still on, as it was before" % exc) from None
     lines = ["From now on this program starts %s: %s, called %s." % (starter.when, starter.called, PROGRAM)]
     if another:
         lines.append("It runs already, from a terminal. To use the new one now, end it there and run this once more.")
@@ -3103,6 +3253,7 @@ def _prepare_service(home: Path) -> None:
 def run_service(home: str) -> int:
     """`_service HOME`: what the system starts. Gives 0 when it is not to be started again."""
     _prepare_service(Path(home))
+    heed_signals()
     folder = make_private(state_folder() / "device")
     log = Log(folder / "service.log")
     while True:
@@ -3116,13 +3267,15 @@ def run_service(home: str) -> int:
         except Exception:
             log.say(traceback.format_exc())
             time.sleep(SERVICE_PAUSE)
+        finally:
+            device.machine.unbroken.finish()
 
 
 # ==========================================================================================================
 # The command line
 # ==========================================================================================================
 def _describe(device: Device) -> str:
-    info, limits, pairing = machine_info(device.name), device.limits, device.pairing
+    info, limits, pairing = machine_info(device.name), device.machine.limits, device.pairing
     lines = ["%s %s on %s (%s, %s)" % (PROGRAM, VERSION, info["name"], info["system"], info["user"])]
     if pairing is None:
         lines.append("This machine is not paired.")
@@ -3199,6 +3352,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _work(device: Device, args: argparse.Namespace) -> int:
+    before = device.pairing
     try:
         if args.command == "pair":
             device.pair_by_line(args.line)
@@ -3206,6 +3360,9 @@ def _work(device: Device, args: argparse.Namespace) -> int:
             device.pair_by_code()
         elif device.pairing is None:
             device.pair_by_digits()
+        if device.pairing is not before and FileLock.held(device.folder / "running.lock"):
+            device.person.say("The program that is running here goes on with this pairing.")
+            return 0
         return device.serve()
     except (PairError, ValueError) as exc:
         device.person.say("Not paired: %s." % ("%s" % exc).rstrip("."))
@@ -3222,12 +3379,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_service(arguments[1])
     args = _parser().parse_args(arguments)
     device = Device(hub=args.hub or "", name=args.name, bluetooth=args.bluetooth or "")
+    running = device.folder / "running.lock"
     if args.read_only is not None or args.max_timeout is not None:
+        limits = device.machine.limits
         if args.read_only is not None:
-            device.limits.read_only = args.read_only
+            limits.read_only = args.read_only
         if args.max_timeout is not None:
-            device.limits.max_timeout = device.machine.jobs.max_timeout = args.max_timeout
-        device.limits.save(device.folder / "limits.json")
+            limits.max_timeout = args.max_timeout
+        limits.save(device.folder / "limits.json")
+        if args.command is None and FileLock.held(running):
+            print("Saved. The program that is running here goes by it from now on.")
+            return 0
     if args.command == "status":
         print(_describe(device))
         return 0
@@ -3239,21 +3401,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         return 0
     if args.command == "forget":
+        device.machine.jobs.stop_all()
         device.forget()
+        was_running, deadline = FileLock.held(running), time.monotonic() + 5 * WATCH_EVERY
+        while FileLock.held(running) and time.monotonic() < deadline:
+            time.sleep(0.1)
         print("This machine is not paired any more. The other computer still lists it: remove it there too.")
+        if was_running:
+            print(
+                "The program that was running here is still running: end it."
+                if FileLock.held(running)
+                else "The program that was running here has ended."
+            )
         return 0
     # In a thread of its own: on Windows, Ctrl+C does not wake a program that waits for the network.
     outcome: List[int] = []
     worker = threading.Thread(target=lambda: outcome.append(_work(device, args)), daemon=True)
+    heed_signals()
     worker.start()
     try:
         while worker.is_alive():
             worker.join(0.2)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         device.stop()
         worker.join(2.0)
-        device.machine.files.settle()
-        print("\nStopped. A job that was running goes on.")
+        device.machine.unbroken.finish()
+        device.person.say("\nStopped. A job that was running goes on.")
         return 0
     return outcome[0] if outcome else 1
 

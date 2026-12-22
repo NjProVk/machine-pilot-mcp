@@ -311,7 +311,15 @@ def _can_ask(ctx: Here) -> bool:
     return asking is not None and (asking.form is not None or asking.url is None)
 
 
+def _which(request: dict[str, Any]) -> str:
+    """The machine of a request, for the model: without what it says of itself."""
+    return (
+        str(request["address"]) if request["how"] == "ssh" else f"{request['machine']['name']} at {request['address']}"
+    )
+
+
 def _who(request: dict[str, Any]) -> str:
+    """The same for the person who is asked."""
     machine = request["machine"]
     if request["how"] == "ssh":
         return str(request["address"])
@@ -351,7 +359,7 @@ async def machine_add(
     state, request = await _state(ctx), found.request
     if request is None:
         return found.text
-    who, until = _who(request), time.strftime("%H:%M", time.localtime(request["until"]))
+    who, until = _which(request), time.strftime("%H:%M", time.localtime(request["until"]))
     in_a_terminal = f"The user can answer in a terminal on this computer: {device.HUB_PROGRAM} approve"
     if isinstance(answer, CancelledElicitation):
         return f"The user closed the question without an answer. {who} waits until {until}. {in_a_terminal}"
@@ -363,7 +371,7 @@ async def machine_add(
         return f"The user said no: {who} was not added."
     row = told["machine"]
     labelled = f" Labels: {', '.join(row['labels'])}." if row["labels"] else ""
-    return f"Added {row['name']} ({render.machine(row['info'])}).{labelled}"
+    return f"Added {row['name']}.{labelled}{render.framed(render.machine(row['info']))}"
 
 
 # The server ---------------------------------------------------------------------------------------------

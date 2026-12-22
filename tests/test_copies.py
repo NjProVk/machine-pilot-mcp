@@ -374,7 +374,8 @@ async def test_a_file_that_is_replaced_meanwhile_is_copied_anew(hub, web, monkey
 
 async def test_a_file_that_does_not_hold_still_is_told(hub, web, monkeypatch):
     grow(web["web1"], big=b"old" * 3000)
-    replacing(monkeypatch, web, 9, replace)
+    count = itertools.count(100)
+    replacing(monkeypatch, web, 9, lambda path: path.write_bytes(b"%d" % next(count) * 3000))
     part = (await copy(hub, "big", "big"))["parts"][0]
     assert (part["exit_code"], part["files"], part["size"]) == (1, 0, 0) and "changed" in part["words"]
     assert tree(web["web2"]) == {}
@@ -406,18 +407,70 @@ async def test_a_log_that_grows_is_copied_as_far_as_it_went(hub, web, monkeypatc
     assert tree(web["web2"])["big"].startswith(b"line\n" * 1000)
 
 
-async def test_a_disk_that_numbers_its_files_anew_each_time(hub, web, monkeypatch):
-    # As some of those do that are not a disk but a program: the shared one of a phone, sshfs.
-    grow(web["web1"], big=b"old" * 3000)
-    answer, numbers = AtHome.answer, itertools.count()
+@pytest.mark.parametrize("size", [9000, 700])
+async def test_a_mixture_is_never_said_to_be_a_copy(hub, web, monkeypatch, size):
+    # Somebody rewrites the file all the time, and no clock and no number of it tells that.
+    grow(web["web1"], big=b"0" * size)
+    answer, count = AtHome.answer, itertools.count(1)
 
-    def numbering(self, method, params):
-        result = answer(self, method, params)
-        return dict(result, identity=str(next(numbers))) if method == "file/read" else result
+    def rewriting(self, method, params):
+        if params["path"] == "big" and self.folder == web["web1"] and method in ("file/read", "file/digest"):
+            path = self.folder / "big"
+            before = path.stat()
+            with path.open("r+b") as stream:
+                stream.write(b"%d" % (next(count) % 10) * (size // 2))
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return answer(self, method, params)
 
     monkeypatch.setattr(copies, "PIECE", 1000)
-    monkeypatch.setattr(AtHome, "answer", numbering)
-    assert (await copy(hub, "big", "big"))["parts"][0]["exit_code"] == 0
+    monkeypatch.setattr(AtHome, "answer", rewriting)
+    if size == 700:  # one piece: only the machine itself can see that it is not the same at the next look
+        monkeypatch.setattr(device.Files, "_settled", staticmethod(lambda stream, begin, data: (data, False)))
+    part = (await copy(hub, "big", "big"))["parts"][0]
+    assert part["exit_code"] == 1 and "changed" in part["words"] and tree(web["web2"]) == {}
+
+
+async def test_a_large_folder_that_changes_while_it_is_listed(hub, web, monkeypatch):
+    monkeypatch.setattr(device, "MAX_ENTRIES", 10)
+    names = [f"f{number:03}" for number in range(100)]
+    grow(web["web1"], **{f"site__{name}": b"x" for name in names})
+    answer, count = AtHome.answer, itertools.count()
+
+    def moving(self, method, params):
+        result = answer(self, method, params)
+        if self.folder == web["web1"] and method == "file/read" and "entries" in result:
+            number = next(count)
+            (self.folder / "site" / names[number * 2]).unlink(missing_ok=True)  # one that was listed already
+        return result
+
+    monkeypatch.setattr(AtHome, "answer", moving)
+    await copy(hub, "site", "www")
+    copied = {name.partition("/")[2] for name in tree(web["web2"])}
+    assert set(names[40:]) <= copied
+
+
+async def test_a_target_that_goes_away_does_not_hold_up_the_others(hub, web, tmp_path, monkeypatch):
+    monkeypatch.setattr(copies, "LAG", 0.5)
+    monkeypatch.setattr(copies, "PIECE", 1000)
+    grow(tmp_path / "shared", site__big=b"x" * 5500, **{f"site__f{number}": b"y" for number in range(30)})
+    answer, back = AtHome.answer, threading.Event()
+
+    def leaving(self, method, params):
+        if self.folder == web["web2"] and params.get("offset") == 2000:
+            back.wait(60)  # its answer does not come
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", leaving)
+    try:
+        await copy(hub, "site", "www", source="local", to=("web1", "web2"), local=str(tmp_path / "shared"), wait=0)
+        await until(lambda: hub.calls.recent()[0]["parts"][0]["files"] == 31)
+        assert tree(web["web1"])["www/big"] == b"x" * 5500
+        assert hub.calls.recent()[0]["parts"][1]["state"] == "running"
+    finally:
+        back.set()
+    result = await hub.calls.read("j1", wait=60)
+    assert [(part["exit_code"], part["files"], part["size"]) for part in result["parts"]] == [(0, 31, 5530)] * 2
+    assert tree(web["web2"]) == tree(web["web1"])
 
 
 # This computer ------------------------------------------------------------------------------------------
@@ -434,6 +487,15 @@ async def test_files_of_this_computer_need_a_folder_that_was_named(hub, web, tmp
         result = await copy(hub, "note", path, source="web2", to=["local"], local=str(folder), overwrite=True)
         assert "--local-files" in why(result)
     assert (tmp_path / "secret").read_bytes() == b"key" and tree(web["web2"]) == {"note": b"x"}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="paths of Windows")
+@pytest.mark.parametrize("path", [r"\\127.0.0.1\x", "//127.0.0.1/x", r"/\127.0.0.1\x", r"\/127.0.0.1/x"])
+async def test_only_to_look_at_a_path_of_this_computer_goes_nowhere(hub, web, tmp_path, monkeypatch, path):
+    asked = []
+    monkeypatch.setattr(copies.os.path, "realpath", lambda given: asked.append(str(given)) or str(given))
+    assert "another computer" in why(await copy(hub, path, "x", source="local", local=str(tmp_path)))
+    assert not [one for one in asked if "127.0.0.1" in one]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="making a link needs rights on Windows")

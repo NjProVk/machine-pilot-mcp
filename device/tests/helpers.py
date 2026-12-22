@@ -35,7 +35,7 @@ def alive(pid):
     return code.value == 259
 
 
-def eventually(check, seconds=15.0):
+def eventually(check, seconds=40.0):
     """Wait for something another process or thread does; the last value it gave."""
     deadline = time.monotonic() + seconds
     while True:

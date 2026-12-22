@@ -1,8 +1,43 @@
 """Bytes from machines on their way to a reader: shared out, cut in neat places, made plain."""
 
+import machine_pilot_device as device
 import pytest
 
 from machine_pilot.hub import output
+
+HIDDEN = [
+    *("\u00ad", "\u034f", "\u061c", "\u115f", "\u1160", "\u17b4", "\u180b", "\u180e", "\u200b", "\u202e", "\u2060"),
+    *("\u206f", "\u2800", "\u3164", "\ufeff", "\uffa0", "\ufff0", "\ufff8", "\U0001bca0", "\U0001d173", "\U000e0001"),
+    *("\U000e0080", "\U000e00ff", "\U000e0100", "\U000e01ef", "\U000e01f0", "\U000e0fff"),
+    *("\u200d\u200c", "\ufe00\ufe01", "a\u200db", "\u0436\u200c\u0436"),  # a row, and between letters that need none
+    *("\ufe0f", "x\ufe0ey"),  # how to draw an emoji, where there is none
+]
+
+
+@pytest.mark.parametrize("hidden", HIDDEN, ids=ascii)
+def test_nothing_that_nobody_sees_is_left(hidden):
+    # Many characters in a row can hold a sentence that a person does not notice and a model reads.
+    text = f"a{hidden}b"
+    unseen = "".join(char for char in hidden if not char.isalpha() or char in "\u115f\u1160\u3164\uffa0")
+    for shown in (output.plain(text), output.visible(text), device.clean(text, 100)):
+        assert not [char for char in unseen if char in shown], ascii(shown)
+    assert "<U+" in output.visible(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",  # Persian: I want
+        "\u0915\u094d\u200d\u0937",  # Hindi
+        "\U0001f468\u200d\U0001f469\u200d\U0001f467",  # a family
+        "\u2764\ufe0f\u200d\U0001f525",  # a heart on fire
+        "\U0001f9d1\U0001f3fd\u200d\U0001f4bb",
+        "1\ufe0f\u20e3 \u2764\ufe0f \u2714\ufe0e",
+    ],
+    ids=["persian", "hindi", "family", "heart", "coder", "drawn"],
+)
+def test_words_and_emoji_that_need_joiners_keep_them(text):
+    assert output.plain(text) == text and output.visible(text) == text
 
 
 def test_small_outputs_are_whole_and_the_rest_is_shared():

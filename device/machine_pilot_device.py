@@ -341,12 +341,19 @@ def decode(line: bytes) -> Dict[str, Any]:
     return value
 
 
+# Characters that nobody sees, though Unicode counts them among letters and marks. With those that it calls control and
+# format characters they are what it names "default ignorable"; the last two are blanks.
+_UNNOTICED = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef\u3164\uffa0\u2800]"
+)
+
+
 def clean(text: Any, limit: int) -> str:
     """Text another machine sent, for a screen: one line, nothing that moves the cursor or turns the text
-    around, and no longer than the limit."""
+    around, nothing that is there and not seen, and no longer than the limit."""
     kept = "".join(
         " " if char.isspace() else char
-        for char in str(text if text is not None else "")
+        for char in _UNNOTICED.sub("", str(text if text is not None else ""))
         if char.isspace() or unicodedata.category(char)[0] != "C"
     )
     return " ".join(kept.split())[:limit].strip()
@@ -1226,14 +1233,19 @@ def _describe_entry(entry: "os.DirEntry[str]") -> Dict[str, Any]:
     return dict(more, name=name, kind=kind, size=size, modified=modified)
 
 
+def leads_elsewhere(path: str) -> bool:
+    """As \\\\server\\share does: Windows would go there at once, only to look, and introduce the user to whoever
+    answers."""
+    return sys.platform == "win32" and re.match(r"[\\/](?:[\\/]|\?\?)", path) is not None
+
+
 @contextlib.contextmanager
 def _place_of(path: Any) -> Iterator[Path]:
     """The place that a path means, from the home folder on when it does not say where it begins. What the system
     refuses there goes to the hub in the system's words."""
     if not isinstance(path, str) or not path or "\0" in path:
         raise RpcError(INVALID_PARAMS, "path is the path of a file or a folder")
-    if sys.platform == "win32" and re.match(r"[\\/](?:[\\/]|\?\?)", path):
-        # As in \\server\share: Windows would go there at once and introduce the user to whoever answers.
+    if leads_elsewhere(path):
         raise RpcError(INVALID_PARAMS, "a path to another computer is not opened here. If it is wanted, a command can")
     place = Path(os.path.join(os.path.expanduser("~"), os.path.expanduser(path)))
     try:
@@ -1261,9 +1273,12 @@ class Files:
 
     def answer(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         path, offset = params.get("path"), _number(params, "offset", 0, -(1 << 50), 1 << 50)
+        if method == "file/digest":
+            return self.digest(path, _number(params, "size", 0, 0, 1 << 60))
         if method == "file/read":
             limit, line = _number(params, "limit", 65536, 0, MAX_READ), _number(params, "line", 0, -(1 << 50), 1 << 50)
-            result = self.read(path, offset, limit, line, params.get("digest") is True)
+            digest, steady = params.get("digest") is True, params.get("steady") is True
+            result = self.read(path, offset, limit, line, digest, params.get("after"), steady)
             if "data" in result:
                 result["data"] = base64.b64encode(result["data"]).decode("ascii")
             return result
@@ -1285,34 +1300,82 @@ class Files:
 
     # Reading ---------------------------------------------------------------------------------------------
     def read(
-        self, path: Any, offset: int = 0, limit: int = 65536, line: int = 0, digest: bool = False
+        self,
+        path: Any,
+        offset: int = 0,
+        limit: int = 65536,
+        line: int = 0,
+        digest: bool = False,
+        after: Any = None,
+        steady: bool = False,
     ) -> Dict[str, Any]:
         """A part of a file, or of the list of what is in a folder, from the end when the offset is negative. With a
-        line it is the part that begins with that line: they count from 1, and from the end when negative."""
+        line it is the part that begins with that line: they count from 1, and from the end when negative. after: the
+        end of the page of a folder before this one. steady: what was there as a whole at one moment."""
         with _place_of(path) as place:
             info = os.stat(str(place))
             result: Dict[str, Any] = {"path": str(place), "modified": info.st_mtime}
             if sys.platform != "win32":
                 result["mode"] = stat.S_IMODE(info.st_mode) & 0o777
             if stat.S_ISDIR(info.st_mode):  # its entries are counted like lines
-                return dict(result, **self._list(place, offset if not line else line - (line > 0), limit))
+                return dict(result, **self._list(place, offset if not line else line - (line > 0), limit, after))
             if not stat.S_ISREG(info.st_mode):  # to read from a pipe or a device may take for ever
                 raise RpcError(FILE_FAILED, "%s is not a file" % place)
             with open(str(place), "rb") as stream:
-                info = os.fstat(stream.fileno())
-                result.update(modified=info.st_mtime, identity="%x-%x" % (info.st_dev, info.st_ino))
-                result.update(self._part(stream, info.st_size, offset, limit, line))
+                result.update(self._part(stream, os.fstat(stream.fileno()).st_size, offset, limit, line))
+                if steady:
+                    result["data"], result["steady"] = self._settled(stream, result["offset"], result["data"])
             if digest:
                 result["sha256"] = _digest(place) if info.st_size <= WHOLE else ""
             return result
 
     @staticmethod
-    def _list(place: Path, offset: int, limit: int) -> Dict[str, Any]:
+    def _settled(stream: BinaryIO, begin: int, data: bytes) -> Tuple[bytes, bool]:
+        """What stands there, once two looks in a row have seen the same: then the file had it all at one moment. Else
+        it could be half of one version and half of the next. Gives also whether that came about."""
+        for _ in range(5):
+            stream.seek(begin)
+            again = stream.read(len(data))
+            if again == data:
+                return data, True
+            data = again
+            time.sleep(0.005)
+        return data, False
+
+    @staticmethod
+    def digest(path: Any, size: int) -> Dict[str, Any]:
+        """The SHA-256 of the first so many bytes of a file, and how many there were."""
+        with _place_of(path) as place, open(str(place), "rb") as stream:
+            digest, count = hashlib.sha256(), 0
+            while count < size:
+                block = stream.read(min(BLOCK, size - count))
+                if not block:
+                    break
+                digest.update(block)
+                count += len(block)
+            return {"size": count, "sha256": digest.hexdigest()}
+
+    @staticmethod
+    def _list(place: Path, offset: int, limit: int, after: Any) -> Dict[str, Any]:
+        def order(name: str) -> Tuple[str, str]:
+            return name.casefold(), name
+
         with os.scandir(str(place)) as found:
-            entries = sorted(found, key=lambda entry: (entry.name.casefold(), entry.name))
-        begin = max(0, len(entries) + offset) if offset < 0 else min(offset, len(entries))
-        shown = [_describe_entry(entry) for entry in entries[begin : begin + min(limit, MAX_ENTRIES)]]
-        return {"kind": "folder", "size": len(entries), "offset": begin, "entries": shown}
+            entries = sorted(found, key=lambda entry: order(entry.name))
+        if after is None:
+            begin = max(0, len(entries) + offset) if offset < 0 else min(offset, len(entries))
+        else:
+            try:
+                last = order(os.fsdecode(bytes.fromhex(after)))
+            except (TypeError, ValueError):
+                raise RpcError(INVALID_PARAMS, "after is what `next` said on the page before") from None
+            begin = sum(order(entry.name) <= last for entry in entries)
+        page = entries[begin : begin + min(limit, MAX_ENTRIES)]
+        shown = [_describe_entry(entry) for entry in page]
+        result: Dict[str, Any] = {"kind": "folder", "size": len(entries), "offset": begin, "entries": shown}
+        if page and begin + len(page) < len(entries):
+            result["next"] = os.fsencode(page[-1].name).hex()
+        return result
 
     @staticmethod
     def _part(stream: BinaryIO, size: int, offset: int, limit: int, line: int) -> Dict[str, Any]:
@@ -1779,7 +1842,7 @@ class Machine:
             return self.jobs.stop(params.get("id"))
         if method == "job/list":
             return {"jobs": self.jobs.list()}
-        if method == "file/read":
+        if method in ("file/read", "file/digest"):
             self._note_reading(str(params.get("path")), params)
             return self.files.answer(method, params)
         raise RpcError(METHOD_NOT_FOUND, "this program does not know %s" % method)
@@ -2599,7 +2662,7 @@ class Device:
     def forget(self) -> None:
         self.pairing = None
         try:
-            (self.folder / "pairing.json").unlink()
+            _when_free((self.folder / "pairing.json").unlink)
         except FileNotFoundError:
             pass
 

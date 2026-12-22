@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import io
 import os
 import stat
 import subprocess
@@ -127,20 +128,72 @@ def test_a_file_whose_size_is_not_told(files):
     assert files.read("/proc/self/status", 0, 100, line=2)["line"] == 2
 
 
-def test_another_file_at_the_same_path_is_told(files, tmp_path):
-    path = tmp_path / "log"
-    path.write_bytes(b"one")
-    first = files.read(str(path), 0, 10)["identity"]
-    path.write_bytes(b"one and more")
-    assert files.read(str(path), 0, 10)["identity"] == first
-    (tmp_path / "new").write_bytes(b"two")
-    os.replace(str(tmp_path / "new"), str(path))
-    assert files.read(str(path), 0, 10)["identity"] != first
+def test_a_piece_that_changes_while_it_is_read_is_read_again(files, tmp_path, monkeypatch):
+    # Else it could be half of one version and half of the next.
+    path, looks = tmp_path / "conf", []
+    path.write_bytes(b"old" * 100)
+    settled = device.Files._settled
+
+    def rewriting(stream, begin, data):
+        if len(looks) < 1:
+            looks.append(data)
+            path.write_bytes(b"new" * 100)
+        return settled(stream, begin, data)
+
+    monkeypatch.setattr(device.Files, "_settled", staticmethod(rewriting))
+    seen = files.read(str(path), 0, 1000, steady=True)
+    assert looks == [b"old" * 100] and (seen["data"], seen["steady"]) == (b"new" * 100, True)
+    assert "steady" not in files.read(str(path), 0, 1000)
+
+
+def test_a_file_that_never_holds_still_is_told(files, monkeypatch):
+    class Restless(io.BytesIO):
+        def read(self, size=-1):
+            self.count = getattr(self, "count", 0) + 1
+            return b"%d" % (self.count % 10) * 3
+
+    data, steady = device.Files._settled(Restless(), 0, b"abc")
+    assert len(data) == 3 and steady is False
+
+
+def test_the_digest_of_the_beginning_of_a_file(files, tmp_path):
+    (tmp_path / "log").write_bytes(b"line\n" * 1000)
+    assert files.digest(str(tmp_path / "log"), 5000) == {"size": 5000, "sha256": sha(b"line\n" * 1000)}
+    assert files.digest(str(tmp_path / "log"), 5) == {"size": 5, "sha256": sha(b"line\n")}
+    assert files.digest(str(tmp_path / "log"), 9999)["size"] == 5000  # it is shorter now
+    with pytest.raises(device.RpcError):
+        files.digest(str(tmp_path), 5)
+
+
+def test_a_folder_is_paged_by_name(files, tmp_path):
+    # What is added or removed between two pages must not hide a file that nobody touched.
+    names = ["f%02d" % number for number in range(10)]
+    for name in names:
+        (tmp_path / name).write_bytes(b"")
+    first = files.read(str(tmp_path), 0, 4)
+    for name in ("f01", "f02"):
+        (tmp_path / name).unlink()
+    (tmp_path / "a-new-one").write_bytes(b"")
+    second = files.read(str(tmp_path), 0, 4, after=first["next"])
+    third = files.read(str(tmp_path), 0, 4, after=second["next"])
+    found = [entry["name"] for page in (first, second, third) for entry in page["entries"]]
+    assert found == names and "next" not in third
+    with pytest.raises(device.RpcError) as refused:
+        files.read(str(tmp_path), after="nonsense")
+    assert refused.value.code == device.INVALID_PARAMS
 
 
 @pytest.mark.skipif(os.name != "nt", reason="paths of Windows")
 @pytest.mark.parametrize(
-    "path", [r"\\127.0.0.1\none\x", "//127.0.0.1/none/x", r"\\?\UNC\127.0.0.1\none\x", r"\??\C:\x", r"\\.\pipe\x"]
+    "path",
+    [
+        r"\\127.0.0.1\none\x",
+        "//127.0.0.1/none/x",
+        r"/\127.0.0.1/none/x",
+        r"\\?\UNC\127.0.0.1\none\x",
+        r"\??\C:\x",
+        r"\\.\pipe\x",
+    ],
 )
 def test_a_path_does_not_lead_to_another_computer(files, path):
     # Windows would go there at once, and introduce the user to whoever answers.

@@ -368,6 +368,15 @@ def test_forgetting_ends_the_program_that_is_running(hub, program, watchful, cap
     assert "has ended" in capsys.readouterr().out
 
 
+def test_a_pairing_that_is_being_read_is_forgotten_all_the_same(program):
+    # The running program looks into that file all the time, and Windows removes no file that is open.
+    path = program.folder / "pairing.json"
+    with path.open("rb"):
+        forgetting = Running(program.forget)
+        time.sleep(0.2)
+    assert forgetting.end().error is None and not path.exists()
+
+
 def test_after_forgetting_not_one_more_request_is_answered(hub, program, monkeypatch):
     monkeypatch.setattr(device, "WATCH_EVERY", 60.0)  # so that only the request itself can notice
     Running(program.serve)

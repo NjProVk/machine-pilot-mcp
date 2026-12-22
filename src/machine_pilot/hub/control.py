@@ -470,7 +470,8 @@ class Control:
         pairing = self.hub.pairing
         return {
             "requests": [request.public() for request in pairing.waiting.values()],
-            "ended": pairing.ended,
+            # For the person in a terminal who is being asked about it.
+            "ended": {one: f"{why}: {words}" if words else why for one, (why, words) in pairing.ended.items()},
             "window_until": pairing.window_until if pairing.window_open else 0,
             "closed": pairing.closed,
         }

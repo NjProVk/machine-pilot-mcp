@@ -101,7 +101,7 @@ class Pairing:
         self.identity, self.machines, self.changed = identity, machines, changed
         self.hub_name, self.port = hub_name, port
         self.waiting: dict[str, Request] = {}
-        self.ended: dict[str, str] = {}  # the latest requests that wait no more, and why
+        self.ended: dict[str, tuple[str, str]] = {}  # the latest requests that wait no more: why, and what was said
         self.window_until = 0.0
         self.closed = ""  # why the window was closed early, if it was not a person who did it
         self._numbers = itertools.count(1)
@@ -180,8 +180,10 @@ class Pairing:
         not wait any more, or when its own user says no. The same answer may come twice."""
         request = self.waiting.get(request_id)
         if request is None:
-            why = self.ended.get(request_id)
-            raise NoRequest(f"it does not wait any more: {why}" if why else f"no machine waits as {request_id}")
+            if request_id not in self.ended:
+                raise NoRequest(f"no machine waits as {request_id}")
+            why, words = self.ended[request_id]
+            raise NoRequest(f"it does not wait any more: {why}", words)
         if request.answer.done():
             if request.answer.result() != yes:
                 raise NoRequest("this machine has had its answer already")
@@ -314,7 +316,7 @@ class Pairing:
     def finish(self, request: Request, why: str, machine: Machine | None = None, words: str = "") -> None:
         """A request waits no more. Whoever answered it hears how it ended."""
         self.waiting.pop(request.id, None)
-        self.ended[request.id] = f"{why}: {words}" if words else why  # only a person reads this
+        self.ended[request.id] = why, words
         for old in list(self.ended)[:-MAX_ATTEMPTS]:
             del self.ended[old]
         if machine is not None:

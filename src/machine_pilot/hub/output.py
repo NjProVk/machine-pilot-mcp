@@ -63,15 +63,22 @@ def decode(data: bytes, encoding: str) -> str:
 # can hold a whole text that a terminal would not show: of those only the characters go that nobody sees.
 _SEQUENCES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _COLOURS = re.compile(r"\x1b\[[0-9;:]*m")
+# The two joiners: words of some scripts and many emoji need one between two characters. Elsewhere, or in a row, they
+# have nothing to join.
+_JOINED = (
+    "[\u0600-\u10ff\u1780-\u1cff\u20e3\u2190-\u2bff\ua800-\uabff\ufb50-\ufdff\ufe0f\ufe70-\ufefc\U00010a00-\U0001faff]"
+)
 # Control characters, and those that are not seen or turn the text around: a person would not notice them, and a
-# model would read what they hide. The two joiners stay: words of some languages and many emoji need them.
+# model would read what they hide. All that Unicode calls "default ignorable" is among them.
 _UNSEEN = re.compile(
     "[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f"
-    "\u2028-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\ufff9-\ufffb\U0001d173-\U0001d17a\U000e0000-\U000e007f]"
+    "\u2028-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\ufff0-\ufffb\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    "\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]"
+    f"|(?<!{_JOINED})[\u200c\u200d]|[\u200c\u200d](?!{_JOINED})"
 )
-# One of these after a character says how to draw it, as with many emoji. A row of them can hold a message.
-_VARIATIONS = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]+")
-_DRAWN = ("\ufe0e", "\ufe0f")
+# One of these after a character says how to draw it. Of an emoji that is worth something; elsewhere they are not seen.
+_EMOJI = "[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u2bff\u3030\u303d\u3297\u3299\U0001f000-\U0001faff]"
+_VARIATIONS = re.compile(f"[\ufe00-\ufe0d\U000e0100-\U000e01ef]|(?<!{_EMOJI})[\ufe0e\ufe0f](?!\u20e3)")
 
 
 def _written(found: re.Match[str]) -> str:
@@ -81,11 +88,11 @@ def _written(found: re.Match[str]) -> str:
 def visible(text: str) -> str:
     """The text of a file as it is, without colours, and with whatever else nobody would see written out."""
     text = _UNSEEN.sub(_written, _COLOURS.sub("", text).replace("\r\n", "\n"))
-    return _VARIATIONS.sub(lambda found: found[0] if found[0] in _DRAWN else _written(found), text)
+    return _VARIATIONS.sub(_written, text)
 
 
 def plain(text: str) -> str:
     """The text as it would look when the command was done: no colours, and of a progress bar only its last state."""
-    text = _VARIATIONS.sub(lambda found: found[0] if found[0] in _DRAWN else "", _SEQUENCES.sub("", text))
+    text = _VARIATIONS.sub("", _SEQUENCES.sub("", text))
     lines = text.replace("\u2800", " ").split("\n")
     return "\n".join(_UNSEEN.sub("", line.rstrip("\r").rpartition("\r")[2]) for line in lines)

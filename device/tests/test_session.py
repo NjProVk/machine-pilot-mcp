@@ -335,7 +335,8 @@ def test_after_forgetting_not_one_more_request_is_answered(hub, program, monkeyp
     assert refused["code"] == device.REVOKED and program.machine.jobs.list() == []
 
 
-def test_a_pairing_that_is_gone_is_not_written_again(hub, program, watchful):
+def test_a_pairing_that_is_gone_is_not_written_again(hub, program, monkeypatch):
+    monkeypatch.setattr(device, "WATCH_EVERY", 60.0)
     program.pairing.addresses = ["127.0.0.9", "127.0.0.1"]  # it finds the hub at the second and would note that
     dial = program._dial
 
@@ -345,8 +346,10 @@ def test_a_pairing_that_is_gone_is_not_written_again(hub, program, watchful):
 
     program._dial = forgetting
     serving = Running(program.serve)
-    welcome(hub)
-    assert serving.end().value == 3 and not (program.folder / "pairing.json").exists()
+    caller, _ = welcome(hub)
+    assert program.pairing.addresses[0] == "127.0.0.1" and not (program.folder / "pairing.json").exists()
+    caller.close()
+    assert serving.end().value == 3
 
 
 def test_forgetting_ends_a_program_that_only_waits_for_its_hub(hub, program, watchful, monkeypatch):
@@ -403,19 +406,28 @@ def test_whoever_pairs_beside_the_running_program_is_told_that_it_goes_on(hub, p
     assert "running here" in capsys.readouterr().out
 
 
-def test_new_limits_hold_at_once_and_the_hub_hears_of_them(hub, program, watchful, capsys):
+def test_new_limits_hold_for_the_next_request(hub, program, monkeypatch, capsys):
+    monkeypatch.setattr(device, "WATCH_EVERY", 60.0)
     Running(program.serve)
     caller, _ = welcome(hub)
     assert device.main(["--read-only"]) == 0 and "goes by it from now on" in capsys.readouterr().out
-    refused = caller.ask(1, "job/start", id="job-aaaa-1", command="echo hi").get("error")
-    assert refused and refused["code"] == device.NOT_ALLOWED
-    caller, hello = welcome(hub)
-    assert hello["allows"] == ["read"] and "Not connected" not in program.person.text
+    assert caller.ask(1, "job/start", id="job-aaaa-1", command="echo hi")["error"]["code"] == device.NOT_ALLOWED
     assert device.main(["--full-access", "--max-timeout", "1"]) == 0
+    caller.ask(2, "job/start", id="job-aaaa-2", command=python("import time; time.sleep(60)"))
+    assert caller.ask(3, "job/read", id="job-aaaa-2", wait=30, until="end")["result"]["reason"] == "time"
+
+
+def test_the_hub_hears_of_new_limits(hub, program, watchful):
+    Running(program.serve)
+    callers = [welcome(hub)[0]]
+    assert device.main(["--read-only"]) == 0
     caller, hello = welcome(hub)
-    assert "run" in hello["allows"] and hello["max_timeout"] == 1
-    caller.ask(1, "job/start", id="job-aaaa-2", command=python("import time; time.sleep(60)"))
-    assert caller.ask(2, "job/read", id="job-aaaa-2", wait=30, until="end")["result"]["reason"] == "time"
+    callers.append(caller)
+    assert hello["allows"] == ["read"] and "Not connected" not in program.person.text
+    assert device.main(["--full-access", "--max-timeout", "7"]) == 0
+    caller, hello = welcome(hub)
+    callers.append(caller)
+    assert "run" in hello["allows"] and hello["max_timeout"] == 7
 
 
 def test_limits_that_cannot_be_read_allow_less_and_not_more(program):

@@ -1705,7 +1705,7 @@ class Files:
             except (FileExistsError, NotADirectoryError):
                 if place.is_dir():
                     return {"path": str(place), "created": False}
-                wrong = next(one for one in (place, *place.parents) if os.path.lexists(str(one)))
+                wrong = next((one for one in (place, *place.parents) if os.path.lexists(str(one))), place)
                 raise RpcError(EXISTS, "%s is there already and is not a folder" % wrong) from None
             return {"path": str(place), "created": True}
 

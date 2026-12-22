@@ -8,6 +8,7 @@ import time
 import machine_pilot_device as device
 import pytest
 from bench import call, in_thread, paired, until
+from helpers import eventually
 from people import Running, thinking
 
 from machine_pilot.hub import links, pairing
@@ -147,8 +148,8 @@ async def test_a_name_from_the_network_cannot_talk_the_user_into_a_yes(hub):
         with call(hub) as link:
             link.ask("pair/request", 10, protocols=[1], machine=machine, commit=device.commitment(b"a" * 16))
             link.ask("pair/reveal", 10, nonce=(b"a" * 16).hex())
-            request = next(iter(hub.pairing.waiting.values()))
-            return request.machine
+            assert eventually(lambda: hub.pairing.waiting)  # the answer may be here a moment before that
+            return next(iter(hub.pairing.waiting.values())).machine
 
     seen = await in_thread(enter)
     assert (

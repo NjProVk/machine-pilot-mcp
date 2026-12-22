@@ -110,7 +110,13 @@ class AtHome:
 
 
 async def in_thread(call, *arguments):
-    return await asyncio.to_thread(call, *arguments)
+    def run():
+        try:
+            return call(*arguments)
+        except StopIteration:  # asyncio cannot hand this one over: the test would wait for ever
+            raise AssertionError("there was nothing to take") from None
+
+    return await asyncio.to_thread(run)
 
 
 async def until(check, seconds=20.0):

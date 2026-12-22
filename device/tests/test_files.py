@@ -582,7 +582,7 @@ def test_a_folder_that_others_may_not_enter_stays_one(files, tmp_path):
     assert stat.S_IMODE((tmp_path / "copy").stat().st_mode) == 0o700  # it was there already
 
 
-def test_folders_are_made(files, tmp_path):
+def test_folders_are_made(files, tmp_path, monkeypatch):
     made = files.make_folder(str(tmp_path / "a" / "b"))
     assert made == {"path": str(tmp_path / "a" / "b"), "created": True}
     assert files.make_folder(str(tmp_path / "a" / "b"))["created"] is False
@@ -593,3 +593,6 @@ def test_folders_are_made(files, tmp_path):
     with pytest.raises(device.RpcError) as refused:
         files.make_folder(str(tmp_path / "file" / "inner" / "more"))
     assert refused.value.code == device.EXISTS and "inner" not in str(refused.value)
+    monkeypatch.setattr(os.path, "lexists", lambda path: False)  # whatever was in the way has gone at this moment
+    with pytest.raises(device.RpcError, match="not a folder"):
+        files.make_folder(str(tmp_path / "file"))

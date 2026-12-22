@@ -86,7 +86,7 @@ async def test_a_command_from_the_question_to_the_answer(client, hub, programs):
     await paired(hub, programs, "web1")
     await paired(hub, programs, "web2")
     listed = (await told(client, "machine_list")).splitlines()
-    assert listed[0] == "2 machines" and listed[1].startswith("web1 · ")
+    assert listed[0] == "2 machines" and listed[2].startswith("web1 · ")
     text = await told(client, "machine_run", command="echo hello", on=["web1", "web2"])
     assert re.fullmatch(r"j1 · web1, web2 · exit 0 · [\d.]+ s\n\[output (\w{6})\]\nhello\n\[end \1\]", text)
     assert "j1 · echo hello · web1, web2 exit 0" in await told(client, "machine_job")
@@ -286,7 +286,7 @@ async def test_a_server_that_a_model_asks_for_needs_the_users_yes(served, hub, s
     user = User(True)
     async with connected(era, elicitation_callback=user) as client:
         text = await told(client, "machine_add", ssh="maria@web1", name="front", labels=["prod"])
-        assert text.startswith("Added front (") and "prod" in text and "maria@web1" in user.questions[0]
+        assert text.startswith("Added front. Labels: prod.") and "maria@web1" in user.questions[0]
         # A label decides which programs may use the machine, and it was the model that chose it.
         assert "as front" in user.questions[0] and "prod" in user.questions[0]
         assert "exit 0" in await told(client, "machine_run", command="echo hi", on=["front"])

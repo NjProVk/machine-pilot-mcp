@@ -1,5 +1,6 @@
 """Commands as jobs: started once, read from any place, stopped whole, alive without the program."""
 
+import errno
 import json
 import os
 import subprocess
@@ -411,3 +412,16 @@ def test_a_start_that_was_given_up_does_not_happen_later(tmp_path, jobs, monkeyp
     jobs._children[0].wait(30)
     time.sleep(0.5)
     assert not trace.exists() and jobs.status("job-00000001")["reason"] == "failed"
+
+
+@pytest.mark.parametrize("step", ["write_private", "_supervisor"])
+def test_a_start_for_which_there_is_no_room_can_be_repeated(jobs, monkeypatch, step):
+    def full(*_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(device if step == "write_private" else device.JobStore, step, full)
+    with pytest.raises(device.RpcError, match="could not be started: No space left"):
+        jobs.start("job-00000001", "echo hi")
+    assert jobs.list() == []
+    monkeypatch.undo()
+    assert run(jobs, "echo hi")["exit_code"] == 0

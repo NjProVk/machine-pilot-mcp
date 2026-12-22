@@ -146,14 +146,36 @@ def test_a_piece_that_changes_while_it_is_read_is_read_again(files, tmp_path, mo
     assert "steady" not in files.read(str(path), 0, 1000)
 
 
-def test_a_file_that_never_holds_still_is_told(files, monkeypatch):
-    class Restless(io.BytesIO):
+def test_a_file_that_never_holds_still_is_told(files, tmp_path):
+    class Restless(io.FileIO):
         def read(self, size=-1):
             self.count = getattr(self, "count", 0) + 1
             return b"%d" % (self.count % 10) * 3
 
-    data, steady = device.Files._settled(Restless(), 0, b"abc")
+    (tmp_path / "file").write_bytes(b"abc")
+    with Restless(str(tmp_path / "file")) as stream:
+        data, steady = device.Files._settled(stream, 0, b"abc")
     assert len(data) == 3 and steady is False
+
+
+def test_a_file_that_somebody_is_writing_is_waited_for(files, tmp_path):
+    # Two looks one right after the other would see the same half.
+    path = tmp_path / "conf"
+    path.write_bytes(b"old" * 1000)
+
+    def rewrite():
+        with path.open("r+b") as stream:
+            for _ in range(20):
+                stream.write(b"new" * 50)
+                stream.flush()
+                time.sleep(0.01)
+
+    writing = threading.Thread(target=rewrite)
+    writing.start()
+    time.sleep(0.05)
+    seen = files.read(str(path), 0, 10000, steady=True)
+    writing.join()
+    assert seen["data"] == b"new" * 1000 and seen["steady"] is True
 
 
 def test_the_digest_of_the_beginning_of_a_file(files, tmp_path):

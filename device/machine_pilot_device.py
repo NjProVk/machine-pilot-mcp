@@ -408,9 +408,13 @@ def write_private(path: Path, text: str) -> None:
     """The whole file or nothing of it, for this user only."""
     temporary = path.with_name("%s.%d-%d.tmp" % (path.name, os.getpid(), threading.get_ident()))
     handle = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-        stream.write(text)
-    _when_free(lambda: os.replace(str(temporary), str(path)))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        _when_free(lambda: os.replace(str(temporary), str(path)))
+    except OSError:
+        _unlink(temporary)
+        raise
 
 
 def append(path: Path, line: str) -> None:
@@ -652,9 +656,13 @@ class JobStore:
                 return dict(self.status(job_id), new=False)
             except FileNotFoundError:
                 continue  # another hub has cleaned up here at this very moment
-        announce()
-        write_private(folder / "job.json", json.dumps(job))
-        child = self._supervisor(folder)
+        try:
+            announce()
+            write_private(folder / "job.json", json.dumps(job))
+            child = self._supervisor(folder)
+        except OSError as exc:
+            shutil.rmtree(str(folder), ignore_errors=True)  # nothing has begun: whoever asks again may have more luck
+            raise RpcError(INTERNAL_ERROR, "it could not be started: %s" % (exc.strerror or exc)) from None
         self._prune()
         self._children = [other for other in self._children if other.poll() is None] + [child]
         deadline, again = time.monotonic() + START_WAIT, True
@@ -1333,13 +1341,14 @@ class Files:
     def _settled(stream: BinaryIO, begin: int, data: bytes) -> Tuple[bytes, bool]:
         """What stands there, once two looks in a row have seen the same: then the file had it all at one moment. Else
         it could be half of one version and half of the next. Gives also whether that came about."""
-        for _ in range(5):
+        for _ in range(10):
+            if abs(time.time() - os.fstat(stream.fileno()).st_mtime) < 0.3:
+                time.sleep(0.1)  # somebody may be in the middle of writing it
             stream.seek(begin)
             again = stream.read(len(data))
             if again == data:
                 return data, True
             data = again
-            time.sleep(0.005)
         return data, False
 
     @staticmethod

@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 
 import machine_pilot_device as device
 import pytest
@@ -132,6 +133,29 @@ async def test_a_code_adds_the_machine_after_a_yes(typed, hub, programs, tmp_pat
     assert [row.name for row in hub.machines.rows] == ["maria-phone"] and "phone" in person.questions[0]
     command = typed("approve", person=Someone())
     assert await command.end() == 0 and "No machine is waiting" in command.out
+
+
+@pytest.mark.parametrize("back", [True, False])
+async def test_a_machine_that_goes_away_just_as_the_command_ends(typed, hub, programs, monkeypatch, back):
+    # Its exit code is known, and not all that it wrote has come.
+    monkeypatch.setattr(cli, "REST_WAIT", 20.0 if back else 0.5)
+    program, _ = await paired(hub, programs, "web1")
+    answer, gone = program.device.machine.answer, threading.Event()
+
+    def leaving(method, params, over):
+        result = answer(method, params, over)
+        if method == "job/read" and params["limit"] and result["state"] == "ended" and not gone.is_set():
+            gone.set()
+            program.device._link.close() if back else program.device.stop()  # before this answer has left
+        return result
+
+    program.device.machine.answer = leaving
+    command = typed("run", "web1", python("print('hello')"))
+    assert await command.end() == 0 and gone.is_set()
+    if back:
+        assert command.out == "hello\n"
+    else:
+        assert not command.out and "its output is on the machine, which is not connected" in command.err
 
 
 async def test_a_server_is_added_and_removed(typed, hub, servers, tmp_path):

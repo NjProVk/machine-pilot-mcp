@@ -21,6 +21,7 @@ from .client import HubClient, HubError
 PROGRAM = device.HUB_PROGRAM
 LOOK_EVERY = 0.3
 OUTPUT_AT_ONCE = 256 * 1024
+REST_WAIT = 60.0  # for a machine that went away when its command had ended, and has not given all of the output
 
 
 class Trouble(Exception):
@@ -264,10 +265,11 @@ async def run(hub: HubClient, args: argparse.Namespace) -> int:
 
 async def _show_as_it_comes(hub: HubClient, call: dict[str, Any]) -> int:
     """One machine: its output while the command runs, and its exit code as this program's own."""
-    place, connected = 0, True
+    place, connected, ended = 0, True, 0.0
     while True:
         call = await hub.call("job/read", job=call["job"], offset=place, wait=0.5, budget=OUTPUT_AT_ONCE)
-        part, size = call["parts"][0], place
+        part = call["parts"][0]
+        size = part["size"]
         if part["output"] is not None:
             output = call["outputs"][part["output"]]
             shown, size = output["pieces"][0], output["size"]
@@ -276,10 +278,15 @@ async def _show_as_it_comes(hub: HubClient, call: dict[str, Any]) -> int:
             sys.stdout.write(shown["text"])
             sys.stdout.flush()
             place = shown["next"]
-        if part["state"] in ("ended", "skipped") and place >= size:
-            if part["no_output"]:
-                note(f"[{part['name']}: {part['no_output']}]")
-            break
+        if part["state"] in ("ended", "skipped"):
+            ended = ended or time.monotonic()
+            if place >= size:
+                break
+            if part["output"] is None:
+                if (part["connected"] and part["no_output"]) or time.monotonic() - ended > REST_WAIT:
+                    note(f"[{part['name']}: {part['no_output'] or 'the rest of its output did not come'}]")
+                    break
+                await asyncio.sleep(0.3)
         if part["connected"] != connected:
             connected = part["connected"]
             note(f"[{part['name']} is back]" if connected else f"[{part['name']} is not connected now: waiting for it]")

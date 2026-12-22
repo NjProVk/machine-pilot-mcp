@@ -98,6 +98,19 @@ def test_what_was_decided_is_read_while_it_is_written(tmp_path):
     assert [one.name for one in tmp_path.iterdir()] == ["limits.json"]
 
 
+def test_a_file_that_could_not_be_written_leaves_nothing(tmp_path, monkeypatch):
+    path = tmp_path / "limits.json"
+    device.write_private(path, "old")
+
+    def full(*_):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(device.os, "replace", full)
+    with pytest.raises(OSError, match="No space"):
+        device.write_private(path, "new")
+    assert [one.name for one in tmp_path.iterdir()] == ["limits.json"] and path.read_text() == "old"
+
+
 def test_status_and_forget_with_a_pairing():
     folder = device.make_private(device.state_folder() / "device")
     device.Pairing(b"f" * 32, ["10.0.0.2"], 47900, "m1", "topsecret", "DESK").save(folder / "pairing.json")

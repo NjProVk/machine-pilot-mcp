@@ -744,11 +744,14 @@ class Calls:
         why, unless how the part stands says that already."""
         if part.state not in ("running", "ended") or part.reason == "failed" or part.machine == copies.LOCAL:
             return ""
-        away = "its output is on the machine, which is not connected" if part.over else ""
+
+        def away() -> str:
+            return "its output is on the machine, which is not connected" if part.over else ""
+
         row = self.machines.get(part.machine)
         link = await self.machines.fetch(row)
         if link is None:
-            return away
+            return away()
         encoding = row.info.get("encoding", "utf-8") if row else "utf-8"
         try:
             status = await link.ask("job/read", id=part.job, offset=offset or 0, limit=budget)
@@ -759,7 +762,7 @@ class Calls:
                 rest = part.size - pieces[0].next
                 pieces.append(_piece(await link.ask("job/read", id=part.job, offset=-min(budget, rest), limit=budget)))
         except LinkLost:
-            return away
+            return away()
         except RpcError as exc:
             if exc.code == device.BUSY:
                 return "the machine is too busy to give its output now"

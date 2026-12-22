@@ -129,6 +129,8 @@ The state of a command is the machine's. It stays right when the hub, the client
 | `it could not start` | such as a `cwd` that is not there; the reason follows |
 | `how it ended is not known` | the machine was restarted in the middle of it |
 | `something it started still runs` | the command has ended and left a process in the background, which `stop` ends |
+| `its output is on the machine, which is not connected` | how it ended is known here; ask again when the machine is back |
+| `the machine no longer has its output` | a machine keeps the outputs of its last 100 commands, for seven days |
 
 ## machine_read
 

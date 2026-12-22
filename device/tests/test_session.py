@@ -5,6 +5,7 @@ import base64
 import hashlib
 import os
 import socket
+import sys
 import threading
 import time
 
@@ -344,6 +345,30 @@ def test_a_machine_that_was_asleep_connects_anew_at_once(hub, program, monkeypat
     assert hello["id"] == "m1" and hub.quiet(1.0) and before is not after  # once
 
 
+def test_a_console_that_takes_nothing_does_not_keep_the_machine_away(hub, program, monkeypatch):
+    # Somebody has marked text in the window when the connection broke, and has gone to lunch.
+    free = threading.Event()
+
+    class Console:
+        def write(self, text):
+            free.wait(60)
+
+        def flush(self):
+            pass
+
+    program.person = device.Person()
+    program.machine.say = program.person.tell
+    monkeypatch.setattr(sys, "stdout", Console())
+    Running(program.serve)
+    try:
+        for _ in range(2):
+            caller, _ = welcome(hub)
+            assert caller.ask(1, "folder/make", path=str(program.folder / "new"))["result"]
+            caller.close()
+    finally:
+        free.set()
+
+
 def test_the_program_runs_once_on_a_machine(hub, program):
     Running(program.serve)
     welcome(hub)
@@ -497,6 +522,7 @@ def test_no_way_of_reading_is_left_out_of_the_journal(hub, program, tmp_path):
         caller.ask(number, "file/read", path=str(file), **how)
     for offset in (100, 200, 300):  # a long file is read in many pieces: that is told once
         caller.ask(offset, "file/read", path=str(path.with_name("key1")), offset=offset)
+    caller.ask(400, "file/digest", path=str(path.with_name("key1")), size=400)  # and so ends its copying
     journal = (program.folder / "journal.log").read_text(encoding="utf-8")
     assert [journal.count("key%d" % number) for number in range(4)] == [1, 1, 1, 1]
 

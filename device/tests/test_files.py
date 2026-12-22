@@ -183,7 +183,7 @@ def test_the_digest_of_the_beginning_of_a_file(files, tmp_path):
     assert files.digest(str(tmp_path / "log"), 5000) == {"size": 5000, "sha256": sha(b"line\n" * 1000)}
     assert files.digest(str(tmp_path / "log"), 5) == {"size": 5, "sha256": sha(b"line\n")}
     assert files.digest(str(tmp_path / "log"), 9999)["size"] == 5000  # it is shorter now
-    with pytest.raises(device.RpcError):
+    with pytest.raises(device.RpcError, match="is not a file"):
         files.digest(str(tmp_path), 5)
 
 
@@ -353,6 +353,17 @@ def test_a_file_that_changed_since_it_was_read_is_left_alone(files, tmp_path):
     with pytest.raises(device.RpcError) as refused:
         write(files, tmp_path / "gone", b"x", identifier="write-0003", if_sha256=sha(b"old"))
     assert refused.value.code == device.CHANGED
+
+
+def test_whoever_has_to_wait_too_long_for_another_writer_loses_nothing(files, tmp_path, monkeypatch):
+    files.write(str(tmp_path / "file"), "write-0001", 0, b"abc", False)
+    with monkeypatch.context() as patch:
+        patch.setattr(device.FileLock, "acquire", lambda self, **_: False)
+        with pytest.raises(device.RpcError) as refused:
+            files.write(str(tmp_path / "file"), "write-0001", 3, b"def", True, sha256=sha(b"abcdef"))
+    assert refused.value.code == device.BUSY  # so the hub asks again
+    told = files.write(str(tmp_path / "file"), "write-0001", 3, b"def", True, sha256=sha(b"abcdef"))
+    assert told["result"] == "created" and (tmp_path / "file").read_bytes() == b"abcdef"
 
 
 def test_two_who_edit_a_file_at_once_do_not_undo_each_other(files, tmp_path, monkeypatch):

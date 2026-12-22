@@ -1354,14 +1354,17 @@ class Files:
     @staticmethod
     def digest(path: Any, size: int) -> Dict[str, Any]:
         """The SHA-256 of the first so many bytes of a file, and how many there were."""
-        with _place_of(path) as place, open(str(place), "rb") as stream:
+        with _place_of(path) as place:
+            if not stat.S_ISREG(os.stat(str(place)).st_mode):
+                raise RpcError(FILE_FAILED, "%s is not a file" % place)
             digest, count = hashlib.sha256(), 0
-            while count < size:
-                block = stream.read(min(BLOCK, size - count))
-                if not block:
-                    break
-                digest.update(block)
-                count += len(block)
+            with open(str(place), "rb") as stream:
+                while count < size:
+                    block = stream.read(min(BLOCK, size - count))
+                    if not block:
+                        break
+                    digest.update(block)
+                    count += len(block)
             return {"size": count, "sha256": digest.hexdigest()}
 
     @staticmethod
@@ -1455,7 +1458,9 @@ class Files:
             except _Damaged:
                 self._forget(identifier)
                 raise
-            except (RpcError, OSError):
+            except (RpcError, OSError) as exc:
+                if isinstance(exc, RpcError) and exc.code == BUSY:
+                    raise  # the hub asks again, and then the pieces are needed
                 self._drop(target, identifier)
                 # Over ssh, the program of a connection that broke may have finished this very file meanwhile.
                 if last and self._has(target, told["size"], sha256):
@@ -1851,8 +1856,8 @@ class Machine:
             return self.jobs.stop(params.get("id"))
         if method == "job/list":
             return {"jobs": self.jobs.list()}
-        if method in ("file/read", "file/digest"):
-            self._note_reading(str(params.get("path")), params)
+        if method in ("file/read", "file/digest"):  # the second comes when a file has been read in pieces
+            self._note_reading(str(params.get("path")), params.get("offset", 0) if method == "file/read" else 1)
             return self.files.answer(method, params)
         raise RpcError(METHOD_NOT_FOUND, "this program does not know %s" % method)
 
@@ -1882,10 +1887,10 @@ class Machine:
             self.log("refused", what)
             raise RpcError(NOT_ALLOWED, "the owner of this machine lets others only read its files (--read-only)")
 
-    def _note_reading(self, path: str, params: Dict[str, Any]) -> None:
+    def _note_reading(self, path: str, offset: Any) -> None:
         """A long file is read in many pieces, and one line of the journal tells of them. Whatever does not go on with
         what was read a moment ago begins anew."""
-        now, offset = time.monotonic(), params.get("offset", 0)
+        now = time.monotonic()
         if not isinstance(offset, int) or offset <= 0 or now - self._read.get(path, -1e9) > 600:
             self.log("read", path)
         if len(self._read) > 1000:
@@ -3082,18 +3087,18 @@ class Device:
                 continue
             if problem and problem != said:
                 said = problem
-                self.person.say("%s  Not connected to %s: %s" % (time.strftime("%H:%M:%S"), pairing.name, problem))
+                self.person.tell("%s  Not connected to %s: %s" % (time.strftime("%H:%M:%S"), pairing.name, problem))
             self._again.wait(pause * random.uniform(0.8, 1.2))
             pause = min(pause * 2, RETRY_MAX)
         return 0
 
     def _greet(self, link: Connection, pairing: Pairing) -> None:
-        self.person.say(
+        self.person.tell(
             "%s  Connected to %s (%s). Ctrl+C ends this program."
             % (time.strftime("%H:%M:%S"), pairing.name, link.place)
         )
         if is_ish():
-            self.person.say(
+            self.person.tell(
                 "iOS pauses iSH while another app is in front: this machine goes offline then and comes back by itself."
             )
 

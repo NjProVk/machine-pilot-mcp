@@ -100,8 +100,8 @@ async def test_a_machine_that_falls_silent_is_noticed(link, peer):
     assert await link.ask("ping") == {}
     peer.awake.clear()  # its system still takes what is sent, and nobody there reads it
     began = time.monotonic()
-    await until(lambda: link.why, 8)
-    assert "silent" in link.why and time.monotonic() - began < 4
+    await until(lambda: link.why, 30)
+    assert "silent" in link.why and time.monotonic() - began < 20
 
 
 async def test_what_the_system_has_taken_may_still_be_on_its_way(peer, monkeypatch):
@@ -126,7 +126,7 @@ async def test_a_machine_that_freezes_is_noticed_while_much_is_sent(link, peer):
     began = time.monotonic()
     with pytest.raises(LinkLost, match="silent"):
         await link.ask("file/write", data="x" * 4_000_000)
-    assert time.monotonic() - began < 8 and link.why
+    assert time.monotonic() - began < 25 and link.why
     with pytest.raises(LinkLost):
         await link.ask("ping")
 

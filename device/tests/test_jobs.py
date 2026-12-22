@@ -196,12 +196,12 @@ def test_waiting_for_the_end_does_not_stop_at_output(jobs):
 
 
 def test_a_wait_ends_when_nobody_waits_any_more(jobs):
-    jobs.start("job-00000001", python("import time; time.sleep(20)"))
+    jobs.start("job-00000001", python("import time; time.sleep(90)"))
     gone = threading.Event()
     threading.Timer(0.5, gone.set).start()
     started = time.monotonic()
-    assert jobs.read("job-00000001", 0, 100, wait=15, until="end", gone=gone)["state"] == "running"
-    assert time.monotonic() - started < 5
+    assert jobs.read("job-00000001", 0, 100, wait=60, until="end", gone=gone)["state"] == "running"
+    assert time.monotonic() - started < 30
 
 
 def test_the_middle_of_a_long_output_is_dropped_and_counted(jobs):

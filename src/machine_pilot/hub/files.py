@@ -28,7 +28,8 @@ from .store import Journal, Machine
 
 BUDGET = 40000  # bytes of files in one answer, for all machines together
 PIECE = 256 * 1024
-PATIENCE = 45.0  # for one answer; a client of the MCP server may give up after a minute
+PATIENCE = 45.0  # for one answer
+READING = 50.0  # for all that one machine says about a file; a client of the MCP server may give up after a minute
 MOST_EDITED = 8 * 1024 * 1024  # a longer file is not one that a person or a model edits
 
 # What a machine refuses, in the hub's own words. Its own are shown only when these do not say it.
@@ -219,7 +220,7 @@ class Files:
         """Lines of a file, or what is in a folder. Machines that have the same share one entry of `shown`."""
         rows = self.machines.select(on, only)
         self.journal.write("read", client=client, machines=[row.name for row in rows], path=path)
-        found = await asyncio.gather(*(self._read(row, path, first or 1, max(count, 1), budget) for row in rows))
+        found = await asyncio.gather(*(self._in_time(row, path, first or 1, max(count, 1), budget) for row in rows))
         seen = list(dict.fromkeys(one for one in found if isinstance(one, _Seen)))
         room = shares([len(one.data) for one in seen], budget)
         parts = []
@@ -232,6 +233,14 @@ class Files:
             parts.append(part)
         shown = [one.show(share) for one, share in zip(seen, room, strict=True)]
         return {"path": path, "parts": parts, "shown": shown}
+
+    async def _in_time(self, row: Machine, *what: Any) -> _Seen | Trouble:
+        """One machine must not hold up what the others have to say."""
+        try:
+            async with asyncio.timeout(READING):
+                return await self._read(row, *what)
+        except TimeoutError:
+            return Trouble("it did not give the file in time")
 
     async def _read(self, row: Machine, path: str, first: int, count: int, budget: int) -> _Seen | Trouble:
         ask, encoding = self._asking(row), row.info.get("file_encoding", "utf-8")

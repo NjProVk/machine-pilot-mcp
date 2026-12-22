@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import shutil
 import threading
 import time
@@ -383,13 +384,30 @@ async def test_a_cancel_before_anything_started_starts_nothing(hub, programs, mo
     assert not (tmp_path / "count").exists()
 
 
-async def test_a_machine_that_is_away_cannot_be_stopped_now(hub, programs):
+@pytest.mark.parametrize("by", ["stop", "cancel", "the next hub"])
+async def test_a_machine_that_is_away_is_told_to_stop_when_it_is_back(hub, programs, folder, by):
     program, machine = await paired(hub, programs, "web1")
-    await hub.calls.run(SLEEP, ["web1"], wait=0.5)
-    program.close(jobs=False)
+    await hub.calls.run(SLEEP, ["web1"], wait=0, token="t-1")
+    await until(lambda: states(hub.calls.recent()[0])["web1"][0] == "running")
+    await in_thread(program.close, False)
     await until(lambda: not hub.machines.online(machine.id))
-    with pytest.raises(calls.CallError, match=r"web1.*not connected"):
-        await hub.calls.stop("j1")
+    if by == "cancel":
+        await hub.calls.cancel("t-1")  # nobody waits for a word about it
+    else:
+        with pytest.raises(calls.CallError, match=r"web1.*not connected.*as soon as the machine is back"):
+            await hub.calls.stop("j1")
+    assert "as soon as" in render.call(await hub.calls.read("j1"))
+    now = hub
+    if by == "the next hub":
+        await hub.close()
+        now = Hub(folder)
+        await now.start()
+    try:
+        program.restart()
+        await until(lambda: states(now.calls.recent()[0])["web1"] == ("ended", "stopped", None))
+        assert program.device.machine.jobs.list()[0]["reason"] == "stopped"
+    finally:
+        await now.close()
 
 
 async def test_a_command_that_does_not_begin_can_be_given_up(hub, programs, monkeypatch):
@@ -443,6 +461,24 @@ async def test_one_by_one_goes_on_when_nobody_waits_any_more(hub, programs):
         )
     )
     assert second - first >= 1.4
+
+
+async def test_a_stopped_rollout_does_not_reach_a_machine_that_it_waited_for(hub, programs, tmp_path):
+    await paired(hub, programs, "a1")
+    program, second = await paired(hub, programs, "a2")
+    script = f"import os, time\nwhile not os.path.exists({str(tmp_path / 'go')!r}): time.sleep(0.05)"
+    await hub.calls.run(counting(tmp_path / "count", script), ["a1", "a2"], wait=0, one_by_one=True)
+    await until((tmp_path / "count").exists)
+    await in_thread(program.close, False)
+    await until(lambda: not hub.machines.online(second.id))
+    (tmp_path / "go").touch()
+    await until(lambda: hub.calls.recent()[0]["parts"][0]["state"] == "ended")
+    await asyncio.sleep(0.3)  # now it is the turn of the second
+    assert states(await hub.calls.stop("j1"))["a2"] == ("skipped", "", None)
+    program.restart()
+    await until(lambda: hub.machines.online(second.id))
+    await asyncio.sleep(0.5)
+    assert (tmp_path / "count").read_text() == "x" and not program.device.machine.jobs.list()
 
 
 async def test_a_stopped_rollout_does_not_reach_the_next_machine(hub, programs, tmp_path):
@@ -590,9 +626,34 @@ async def test_the_journal_tells_each_end_once_and_at_once(hub, programs):
     assert ends() == [("j1", "exit"), ("j2", "stopped")]
 
 
+# A machine that holds up the others ---------------------------------------------------------------------
+@pytest.mark.parametrize("chatting", [False, True])
+async def test_a_machine_that_keeps_its_output_does_not_hold_up_the_others(hub, programs, monkeypatch, chatting):
+    monkeypatch.setattr(calls, "SHOWING", 1.0)
+    monkeypatch.setattr("machine_pilot.hub.links.STILL_COMING", 1)  # as if much more came
+    odd, _ = await paired(hub, programs, "odd")
+    await paired(hub, programs, "web1")
+    answer, over = odd.device.machine.answer, threading.Event()
+
+    def silent(method, params, gone):
+        if method == "job/read" and params["limit"]:
+            while not over.wait(0.1):
+                if chatting:
+                    odd.device._link.notify("hm", x="y" * 5000)
+        return answer(method, params, gone)
+
+    odd.device.machine.answer = silent
+    try:
+        began = time.monotonic()
+        said = render.call(await hub.calls.run("echo hello", ["odd", "web1"], wait=20))
+        assert time.monotonic() - began < 15 and "hello" in said and re.search(r"odd · exit 0.*in time", said)
+    finally:
+        over.set()
+
+
 # A machine that says impossible things ------------------------------------------------------------------
 @pytest.mark.parametrize(
-    "lie", [{"size": 10**400}, {"seconds": 1e308}, {"size": -1}, {"exit_code": 10**400}, {"error": 5}]
+    "lie", [{"size": 10**18}, {"seconds": 1e308}, {"size": -1}, {"exit_code": 10**18}, {"error": 5}, {"offset": 10**18}]
 )
 async def test_one_machine_does_not_spoil_the_answer_of_the_others(hub, programs, monkeypatch, lie):
     odd, _ = await paired(hub, programs, "odd")

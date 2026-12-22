@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 
 import machine_pilot_device as device
 import pytest
@@ -261,6 +262,16 @@ async def test_edits_are_not_sent_a_second_time(folder, monkeypatch):
     with pytest.raises(HubError, match="ended 5 times"):  # a whole file can be written again
         await client.call("file/write", on=["web1"], path="x", content="x")
     assert len(asked) == 6
+
+
+async def test_an_answer_that_cannot_be_put_into_words_is_an_error_at_once(served, hub, folder, monkeypatch):
+    monkeypatch.setattr(hub.machines, "public", lambda only="": [{"size": 10**5000}])
+    client = HubClient("a test", folder=folder, launch=lambda _: None)
+    began = time.monotonic()
+    with pytest.raises(HubError, match="mistake"):
+        await client.call("machines")
+    assert time.monotonic() - began < 10 and (await client.call("status"))["pid"]
+    await client.close()
 
 
 async def test_a_hub_that_takes_too_long_is_not_said_to_have_ended(served, folder, monkeypatch):

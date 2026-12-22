@@ -178,7 +178,7 @@ def test_a_wrong_request_is_answered_and_harms_nothing(hub, program, method, par
     assert caller.ask(2, "ping")["result"] == {}
 
 
-@pytest.mark.parametrize("value", [b"NaN", b"Infinity", b"-Infinity", b"1e400", b"-1e400"])
+@pytest.mark.parametrize("value", [b"NaN", b"Infinity", b"-Infinity", b"1e400", b"-1e400", b"1" * 21])
 def test_numbers_that_are_none_are_not_taken(value):
     # Python would read them, and whoever counts with them would fail far from here.
     with pytest.raises(ValueError):

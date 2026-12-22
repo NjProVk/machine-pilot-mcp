@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
@@ -13,6 +14,8 @@ from machine_pilot_device import RpcError
 
 PING_EVERY = 20.0
 SILENCE = 60.0  # after so long without a sign of life a machine is gone
+IN_SYSTEM = 4 * 1024 * 1024  # what the systems on the way may have taken without its having arrived
+SLOWEST = 32 * 1024  # bytes a second of a line on which that may take its time
 UNASKED = 1000  # messages that answer nothing, between two pings: whoever sends more of them is cut off
 LONG_REQUESTS = 32  # of the 64 requests a machine takes at once, those that wait for the end of a command
 LARGE = 16 * 1024  # messages from this size on leave one after the other, and small ones pass between them
@@ -192,7 +195,7 @@ class Link:
 
     async def _answered(self, answer: asyncio.Future[dict[str, Any]], method: str, patience: float) -> dict[str, Any]:
         """The time begins anew while the machine is sending: a long answer takes long on a slow line."""
-        for _ in range(20):
+        for _ in range(6):
             heard = self.stream.received
             await asyncio.wait({answer}, timeout=patience)
             if answer.done():
@@ -226,19 +229,26 @@ class Link:
 
     async def _keep(self) -> None:
         """Ask now and then whether the machine is there. It is gone when for a while nothing came from it and nothing
-        that waits here could leave. How long an answer takes says nothing: before it, much may be on its way."""
+        that waits here could leave. That the system takes a ping says nothing: it does so for a dead machine, too."""
+        stream, ping = self.stream, None
         moved = pinged = time.monotonic()
-        heard = left = 0
-        ping: asyncio.Task[None] | None = None
+        heard, left, waited, before = stream.received, 0, 0, 0
         try:
             while True:
                 await asyncio.sleep(PING_EVERY / 4)
                 now, waiting = time.monotonic(), ping is not None and not ping.done()
-                if self.stream.received > heard or self.stream.written - self.stream.unsent > left:
+                waits = stream.unsent
+                if stream.received > heard:
+                    moved, before = now, stream.written
+                elif waited and stream.written - waits > left:
                     moved = now
-                heard, left = self.stream.received, self.stream.written - self.stream.unsent
-                if now - moved > SILENCE:
-                    raise LinkLost(f"it was silent for {SILENCE:.0f} s")
+                heard, left, waited = stream.received, stream.written - waits, waits
+                # When nothing waits here any more, the last of it may still be on a slow line. Windows says of a
+                # message only when all of it is gone.
+                stuck = waits > 0 and sys.platform != "win32"
+                on_its_way = 0 if stuck else min(stream.written - before, IN_SYSTEM)
+                if now - moved > SILENCE + on_its_way / SLOWEST:
+                    raise LinkLost(f"it was silent for {now - moved:.0f} s")
                 if self._idle and len(self._answers) == waiting and now - self._used > self._idle:
                     raise LinkLost("nobody needed the connection")
                 if now - pinged >= PING_EVERY and not waiting:

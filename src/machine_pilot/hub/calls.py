@@ -32,6 +32,8 @@ FOLLOW = 50.0  # one question about a running job lasts this long
 PROGRESS_EVERY = 5.0
 STOP_WAIT = 15.0  # for a machine that has not answered the start yet
 COME_BACK = 300.0  # how long a rollout, or a copy, waits for a machine that went away in the middle of it
+SHOWING, WHOLE_ANSWER = 8.0, 55.0  # for the output of one machine among several; and for a whole answer, as a client of
+# the MCP server may give up after a minute
 KEEP_CALLS, KEEP_SECONDS = 200, 7 * 86400
 FOREVER = float("inf")
 COMMAND_SHOWN = 2000
@@ -60,6 +62,7 @@ class Part:
     sha256: str = ""
     seconds: float = 0.0
     left_running: bool = False
+    stopped: bool = False  # somebody wants it ended. A machine that is away hears of it when it is back
     files: int = 0  # of a copy: how many have arrived; size is then their bytes
     words: str = ""  # of a copy: names and refusals as machines told them. `error` has the hub's own words
 
@@ -132,7 +135,6 @@ class Calls:
         self._resumed: set[int] = set()  # begun by an earlier hub, and its client has not come back for it
         self._only_here: set[int] = set()  # rollouts and copies: no other hub could go on with them
         self._starting: dict[str, asyncio.Event] = {}  # jobs whose start was sent; set when it is answered
-        self._stopped: set[str] = set()  # jobs that somebody has stopped
         self._preparing: list[tuple[str, asyncio.Event]] = []  # a token, and what is set when its client takes it back
 
     # On the disk -----------------------------------------------------------------------------------------
@@ -162,8 +164,7 @@ class Calls:
         for index, call in enumerate(finished):
             if index >= KEEP_CALLS or (index and time.time() - call.at > KEEP_SECONDS):
                 del self._calls[call.number]
-                for gone in (self._told, self._stopped):
-                    gone.difference_update(part.job for part in call.parts)
+                self._told.difference_update(part.job for part in call.parts)
                 self._path(call).unlink(missing_ok=True)
 
     # Running ---------------------------------------------------------------------------------------------
@@ -188,8 +189,8 @@ class Calls:
         budget: int = BUDGET,
     ) -> dict[str, Any]:
         """Start a command and wait for its end, but not longer than told. Gives the call as show() does."""
-        until, token = time.monotonic() + wait, token or secrets.token_hex(8)
-        call = self._known(token)
+        began, token = time.monotonic(), token or secrets.token_hex(8)
+        until, call = began + wait, self._known(token)
         if call is None:
             rows = self.machines.select(on, only)
             await self._all_here(rows, "run", token)
@@ -202,7 +203,7 @@ class Calls:
                 self._resumed.discard(call.number)
             self._work[call.number] = asyncio.create_task(self._carry(call, until))
         await self._wait(call, until, progress)
-        return await self.show(call, call.parts, budget)
+        return await self.show(call, call.parts, budget, began=began)
 
     def _known(self, token: str) -> Call | None:
         return next((call for call in self._calls.values() if call.token == token), None)
@@ -303,14 +304,16 @@ class Calls:
         if part.state not in ("waiting", "unknown"):
             return
         while part.state in ("waiting", "unknown"):
-            row, stopped = self.machines.get(part.machine), part.job in self._stopped
-            if row is None or stopped:
+            row = self.machines.get(part.machine)
+            if row is None or part.stopped:
                 if part.state == "unknown":
                     return  # it may have begun: _follow() finds out
-                part.skip("stopped before it was started" if stopped else "this machine was removed")
+                part.skip("stopped before it was started" if part.stopped else "this machine was removed")
                 break
             try:
                 link = await self.machines.reach(row, until)
+                if part.stopped or self.machines.get(part.machine) is None:
+                    continue  # that was said while the machine was waited for
                 part.state = "unknown"
                 self._save(call)
                 self._starting[part.job] = asyncio.Event()
@@ -339,7 +342,7 @@ class Calls:
                 part.fail("failed", exc.message)
                 break
             part.take(status)
-            if part.job in self._stopped:  # while the request was on its way
+            if part.stopped:  # while the request was on its way
                 await self._stop(part)
         self._note(call, part)
 
@@ -354,6 +357,9 @@ class Calls:
                 break
             try:
                 link = await self.machines.reach(row, time.monotonic() + (FOLLOW if patience is FOREVER else patience))
+                if part.stopped:  # the machine was away then, or did not answer
+                    await self._stop(part)
+                    continue
                 async with link.long:
                     status = await link.ask(
                         "job/read", id=part.job, limit=0, wait=FOLLOW, until="end", patience=FOLLOW + 15
@@ -539,7 +545,7 @@ class Calls:
             for part in call.parts:
                 part.seconds = round(time.monotonic() - began, 1)
                 if not part.over:
-                    part.fail("stopped" if part.job in self._stopped else "lost", "")
+                    part.fail("stopped" if part.stopped else "lost", "")
             self._note(call, *call.parts)
             self._only_here.discard(call.number)
             del self._work[call.number]
@@ -608,7 +614,7 @@ class Calls:
         progress: Progress | None = None,
         budget: int = BUDGET,
     ) -> dict[str, Any]:
-        call, parts = self.find(job, only)
+        began, (call, parts) = time.monotonic(), self.find(job, only)
         if offset is not None and call.kind == "copy":
             raise CallError(f"{call.id} is a copy: it has no output to read from an offset")
         if offset is not None and len(parts) != 1:
@@ -620,8 +626,8 @@ class Calls:
             self._note(call, *call.parts)
             if call.number not in self._work:
                 self._work[call.number] = asyncio.create_task(self._follow_all(call))
-        await self._wait(call, time.monotonic() + wait, progress)
-        return await self.show(call, parts, budget, offset)
+        await self._wait(call, began + wait, progress)
+        return await self.show(call, parts, budget, offset, began)
 
     async def stop(self, job: str, *, only: str = "", by: str = "") -> dict[str, Any]:
         """End the command, and everything it started, on the machines meant."""
@@ -629,7 +635,8 @@ class Calls:
         if call.kind == "copy" and len(parts) != len(call.parts):
             raise CallError(f"a copy is stopped as a whole: {call.id}")
         self.journal.write("stop", client=by, job=call.id, machines=[part.name for part in parts])
-        self._stopped.update(part.job for part in parts)
+        for part in parts:
+            part.stopped = True
         if call.kind == "copy":
             work = self._work.get(call.number)
             if work is not None:
@@ -643,7 +650,9 @@ class Calls:
         self._note(call, *parts)
         away = [f"{part.name}: {one}" for part, one in zip(parts, why, strict=True) if one]
         if away:
-            raise CallError(f"{'; '.join(away)}. The command may go on there. Try again later")
+            raise CallError(
+                f"{'; '.join(away)}. The command goes on there, and is ended as soon as the machine is back"
+            )
         return await self.show(call, parts, BUDGET)
 
     async def _stop(self, part: Part) -> str:
@@ -689,12 +698,17 @@ class Calls:
         await asyncio.gather(*self._work.values(), return_exceptions=True)
 
     # Showing ---------------------------------------------------------------------------------------------
-    async def show(self, call: Call, parts: Sequence[Part], budget: int, offset: int | None = None) -> dict[str, Any]:
+    async def show(
+        self, call: Call, parts: Sequence[Part], budget: int, offset: int | None = None, began: float | None = None
+    ) -> dict[str, Any]:
         """The call with what its commands wrote, as much as fits. Machines that wrote exactly the same share one
-        entry of `outputs`; each text was read from every one of them, so no machine speaks for another."""
+        entry of `outputs`; each text was read from every one of them, so no machine speaks for another. began: when
+        the client asked (of time.monotonic)."""
         read: Sequence[_Output | str] = [""] * len(parts)
         if call.kind == "run":
-            read = await asyncio.gather(*(self._read(part, budget, offset) for part in parts))
+            left = WHOLE_ANSWER - (time.monotonic() - began if began is not None else 0.0)
+            wait = SHOWING if len(parts) > 1 else max(SHOWING, left)
+            read = await asyncio.gather(*(self._in_time(part, budget, offset, wait) for part in parts))
         if any(part.over and part.job not in self._told for part in parts):
             self._note(call, *parts)
         groups: dict[Any, int] = {}
@@ -716,6 +730,14 @@ class Calls:
         room = shares([output.wanted for output in outputs], budget)
         described["outputs"] = [output.show(share) for output, share in zip(outputs, room, strict=True)]
         return described
+
+    async def _in_time(self, part: Part, budget: int, offset: int | None, wait: float) -> _Output | str:
+        """One machine must not hold up what the others have to say."""
+        try:
+            async with asyncio.timeout(wait):
+                return await self._read(part, budget, offset)
+        except TimeoutError:
+            return "the machine did not give its output in time: ask for it alone"
 
     async def _read(self, part: Part, budget: int, offset: int | None) -> _Output | str:
         """As much of a part's output as one answer can hold: its beginning and its end. When there is none to show,

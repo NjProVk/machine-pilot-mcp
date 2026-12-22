@@ -297,9 +297,12 @@ class Control:
         else:
             try:
                 await client.stream.answer(number, **result)
+                return
             except LinkLost:
-                pass
-            return
+                return
+            except Exception:  # it cannot be written down
+                log.exception("the answer to %s", name)
+                refusal = RpcError(device.INTERNAL_ERROR, "the hub made a mistake. What happened is in hub.log")
         try:
             await client.stream.refuse(number, refusal)
         except LinkLost:

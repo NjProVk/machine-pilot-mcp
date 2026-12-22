@@ -33,7 +33,7 @@ _NO_WINDOW = 0
 if sys.platform == "win32":
     _NO_WINDOW = subprocess.CREATE_NO_WINDOW
 
-PATIENCE = 60.0  # for a connection through jump hosts until the program there speaks
+PATIENCE = 40.0  # for a connection through jump hosts until the program there speaks. A client may wait for a minute
 NOISE = 64 * 1024  # what a login shell may print before that
 
 OPTIONS = {

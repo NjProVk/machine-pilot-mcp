@@ -309,7 +309,7 @@ async def test_a_file_that_never_ends_is_given_up(hub, web, monkeypatch):
             return answer(self, method, params)
         if params["path"] == "site":
             return listing
-        return {"kind": "file", "size": 5, "data": "QUFB" * 334, "mode": 10**30}
+        return {"kind": "file", "size": 5, "data": "QUFB" * 334, "mode": 10**19}
 
     monkeypatch.setattr(AtHome, "answer", endless)
     part = (await copy(hub, "site", "www"))["parts"][0]
@@ -324,8 +324,8 @@ async def test_sizes_that_no_file_can_have(hub, web, monkeypatch):
     def boasting(self, method, params):
         result = answer(self, method, params)
         if self.folder == web["web1"]:
-            result["size"] = 10**400 if result["kind"] == "file" else 1
-            result["entries"] = [dict(one, size=10**400) for one in result.get("entries", [])]
+            result["size"] = 10**19 if result["kind"] == "file" else 1
+            result["entries"] = [dict(one, size=10**19) for one in result.get("entries", [])]
         return result
 
     monkeypatch.setattr(AtHome, "answer", boasting)

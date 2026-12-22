@@ -21,6 +21,7 @@ pytestmark = pytest.mark.anyio
 def quick(monkeypatch):
     monkeypatch.setattr(links, "PING_EVERY", 0.2)
     monkeypatch.setattr(links, "SILENCE", 1.0)
+    monkeypatch.setattr(links, "SLOWEST", 2_000_000)
 
 
 class Peer:
@@ -91,6 +92,30 @@ async def link(peer):
     yield made
     made.close("the test is over")
     peer.awake.set()
+    await asyncio.wait({serving}, timeout=5)
+    server.close()
+
+
+async def test_a_machine_that_falls_silent_is_noticed(link, peer):
+    assert await link.ask("ping") == {}
+    peer.awake.clear()  # its system still takes what is sent, and nobody there reads it
+    began = time.monotonic()
+    await until(lambda: link.why, 8)
+    assert "silent" in link.why and time.monotonic() - began < 4
+
+
+async def test_what_the_system_has_taken_may_still_be_on_its_way(peer, monkeypatch):
+    # Nothing waits here any more, and nothing comes back before the machine has read all that.
+    monkeypatch.setattr(links, "SLOWEST", 200_000)
+    peer.per_second = 400_000
+    server = await asyncio.start_server(peer.serve, "127.0.0.1", 0, limit=8192)
+    raw = socket.create_connection(server.sockets[0].getsockname())
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4_000_000)
+    raw.setblocking(False)
+    link = Link(Stream(*await asyncio.open_connection(sock=raw), "127.0.0.1"))
+    serving = asyncio.create_task(link.serve())
+    assert await link.ask("file/write", patience=20, data="x" * 1_200_000) == {} and not link.why
+    link.close("the test is over")
     await asyncio.wait({serving}, timeout=5)
     server.close()
 

@@ -3,6 +3,7 @@
 import asyncio
 import os
 import threading
+import time
 
 import machine_pilot_device as device
 import pytest
@@ -98,7 +99,7 @@ async def test_a_folder_is_listed(hub, web):
 
 
 @pytest.mark.parametrize(
-    "entry", [{"size": 10**400}, {"modified": -1e9}, {"modified": 1e300}, {"size": -5}, {"name": 7}]
+    "entry", [{"size": 10**19}, {"modified": -1e9}, {"modified": 1e300}, {"size": -5}, {"name": 7}]
 )
 async def test_an_odd_entry_does_not_spoil_the_list(hub, web, monkeypatch, entry):
     listed = {"name": "x", "kind": "file", "size": 1, "modified": 0, **entry}
@@ -237,6 +238,27 @@ async def test_a_machine_that_is_always_busy_is_given_up(hub, web, monkeypatch):
 
     monkeypatch.setattr(AtHome, "answer", busy)
     assert "busy" in shown(await hub.files.read(["web1"], "x"))["problem"]
+
+
+async def test_a_machine_that_does_not_come_to_an_end_holds_up_nobody(hub, web, monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.files.READING", 1.0)
+    for name in ("web1", "web2"):
+        (web[name] / "conf").write_text("fine")
+    answer, over = AtHome.answer, threading.Event()
+
+    def slowly(self, method, params):
+        if self.folder == web["web1"]:
+            over.wait(20)
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", slowly)
+    try:
+        began = time.monotonic()
+        result = await hub.files.read(["web1", "web2"], "conf")
+        assert time.monotonic() - began < 10
+    finally:
+        over.set()
+    assert "in time" in result["parts"][0]["problem"] and result["shown"][0]["text"] == "fine"
 
 
 # Small changes ------------------------------------------------------------------------------------------

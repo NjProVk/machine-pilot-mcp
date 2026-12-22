@@ -10,6 +10,7 @@ from machine_pilot import render
 def part(name, state="ended", reason="exit", exit_code=0, output=0, **more):
     fields = {"error": "", "size": 6, "seconds": 0.42, "left_running": False, "connected": True, "starting": False}
     how = {"state": state, "reason": reason, "exit_code": exit_code, "output": output, "no_output": ""}
+    how["stopped"] = False
     return {"name": name, **how, **fields, **more}
 
 

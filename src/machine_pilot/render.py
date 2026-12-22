@@ -59,7 +59,9 @@ def outcome(part: dict[str, Any], seconds: float | None = None) -> str:
         return "the connection broke at the start: whether it started is not known yet"
     if state == "running":
         text = "running" if seconds is None else f"running for {duration(seconds)}"
-        return text if part["connected"] else f"{text}, not connected now"
+        if part["connected"]:
+            return text
+        return f"{text}, not connected now" + (", and ended as soon as it is back" if part["stopped"] else "")
     took = "" if seconds is None else duration(seconds)
     if reason == "exit":
         text = f"exit {part['exit_code']}" + (f" · {took}" if took else "")

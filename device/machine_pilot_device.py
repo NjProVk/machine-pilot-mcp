@@ -318,11 +318,20 @@ def _number_of(text: str) -> float:
     return value
 
 
+def _integer_of(text: str) -> int:
+    """None here needs more than 64 bits. One with thousands of digits costs everybody who only looks at it."""
+    if len(text) > 20:
+        raise ValueError("%s... is too long a number" % text[:20])
+    return int(text)
+
+
 def decode(line: bytes) -> Dict[str, Any]:
     if len(line) > MAX_LINE:
         raise ValueError("a message longer than %d bytes" % MAX_LINE)
     try:
-        value = json.loads(line.decode("utf-8"), parse_constant=_number_of, parse_float=_number_of)
+        value = json.loads(
+            line.decode("utf-8"), parse_int=_integer_of, parse_constant=_number_of, parse_float=_number_of
+        )
     except RecursionError:
         raise ValueError("a message nested too deeply") from None
     if not isinstance(value, dict):

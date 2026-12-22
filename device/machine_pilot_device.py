@@ -13,8 +13,9 @@ Started from the file it is `python3 machine_pilot_device.py ...`. It needs Pyth
 nothing else: Windows, macOS, Linux, Android in Termux, iPhone and iPad in iSH.
 
 What pairing gives away: the paired computer can run any command here as the user who started this
-program, as with an SSH key of its owner in ~/.ssh/authorized_keys. The owner of this machine can narrow
-that with --no-run and --max-timeout; the other side cannot change them.
+program, and read and change that user's files, as with an SSH key of its owner in ~/.ssh/authorized_keys.
+The owner of this machine can narrow that with --read-only and --max-timeout; the other side cannot change
+them. --read-only still lets it read every file this user can read, keys and passwords included.
 
 How it is kept safe:
   * This program only dials out and opens no port. The connection is TLS, and the certificate of the paired
@@ -39,9 +40,11 @@ if __name__ == "__main__" and sys.path:
 
 import argparse
 import base64
+import contextlib
 import getpass
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -54,6 +57,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import threading
 import time
@@ -61,7 +65,7 @@ import traceback
 import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, TypeVar
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Set, Tuple, TypeVar
 
 if sys.platform == "win32":
     import ctypes
@@ -292,7 +296,8 @@ def hub_tag(fingerprint: bytes) -> str:
 # Messages
 # ==========================================================================================================
 def encode(message: Dict[str, Any]) -> bytes:
-    return (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    # "replace": half a letter, which some names of files have, must not keep an answer from being sent.
+    return (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "replace")
 
 
 def decode(line: bytes) -> Dict[str, Any]:
@@ -323,6 +328,7 @@ INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32600, -326
 UNKNOWN_DEVICE, REVOKED, NO_COMMON_PROTOCOL = 1001, 1002, 1003
 PAIRING_REFUSED, PAIRING_EXPIRED, NOT_PAIRING = 1004, 1005, 1006
 NOT_ALLOWED, NO_SUCH_JOB, BUSY = 2001, 2002, 2003
+NO_SUCH_FILE, EXISTS, CHANGED, FILE_FAILED = 2004, 2005, 2006, 2007
 
 
 class RpcError(Exception):
@@ -973,6 +979,422 @@ def _supervise(folder: Path) -> None:
 
 
 # ==========================================================================================================
+# Files of this machine
+# ==========================================================================================================
+MAX_ENTRIES = 2000  # of a folder, in one answer
+WHOLE = 64 * 1024 * 1024  # of a longer file the lines are not counted and no digest is made
+BLOCK = 1024 * 1024
+KEEP_PIECES = 86400
+
+
+def _blocks(stream: BinaryIO) -> Iterator[bytes]:
+    return iter(lambda: stream.read(BLOCK), b"")
+
+
+def _digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(str(path), "rb") as stream:
+        for block in _blocks(stream):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _count_lines(stream: BinaryIO) -> int:
+    stream.seek(0)
+    count, last = 0, b"\n"
+    for block in _blocks(stream):
+        count, last = count + block.count(b"\n"), block[-1:]
+    return count + (last != b"\n")
+
+
+def _after_lines(stream: BinaryIO, lines: int) -> int:
+    """Where the line begins that comes after so many others; the end of the file when there is none."""
+    if lines <= 0:
+        return 0
+    stream.seek(0)
+    place = 0
+    for block in _blocks(stream):
+        here = block.count(b"\n")
+        if here >= lines:
+            end = -1
+            for _ in range(lines):
+                end = block.find(b"\n", end + 1)
+            return place + end + 1
+        place, lines = place + len(block), lines - here
+    return place
+
+
+def _last_lines(stream: BinaryIO, size: int, lines: int) -> int:
+    """Where the last so many lines begin, looked for from the end."""
+    stream.seek(size - 1)
+    lines += stream.read(1) == b"\n"  # this one ends the last line and begins none
+    place = size
+    while place:
+        begin = max(0, place - BLOCK)
+        stream.seek(begin)
+        block = stream.read(place - begin)
+        here = block.count(b"\n")
+        if here >= lines:
+            end = len(block)
+            for _ in range(lines):
+                end = block.rfind(b"\n", 0, end)
+            return begin + end + 1
+        place, lines = begin, lines - here
+    return 0
+
+
+def _find_line(stream: BinaryIO, size: int, line: int) -> Tuple[int, Optional[int], Optional[int]]:
+    """Where a line begins, its number, and how many there are. Of a very long file no more is read than it takes
+    to find the line, and what is not known then is None."""
+    if size <= WHOLE:
+        lines = _count_lines(stream)
+        number = min(line, lines + 1) if line > 0 else max(1, lines + 1 + line)
+        return _after_lines(stream, number - 1), number, lines
+    if line > 0:
+        return _after_lines(stream, line - 1), line, None
+    return _last_lines(stream, size, -line), None, None
+
+
+def _describe_entry(entry: "os.DirEntry[str]") -> Dict[str, Any]:
+    name, kind, size, modified = entry.name, "other", 0, 0.0
+    try:
+        info = entry.stat(follow_symlinks=False)
+        # A junction of Windows is a link to a folder and does not call itself one.
+        junction = getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+        if junction or stat.S_ISLNK(info.st_mode):
+            kind = "link"
+        elif stat.S_ISDIR(info.st_mode):
+            kind = "folder"
+        elif stat.S_ISREG(info.st_mode):
+            kind, size = "file", info.st_size
+        modified = info.st_mtime
+        name.encode("utf-8")
+    except OSError:
+        pass  # it has gone meanwhile
+    except UnicodeEncodeError:  # a name that is not text: it can be shown, but not asked for
+        name, kind = "".join("\ufffd" if "\ud800" <= char <= "\udfff" else char for char in name), "other"
+    return {"name": name, "kind": kind, "size": size, "modified": modified}
+
+
+@contextlib.contextmanager
+def _place_of(path: Any) -> Iterator[Path]:
+    """The place that a path means, from the home folder on when it does not say where it begins. What the system
+    refuses there goes to the hub in the system's words."""
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise RpcError(INVALID_PARAMS, "path is the path of a file or a folder")
+    place = Path(os.path.join(os.path.expanduser("~"), os.path.expanduser(path)))
+    try:
+        yield place
+    except OSError as exc:
+        missing = isinstance(exc, (FileNotFoundError, NotADirectoryError))
+        words = "%s: %s" % (place, exc.strerror or exc)
+        raise RpcError(NO_SUCH_FILE if missing else FILE_FAILED, words) from None
+    except UnicodeEncodeError:
+        raise RpcError(INVALID_PARAMS, "the path is not text") from None
+
+
+class Files:
+    """Reads files and folders, and writes files: the whole of one or nothing.
+
+    What is written comes in pieces. They gather in a file beside the one that is meant and take its place when the
+    last of them is there and the digest fits. Each request may come twice, as it does when a connection broke and
+    nobody knows what had arrived."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder  # for the pieces of a file that lies where nothing new can be made
+        self._guard, self._placing = threading.Lock(), threading.Lock()
+        self._writes: Dict[str, threading.Lock] = {}
+
+    def answer(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        path, offset = params.get("path"), _number(params, "offset", 0, -(1 << 50), 1 << 50)
+        if method == "file/read":
+            limit, line = _number(params, "limit", 65536, 0, MAX_READ), _number(params, "line", 0, -(1 << 50), 1 << 50)
+            result = self.read(path, offset, limit, line, params.get("digest") is True)
+            if "data" in result:
+                result["data"] = base64.b64encode(result["data"]).decode("ascii")
+            return result
+        if method == "file/write":
+            data, sha256, if_sha256 = (params.get(name, "") for name in ("data", "sha256", "if_sha256"))
+            if not all(isinstance(value, str) for value in (data, sha256, if_sha256)) or offset < 0:
+                raise RpcError(INVALID_PARAMS, "data, sha256 and if_sha256 are texts, and offset is not negative")
+            try:
+                piece = base64.b64decode(data, validate=True)
+            except ValueError:
+                raise RpcError(INVALID_PARAMS, "data is in base64") from None
+            mode = None if params.get("mode") is None else _number(params, "mode", 0, 0, 0o7777)
+            last, overwrite = params.get("last") is True, params.get("overwrite", True) is not False
+            return self.write(path, params.get("id"), offset, piece, last, sha256, if_sha256, overwrite, mode)
+        if method == "file/drop":
+            self.drop(path, params.get("id"))
+            return {}
+        return self.make_folder(path)
+
+    # Reading ---------------------------------------------------------------------------------------------
+    def read(
+        self, path: Any, offset: int = 0, limit: int = 65536, line: int = 0, digest: bool = False
+    ) -> Dict[str, Any]:
+        """A part of a file, or of the list of what is in a folder, from the end when the offset is negative. With a
+        line it is the part that begins with that line: they count from 1, and from the end when negative."""
+        with _place_of(path) as place:
+            info = os.stat(str(place))
+            result: Dict[str, Any] = {"path": str(place), "modified": info.st_mtime}
+            if stat.S_ISDIR(info.st_mode):
+                return dict(result, **self._list(place, offset, limit))
+            if not stat.S_ISREG(info.st_mode):  # to read from a pipe or a device may take for ever
+                raise RpcError(FILE_FAILED, "%s is not a file" % place)
+            with open(str(place), "rb") as stream:
+                result.update(self._part(stream, info.st_size, offset, limit, line))
+            if sys.platform != "win32":
+                result["mode"] = stat.S_IMODE(info.st_mode) & 0o777
+            if digest:
+                result["sha256"] = _digest(place) if info.st_size <= WHOLE else ""
+            return result
+
+    @staticmethod
+    def _list(place: Path, offset: int, limit: int) -> Dict[str, Any]:
+        with os.scandir(str(place)) as found:
+            entries = sorted(found, key=lambda entry: (entry.name.casefold(), entry.name))
+        begin = max(0, len(entries) + offset) if offset < 0 else min(offset, len(entries))
+        shown = [_describe_entry(entry) for entry in entries[begin : begin + min(limit, MAX_ENTRIES)]]
+        return {"kind": "folder", "size": len(entries), "offset": begin, "entries": shown}
+
+    @staticmethod
+    def _part(stream: BinaryIO, size: int, offset: int, limit: int, line: int) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"kind": "file", "size": size}
+        begin = max(0, size + offset) if offset < 0 else offset
+        if line:
+            if size <= WHOLE and stream.read(2) in (b"\xff\xfe", b"\xfe\xff"):
+                # UTF-16, as Windows writes some text. Its lines can be found when it is turned into UTF-8.
+                stream.seek(0)
+                data = stream.read().decode("utf-16", "replace").encode("utf-8", "replace")
+                stream, size = io.BytesIO(data), len(data)
+            begin, result["line"], result["lines"] = _find_line(stream, size, line)
+        stream.seek(begin)
+        data = stream.read(limit)
+        if data and begin + len(data) > size:  # it has grown, or it is one of /proc, which do not tell their size
+            result["size"] = begin + len(data)
+        return dict(result, data=data, offset=begin if data else min(begin, size))
+
+    # Writing ---------------------------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _alone(self, identifier: str) -> Iterator[None]:
+        """The same piece may come over a new connection while the old one is still at work on it."""
+        with self._guard:
+            lock = self._writes.setdefault(identifier, threading.Lock())
+        try:
+            with lock:
+                yield
+        finally:
+            with self._guard:
+                self._writes.pop(identifier, None)
+
+    def write(
+        self,
+        path: Any,
+        identifier: Any,
+        offset: int,
+        data: bytes,
+        last: bool,
+        sha256: str = "",
+        if_sha256: str = "",
+        overwrite: bool = True,
+        mode: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Take a piece of a file. The last one comes with the digest of the whole file, and with if_sha256 the file is
+        replaced only when it still is the one that has that digest."""
+        if not isinstance(identifier, str) or not _JOB_ID.fullmatch(identifier):
+            raise RpcError(INVALID_PARAMS, "the id of a write is 8 to 64 lower-case letters, digits and hyphens")
+        if last and not sha256:
+            raise RpcError(INVALID_PARAMS, "the last piece comes with the sha256 of the whole file")
+        with _place_of(path) as place, self._alone(identifier):
+            target = Path(os.path.realpath(str(place))) if place.is_symlink() else place
+            old = os.stat(str(target)) if os.path.lexists(str(target)) else None
+            told: Dict[str, Any] = {"path": str(target), "size": offset + len(data)}
+            try:
+                if old is not None and self._is_there(target, old, told["size"], sha256, last, overwrite):
+                    self._drop(target, identifier)
+                    return dict(told, result="same")
+                part = self._gather(target, identifier, offset, data, last, old, mode)
+                if not last:
+                    return told
+                if _digest(part) != sha256:
+                    raise RpcError(FILE_FAILED, "%s arrived damaged and was not put in its place" % target)
+                if if_sha256 and (old is None or _digest(target) != if_sha256):
+                    raise RpcError(CHANGED, "%s was changed meanwhile" % target)
+                self._put(part, target, old, mode, overwrite)
+            except (RpcError, OSError):
+                self._drop(target, identifier)
+                raise
+            return dict(told, result="created" if old is None else "replaced")
+
+    @staticmethod
+    def _is_there(target: Path, old: os.stat_result, size: int, sha256: str, last: bool, overwrite: bool) -> bool:
+        """Whether the file is already what it is to become. RpcError when it must not become that."""
+        if stat.S_ISDIR(old.st_mode):
+            raise RpcError(EXISTS, "%s is a folder" % target)
+        if not stat.S_ISREG(old.st_mode):
+            raise RpcError(FILE_FAILED, "%s is not a file" % target)
+        if last and old.st_size == size and _digest(target) == sha256:
+            return True
+        if not overwrite:
+            raise RpcError(EXISTS, "%s is there already" % target)
+        if not os.access(str(target), os.W_OK):  # to replace it would work, against the wish of whoever set that
+            raise RpcError(FILE_FAILED, "%s may not be changed by this user" % target)
+        return False
+
+    @staticmethod
+    def _part_name(identifier: str) -> str:
+        return ".machine-pilot-%s.part" % identifier
+
+    def _gather(
+        self,
+        target: Path,
+        identifier: str,
+        offset: int,
+        data: bytes,
+        last: bool,
+        old: Optional[os.stat_result],
+        mode: Optional[int],
+    ) -> Path:
+        name = self._part_name(identifier)
+        part = next((folder / name for folder in (target.parent, self.folder) if (folder / name).exists()), None)
+        if part is None:
+            if offset:
+                raise RpcError(INVALID_PARAMS, "there is a gap before byte %d: what came first is not here" % offset)
+            part = self._begin(target.parent / name, old, mode)
+        with open(str(part), "r+b") as stream:
+            if stream.seek(0, os.SEEK_END) < offset:
+                raise RpcError(INVALID_PARAMS, "there is a gap before byte %d" % offset)
+            stream.seek(offset)
+            stream.write(data)
+            if last:
+                stream.truncate()
+        return part
+
+    def _begin(self, part: Path, old: Optional[os.stat_result], mode: Optional[int]) -> Path:
+        """An empty file for the pieces, seen by nobody who will not see the whole."""
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        rights = 0o600 | (0 if old is not None else 0o666 if mode is None else mode & 0o777)
+        try:
+            if old is None:
+                part.parent.mkdir(parents=True, exist_ok=True)
+            self._sweep(part.parent)
+            os.close(os.open(str(part), flags, rights))
+        except OSError:
+            if old is None:
+                raise
+            # The user may change this file, but may not make another one beside it.
+            part = make_private(self.folder) / part.name
+            self._sweep(self.folder)
+            os.close(os.open(str(part), flags, 0o600))
+        return part
+
+    def _sweep(self, folder: Path) -> None:
+        """Pieces of files that were never finished."""
+        for path in list(folder.glob(self._part_name("*"))):
+            if time.time() - _modified(path) > KEEP_PIECES:
+                _unlink(path)
+
+    def _put(
+        self, part: Path, target: Path, old: Optional[os.stat_result], mode: Optional[int], overwrite: bool
+    ) -> None:
+        if old is None:
+            if sys.platform != "win32":
+                # The system has taken off what the user's umask forbids. The owner's own right to write was added.
+                rights = 0o666 if mode is None else mode & 0o777
+                os.chmod(str(part), stat.S_IMODE(os.stat(str(part)).st_mode) & rights)
+            if overwrite:
+                os.replace(str(part), str(target))
+            elif not self._take_a_free_name(part, target):
+                raise RpcError(EXISTS, "%s is there already" % target)
+        elif not self._replace(part, target, old):
+            self._write_into(part, target)
+
+    @staticmethod
+    def _take_a_free_name(part: Path, target: Path) -> bool:
+        try:
+            if sys.platform == "win32":
+                os.rename(str(part), str(target))  # refuses when the name is taken
+                return True
+            os.link(str(part), str(target))
+        except FileExistsError:
+            return False
+        except OSError:  # a disk without hard links, such as the shared one of a phone
+            if os.path.lexists(str(target)):
+                return False
+            os.replace(str(part), str(target))
+            return True
+        os.unlink(str(part))
+        return True
+
+    @staticmethod
+    def _replace(part: Path, target: Path, old: os.stat_result) -> bool:
+        """Put the new file in the place of the old one, in one step. Not where the old one would lose something by it:
+        another of its names, its owner, its rights, or a mount that stands on it."""
+        if part.parent != target.parent or old.st_nlink > 1:
+            return False
+        try:
+            if sys.platform == "win32":
+                # This hands the rights and the attributes of the old file on to the new one.
+                if ctypes.windll.kernel32.ReplaceFileW(str(target), str(part), None, 0, None, None):
+                    return True
+                if os.path.lexists(str(target)):
+                    return False
+            else:
+                new = os.stat(str(part))
+                if (old.st_uid, old.st_gid) != (new.st_uid, new.st_gid):
+                    os.chown(str(part), old.st_uid, old.st_gid)
+                os.chmod(str(part), stat.S_IMODE(old.st_mode) & 0o777)
+            os.replace(str(part), str(target))
+        except OSError:
+            return False
+        return True
+
+    def _write_into(self, part: Path, target: Path) -> None:
+        with self._placing, open(str(part), "rb") as source, open(str(target), "r+b") as out:
+            try:
+                shutil.copyfileobj(source, out, BLOCK)
+                out.truncate()
+            except OSError as exc:
+                raise RpcError(FILE_FAILED, "%s is damaged now: writing it broke off, %s" % (target, exc)) from None
+        _unlink(part)
+
+    def settle(self) -> None:
+        """Wait for a file that is being written over right now, so that the program does not end in the middle."""
+        with self._placing:
+            pass
+
+    def _drop(self, target: Path, identifier: str) -> None:
+        for folder in (target.parent, self.folder):
+            _unlink(folder / self._part_name(identifier))
+
+    def drop(self, path: Any, identifier: Any) -> None:
+        """Forget the pieces of a file that will not be finished."""
+        if not isinstance(identifier, str) or not _JOB_ID.fullmatch(identifier):
+            raise RpcError(INVALID_PARAMS, "there is no such write")
+        with _place_of(path) as place, self._alone(identifier):
+            self._drop(Path(os.path.realpath(str(place))) if place.is_symlink() else place, identifier)
+
+    def make_folder(self, path: Any) -> Dict[str, Any]:
+        """A folder, with those it lies in."""
+        with _place_of(path) as place:
+            try:
+                place.mkdir(parents=True)
+            except FileExistsError:
+                if not place.is_dir():
+                    raise RpcError(EXISTS, "%s is there already and is not a folder" % place) from None
+                return {"path": str(place), "created": False}
+            return {"path": str(place), "created": True}
+
+
+def _unlink(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+# ==========================================================================================================
 # This machine
 # ==========================================================================================================
 def is_ish() -> bool:
@@ -1009,9 +1431,10 @@ def _system() -> Tuple[str, str]:
 def machine_info(name: str = "") -> Dict[str, str]:
     family, system = _system()
     host = socket.gethostname()
-    encoding = "utf-8"
-    if sys.platform == "win32":  # what programs write that do not know UTF-8: the console's code page
-        encoding = "cp%d" % ctypes.windll.kernel32.GetOEMCP()
+    encoding = file_encoding = "utf-8"
+    if sys.platform == "win32":  # what programs write that do not know UTF-8: to the console, and into files
+        kernel = ctypes.windll.kernel32
+        encoding, file_encoding = "cp%d" % kernel.GetOEMCP(), "cp%d" % kernel.GetACP()
     return {
         "name": name or host,
         "hostname": host,
@@ -1021,6 +1444,7 @@ def machine_info(name: str = "") -> Dict[str, str]:
         "home": str(Path.home()),
         "shell": Path(shell()).stem.lower(),
         "encoding": encoding,
+        "file_encoding": file_encoding,
         "program": VERSION,
         "python": platform.python_version(),
     }
@@ -1031,14 +1455,14 @@ class Limits:
     """What the owner of this machine allows. Kept apart from the pairing, so that pairing again does not
     quietly allow what was refused before."""
 
-    no_run: bool = False
+    read_only: bool = False
     max_timeout: int = 0
 
     @classmethod
     def load(cls, path: Path) -> "Limits":
         data = read_json(path)
         limit = data.get("max_timeout")
-        return cls(bool(data.get("no_run")), limit if isinstance(limit, int) and limit > 0 else 0)
+        return cls(bool(data.get("read_only")), limit if isinstance(limit, int) and limit > 0 else 0)
 
     def save(self, path: Path) -> None:
         write_private(path, json.dumps(asdict(self), indent=2))
@@ -1060,13 +1484,14 @@ class Machine:
     def __init__(self, folder: Path, limits: Limits, name: str = "", say: Callable[[str], None] = print):
         self.folder, self.limits, self.name, self.say = folder, limits, name, say
         self.jobs = JobStore(folder / "jobs", limits.max_timeout)
+        self.files = Files(folder / "pieces")
         self._journal = threading.Lock()
 
     def introduction(self) -> Dict[str, Any]:
         return {
             "protocols": list(PROTOCOLS),
             "machine": machine_info(self.name),
-            "allows": [] if self.limits.no_run else ["run"],
+            "allows": ["read"] if self.limits.read_only else ["read", "write", "run"],
             "max_timeout": self.limits.max_timeout,
         }
 
@@ -1089,15 +1514,15 @@ class Machine:
             return self.jobs.stop(params.get("id"))
         if method == "job/list":
             return {"jobs": self.jobs.list()}
+        if method in ("file/read", "file/write", "file/drop", "folder/make"):
+            return self._file(method, params)
         if method == "clean":
             return self._clean()
         raise RpcError(METHOD_NOT_FOUND, "this program does not know %s" % method)
 
     def _start(self, params: Dict[str, Any]) -> Dict[str, Any]:
         command, cwd = params.get("command"), params.get("cwd", "")
-        if self.limits.no_run:
-            self.log("refused", str(command))
-            raise RpcError(NOT_ALLOWED, "the owner of this machine does not let it run commands (--no-run)")
+        self._need_more_than_reading(str(command))
         if not isinstance(cwd, str):
             raise RpcError(INVALID_PARAMS, "cwd is the path of a folder")
         stop_after = _number(params, "stop_after", float(STOP_AFTER), 0, 1e9)
@@ -1106,13 +1531,29 @@ class Machine:
             self.log("run", "%s  %s" % (params["id"], command))
         return result
 
+    def _need_more_than_reading(self, what: str) -> None:
+        if self.limits.read_only:
+            self.log("refused", what)
+            raise RpcError(NOT_ALLOWED, "the owner of this machine lets others only read its files (--read-only)")
+
+    def _file(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        path = str(params.get("path"))
+        if method != "file/read":
+            self._need_more_than_reading("%s %s" % (method, path))
+        elif not params.get("offset"):  # a long file is read in many pieces, and one line tells of them
+            self.log("read", path)
+        result = self.files.answer(method, params)
+        if result.get("created") or result.get("result") in ("created", "replaced"):
+            self.log("write", str(result["path"]))
+        return result
+
     def _clean(self) -> Dict[str, Any]:
         """Remove what was left here for the hub: jobs with their outputs, copies of this program, the journal.
         What the owner decided (limits.json) stays."""
         for job in self.jobs.list():
             self.jobs.stop(job["id"])
         with self._journal:
-            for name in ("jobs", "programs"):
+            for name in ("jobs", "programs", "pieces"):
                 shutil.rmtree(str(self.folder / name), ignore_errors=True)
             for name in ("journal.log", "journal.log.1"):
                 try:
@@ -1136,7 +1577,7 @@ class Machine:
                 if path.exists() and path.stat().st_size > 1024 * 1024:
                     os.replace(str(path), str(path) + ".1")
                 handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(handle, "a", encoding="utf-8", newline="\n") as stream:
+                with os.fdopen(handle, "a", encoding="utf-8", errors="replace", newline="\n") as stream:
                     stream.write(line + "\n")
             except OSError:
                 pass
@@ -1671,6 +2112,7 @@ def serve_pipes(mark: str) -> int:
         serve_hub(link, machine)
     except (OSError, RpcError):
         pass  # the hub has gone. The jobs go on
+    machine.files.settle()
     return 0
 
 
@@ -1825,7 +2267,12 @@ class Device:
         self.pairing = Pairing(link.fingerprint, addresses, port, device_id, secret, name, self.bluetooth)
         self.pairing.save(self.folder / "pairing.json")
         self.person.say(
-            "Paired with %s. From now on it can run commands here as %s." % (self.pairing.name, _user() or "this user")
+            "Paired with %s. From now on it can %s here as %s."
+            % (
+                self.pairing.name,
+                "read files" if self.limits.read_only else "run commands and change files",
+                _user() or "this user",
+            )
         )
 
     def pair_by_digits(self) -> None:
@@ -2234,8 +2681,10 @@ def _describe(device: Device) -> str:
         places = ["%s:%d" % (address, pairing.port) for address in pairing.addresses]
         where = "Bluetooth " + pairing.bluetooth if pairing.bluetooth else ", ".join(places)
         lines.append("Paired with %s (%s)." % (pairing.name, where))
-    allowed = "Commands run as %s." % (info["user"] or "this user")
-    lines.append("Commands are refused (--no-run)." if limits.no_run else allowed)
+    user = info["user"] or "this user"
+    allowed = "Commands run, and files are read and changed, as %s." % user
+    only_read = "Files are read as %s. Commands and changes are refused (--read-only)." % user
+    lines.append(only_read if limits.read_only else allowed)
     if limits.max_timeout:
         lines.append("A command may run for at most %d s (--max-timeout)." % limits.max_timeout)
     lines.append("Its files are in %s" % device.folder)
@@ -2280,9 +2729,13 @@ def _parser() -> argparse.ArgumentParser:
         help="pair over Bluetooth, after the two computers were paired in the system's settings",
     )
     limits = parser.add_argument_group("limits", "kept until changed; the other computer cannot change them")
-    runs = limits.add_mutually_exclusive_group()
-    runs.add_argument("--no-run", dest="no_run", action="store_true", default=None, help="refuse every command")
-    runs.add_argument("--run", dest="no_run", action="store_false", default=None, help="run commands again")
+    access = limits.add_mutually_exclusive_group()
+    access.add_argument(
+        "--read-only", action="store_true", default=None, help="refuse commands and changes: files are only read"
+    )
+    access.add_argument(
+        "--full-access", dest="read_only", action="store_false", default=None, help="allow commands and changes again"
+    )
     limits.add_argument(
         "--max-timeout", type=_seconds, metavar="SECONDS", help="the longest that one command may run; 0 for no limit"
     )
@@ -2316,9 +2769,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return serve_pipes(arguments[1])
     args = _parser().parse_args(arguments)
     device = Device(hub=args.hub or "", name=args.name, bluetooth=args.bluetooth or "")
-    if args.no_run is not None or args.max_timeout is not None:
-        if args.no_run is not None:
-            device.limits.no_run = args.no_run
+    if args.read_only is not None or args.max_timeout is not None:
+        if args.read_only is not None:
+            device.limits.read_only = args.read_only
         if args.max_timeout is not None:
             device.limits.max_timeout = device.machine.jobs.max_timeout = args.max_timeout
         device.limits.save(device.folder / "limits.json")
@@ -2339,6 +2792,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except KeyboardInterrupt:
         device.stop()
         worker.join(2.0)
+        device.machine.files.settle()
         print("\nStopped. A job that was running goes on.")
         return 0
     return outcome[0] if outcome else 1

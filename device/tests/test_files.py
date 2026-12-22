@@ -1,0 +1,342 @@
+"""Files of a machine: read from any place, listed, and written whole or not at all."""
+
+import hashlib
+import os
+import stat
+import subprocess
+import sys
+import time
+
+import machine_pilot_device as device
+import pytest
+
+LINES = b"".join(b"line %d\n" % number for number in range(1, 1001))
+
+
+@pytest.fixture
+def files(tmp_path, monkeypatch):
+    monkeypatch.setattr(device.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    return device.Files(tmp_path / "kept")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write(files, path, data, chunk=1000, identifier="write-0001", **options):
+    """As a hub does it: pieces one after the other, the last of them with the digest of the whole."""
+    place = 0
+    while True:
+        piece = data[place : place + chunk]
+        last = place + len(piece) >= len(data)
+        options_now = dict(options, sha256=sha(data)) if last else options
+        answer = files.write(str(path), identifier, place, piece, last, **options_now)
+        place += len(piece)
+        if last:
+            return answer
+
+
+# Reading ------------------------------------------------------------------------------------------------
+def test_a_file_is_read_from_any_byte(files, tmp_path):
+    (tmp_path / "log").write_bytes(LINES)
+    whole = files.read(str(tmp_path / "log"), 0, 1 << 20)
+    assert (whole["kind"], whole["data"], whole["offset"], whole["size"]) == ("file", LINES, 0, len(LINES))
+    assert files.read(str(tmp_path / "log"), 5, 4)["data"] == LINES[5:9]
+    end = files.read(str(tmp_path / "log"), -7, 100)
+    assert (end["offset"], end["data"]) == (len(LINES) - 7, LINES[-7:])
+    past = files.read(str(tmp_path / "log"), 1 << 30, 10)
+    assert (past["offset"], past["data"]) == (len(LINES), b"")
+    assert abs(whole["modified"] - time.time()) < 60
+    if os.name != "nt":
+        assert whole["mode"] == stat.S_IMODE((tmp_path / "log").stat().st_mode)
+
+
+@pytest.mark.parametrize(
+    ("asked", "first", "begins"),
+    [(1, 1, b"line 1\n"), (500, 500, b"line 500\n"), (1000, 1000, b"line 1000\n"), (-1, 1000, b"line 1000\n"),
+     (-10, 991, b"line 991\n"), (-5000, 1, b"line 1\n"), (1001, 1001, b""), (9999, 1001, b"")],
+)  # fmt: skip
+def test_a_file_is_read_from_any_line(files, tmp_path, asked, first, begins):
+    (tmp_path / "log").write_bytes(LINES)
+    found = files.read(str(tmp_path / "log"), 0, 1 << 20, line=asked)
+    assert (found["line"], found["lines"]) == (first, 1000) and found["data"].startswith(begins)
+    assert found["data"] == LINES[found["offset"] :]
+
+
+def test_lines_of_a_file_without_a_last_newline(files, tmp_path):
+    (tmp_path / "log").write_bytes(b"one\ntwo")
+    assert files.read(str(tmp_path / "log"), 0, 100, line=-1)["data"] == b"two"
+    assert files.read(str(tmp_path / "log"), 0, 100, line=1)["lines"] == 2
+    (tmp_path / "log").write_bytes(b"")
+    empty = files.read(str(tmp_path / "log"), 0, 100, line=1)
+    assert (empty["lines"], empty["line"], empty["data"]) == (0, 1, b"")
+
+
+def test_a_line_far_into_a_big_file_is_found(files, tmp_path):
+    (tmp_path / "big").write_bytes(LINES * 2000)  # some 18 MB
+    began = time.monotonic()
+    found = files.read(str(tmp_path / "big"), 0, 20, line=1500 * 1000 + 7)
+    assert found["data"].startswith(b"line 7\n") and found["lines"] == 2000000 and time.monotonic() - began < 5
+
+
+def test_the_lines_of_a_very_long_file_are_not_counted(files, tmp_path, monkeypatch):
+    monkeypatch.setattr(device, "WHOLE", 1000)
+    monkeypatch.setattr(device, "BLOCK", 64)  # so that the search goes over many blocks
+    (tmp_path / "log").write_bytes(LINES)
+    found = files.read(str(tmp_path / "log"), 0, 9, line=500)
+    assert (found["data"], found["line"], found["lines"]) == (b"line 500\n", 500, None)
+    found = files.read(str(tmp_path / "log"), 0, 1000, line=-2)
+    assert (found["data"], found["line"], found["lines"]) == (b"line 999\nline 1000\n", None, None)
+    assert files.read(str(tmp_path / "log"), 0, 7, line=-5000)["data"] == b"line 1\n"
+    past = files.read(str(tmp_path / "log"), 0, 7, line=5000)
+    assert past["data"] == b"" and past["offset"] == past["size"] == len(LINES)
+    assert files.read(str(tmp_path / "log"), 0, 7, digest=True)["sha256"] == ""
+
+
+def test_text_in_utf_16_has_lines_too(files, tmp_path):
+    # Windows PowerShell writes it with ">", and some programs their logs.
+    for encoding in ("utf-16", "utf-16-be"):
+        text = ("\ufeff" if encoding == "utf-16-be" else "") + "перший\r\nдругий\r\n"
+        (tmp_path / "log").write_bytes(text.encode(encoding))
+        found = files.read(str(tmp_path / "log"), 0, 1000, line=2)
+        assert found["data"].decode() == "другий\r\n" and (found["line"], found["lines"]) == (2, 2)
+        assert found["size"] == len(text.encode(encoding))
+        assert files.read(str(tmp_path / "log"), 0, 1000)["data"] == text.encode(encoding)  # by bytes: as it is
+
+
+def test_a_digest_is_made_when_it_is_asked_for(files, tmp_path):
+    (tmp_path / "file").write_bytes(LINES)
+    assert files.read(str(tmp_path / "file"), 0, 0, digest=True)["sha256"] == sha(LINES)
+    assert "sha256" not in files.read(str(tmp_path / "file"), 0, 0)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/status"), reason="there is no /proc here")
+def test_a_file_whose_size_is_not_told(files):
+    whole = files.read("/proc/self/status", 0, 1 << 20)
+    assert whole["data"].startswith(b"Name:") and whole["size"] == len(whole["data"])
+    assert files.read("/proc/self/status", 10**6, 100)["data"] == b""
+    assert files.read("/proc/self/status", 0, 100, line=2)["line"] == 2
+
+
+def test_a_path_begins_at_home(files, tmp_path):
+    (tmp_path / "notes").write_bytes(b"x")
+    for path in ("notes", "~/notes", str(tmp_path / "notes")):
+        assert files.read(path, 0, 10)["path"] == str(tmp_path / "notes")
+
+
+def test_a_folder_is_its_list(files, tmp_path):
+    folder = tmp_path / "дім"
+    folder.mkdir()
+    for name in ("b.txt", "a.txt", "C.txt"):
+        (folder / name).write_bytes(b"12345")
+    (folder / "sub").mkdir()
+    listed = files.read(str(folder), 0, 100)
+    assert listed["kind"] == "folder" and listed["size"] == 4
+    assert [(entry["name"], entry["kind"]) for entry in listed["entries"]] == [
+        ("a.txt", "file"), ("b.txt", "file"), ("C.txt", "file"), ("sub", "folder")]  # fmt: skip
+    assert listed["entries"][0]["size"] == 5 and listed["entries"][0]["modified"] > 0
+    part = files.read(str(folder), 1, 2)
+    assert (part["offset"], [entry["name"] for entry in part["entries"]]) == (1, ["b.txt", "C.txt"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="making a link needs rights on Windows")
+def test_links_are_shown_as_links(files, tmp_path):
+    (tmp_path / "real").write_bytes(b"x")
+    (tmp_path / "link").symlink_to("real")
+    (tmp_path / "broken").symlink_to("nowhere")
+    os.mkfifo(str(tmp_path / "pipe"))
+    kinds = {entry["name"]: entry["kind"] for entry in files.read(str(tmp_path), 0, 100)["entries"]}
+    assert kinds == {"real": "file", "link": "link", "broken": "link", "pipe": "other"}
+    assert files.read(str(tmp_path / "link"), 0, 10)["data"] == b"x"
+    with pytest.raises(device.RpcError, match="not a file"):  # reading it would wait for ever
+        files.read(str(tmp_path / "pipe"), 0, 10)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are of Windows")
+def test_a_junction_is_a_link(files, tmp_path):
+    folder = tmp_path / "folder"
+    (folder / "real").mkdir(parents=True)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(folder / "way"), str(folder / "real")], check=True)
+    kinds = {entry["name"]: entry["kind"] for entry in files.read(str(folder), 0, 100)["entries"]}
+    assert kinds == {"real": "folder", "way": "link"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only here a name can be any bytes")
+def test_a_name_that_is_not_text_can_be_told(files, tmp_path):
+    with open(os.fsencode(str(tmp_path)) + b"/caf\xe9", "wb"):
+        pass
+    entry = files.read(str(tmp_path), 0, 100)["entries"][0]
+    assert (entry["name"], entry["kind"]) == ("caf\ufffd", "other")  # by that name nobody finds it
+    device.encode(entry)
+
+
+@pytest.mark.parametrize("path", ["nowhere", "nowhere/deeper", "\x00", "", "\ud800", 7])
+def test_a_file_that_is_not_there(files, path):
+    with pytest.raises(device.RpcError) as refused:
+        files.read(path, 0, 10)
+    assert refused.value.code in (device.NO_SUCH_FILE, device.INVALID_PARAMS)
+
+
+# Writing ------------------------------------------------------------------------------------------------
+def test_a_file_is_written_in_pieces_and_appears_whole(files, tmp_path):
+    target = tmp_path / "new" / "deeper" / "file.txt"
+    files.write(str(target), "write-0001", 0, LINES[:1000], False)
+    assert not target.exists() and target.parent.exists()
+    answer = write(files, target, LINES)
+    assert answer == {"path": str(target), "size": len(LINES), "result": "created"}
+    assert target.read_bytes() == LINES and [path.name for path in target.parent.iterdir()] == ["file.txt"]
+    assert write(files, target, b"other", identifier="write-0002")["result"] == "replaced"
+    assert target.read_bytes() == b"other"
+    assert write(files, target, b"other", identifier="write-0004")["result"] == "same"
+    assert [path.name for path in target.parent.iterdir()] == ["file.txt"]
+    assert write(files, tmp_path / "empty", b"", identifier="write-0003")["size"] == 0
+
+
+def test_a_piece_or_an_end_that_comes_twice_does_no_harm(files, tmp_path):
+    # The connection broke, and the hub does not know what arrived.
+    target = tmp_path / "file"
+    files.write(str(target), "write-0001", 0, b"abc", False)
+    files.write(str(target), "write-0001", 0, b"abc", False)
+    for _ in range(2):
+        answer = files.write(str(target), "write-0001", 3, b"def", True, sha256=sha(b"abcdef"))
+        assert answer["size"] == 6 and target.read_bytes() == b"abcdef"
+    with pytest.raises(device.RpcError, match="gap") as refused:
+        files.write(str(target), "write-0002", 5, b"x", False)
+    assert refused.value.code == device.INVALID_PARAMS
+
+
+def test_what_arrived_damaged_is_not_put_in_place(files, tmp_path):
+    (tmp_path / "file").write_bytes(b"old")
+    with pytest.raises(device.RpcError, match="damaged"):
+        files.write(str(tmp_path / "file"), "write-0001", 0, b"new", True, sha256=sha(b"other"))
+    assert (tmp_path / "file").read_bytes() == b"old" and len(list(tmp_path.iterdir())) == 1
+
+
+def test_a_file_that_changed_since_it_was_read_is_left_alone(files, tmp_path):
+    target = tmp_path / "file"
+    target.write_bytes(b"old")
+    for _ in range(2):  # the second time as when the answer to the first was lost
+        assert write(files, target, b"new", if_sha256=sha(b"old"))["size"] == 3
+    with pytest.raises(device.RpcError) as refused:
+        write(files, target, b"newer", identifier="write-0002", if_sha256=sha(b"old"))
+    assert refused.value.code == device.CHANGED and target.read_bytes() == b"new"
+    with pytest.raises(device.RpcError) as refused:
+        write(files, tmp_path / "gone", b"x", identifier="write-0003", if_sha256=sha(b"old"))
+    assert refused.value.code == device.CHANGED
+
+
+def test_a_file_is_replaced_only_when_that_was_asked(files, tmp_path):
+    (tmp_path / "file").write_bytes(b"old")
+    with pytest.raises(device.RpcError) as refused:
+        write(files, tmp_path / "file", b"new", overwrite=False)
+    assert refused.value.code == device.EXISTS and (tmp_path / "file").read_bytes() == b"old"
+    with pytest.raises(device.RpcError):  # already the first piece is refused
+        files.write(str(tmp_path / "file"), "write-0002", 0, b"n", False, overwrite=False)
+    assert write(files, tmp_path / "file", b"old", overwrite=False)["result"] == "same"
+    assert len(list(tmp_path.iterdir())) == 1  # and nothing half-written stays
+    (tmp_path / "folder").mkdir()
+    with pytest.raises(device.RpcError, match="folder"):
+        write(files, tmp_path / "folder", b"new")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="modes and links of POSIX")
+def test_a_replaced_file_keeps_its_mode_and_its_link(files, tmp_path):
+    real = tmp_path / "real"
+    real.write_bytes(b"old")
+    real.chmod(0o640)
+    (tmp_path / "link").symlink_to("real")
+    write(files, tmp_path / "link", b"new")
+    assert (tmp_path / "link").is_symlink() and real.read_bytes() == b"new"
+    assert stat.S_IMODE(real.stat().st_mode) == 0o640
+    write(files, tmp_path / "script", b"#!/bin/sh\n", identifier="write-0002", mode=0o755)
+    assert os.access(str(tmp_path / "script"), os.X_OK)
+    write(files, tmp_path / "bits", b"x", identifier="write-0003", mode=0o6777)
+    assert not (tmp_path / "bits").stat().st_mode & (stat.S_ISUID | stat.S_ISGID)
+
+
+def test_a_file_with_two_names_stays_one_file(files, tmp_path):
+    (tmp_path / "one").write_bytes(b"old and longer")
+    os.link(str(tmp_path / "one"), str(tmp_path / "two"))
+    assert write(files, tmp_path / "one", b"new")["result"] == "replaced"
+    assert (tmp_path / "two").read_bytes() == b"new" and len(list(tmp_path.iterdir())) == 2
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "getuid") or os.getuid() == 0, reason="needs a common user")
+def test_a_file_in_a_folder_where_nothing_can_be_created(files, tmp_path):
+    folder = tmp_path / "etc"
+    folder.mkdir()
+    (folder / "conf").write_bytes(b"old and longer")
+    folder.chmod(0o500)
+    try:
+        assert write(files, folder / "conf", b"new" * 1000)["result"] == "replaced"
+        assert (folder / "conf").read_bytes() == b"new" * 1000 and not list((tmp_path / "kept").iterdir())
+        with pytest.raises(device.RpcError, match="ermission"):
+            write(files, folder / "other", b"new", identifier="write-0002")
+    finally:
+        folder.chmod(0o700)
+
+
+def test_a_read_only_file_is_left_alone(files, tmp_path):
+    if hasattr(os, "getuid") and os.getuid() == 0:
+        pytest.skip("root may write everything")
+    (tmp_path / "file").write_bytes(b"old")
+    (tmp_path / "file").chmod(stat.S_IREAD)
+    with pytest.raises(device.RpcError) as refused:
+        write(files, tmp_path / "file", b"new")
+    assert refused.value.code == device.FILE_FAILED and (tmp_path / "file").read_bytes() == b"old"
+    (tmp_path / "file").chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="rights as Windows has them")
+def test_a_replaced_file_keeps_its_rights(files, tmp_path):
+    # sshd of Windows does not take a key file whose rights are not exactly those it wants.
+    target = tmp_path / "administrators_authorized_keys"
+    target.write_bytes(b"old")
+    user = os.environ["USERNAME"]
+    subprocess.run(["icacls", str(target), "/inheritance:r", "/grant", user + ":F"], check=True, capture_output=True)
+
+    def rights():
+        return subprocess.run(["icacls", str(target)], check=True, capture_output=True).stdout
+
+    before = rights()
+    assert write(files, target, b"new")["result"] == "replaced"
+    assert rights() == before and target.read_bytes() == b"new" and len(list(tmp_path.iterdir())) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows locks files that are open")
+def test_a_file_that_another_program_holds(files, tmp_path):
+    (tmp_path / "file").write_bytes(b"old and longer")
+    with open(str(tmp_path / "file"), "rb"):  # Python shares what it opens for writing, but not for replacing
+        assert write(files, tmp_path / "file", b"new")["result"] == "replaced"
+    assert (tmp_path / "file").read_bytes() == b"new" and len(list(tmp_path.iterdir())) == 1
+
+
+def test_forgotten_pieces_are_cleared_away(files, tmp_path):
+    files.write(str(tmp_path / "one"), "write-0001", 0, b"abc", False)
+    left = next(tmp_path.iterdir())
+    old = time.time() - 2 * 86400
+    os.utime(str(left), (old, old))
+    files.write(str(tmp_path / "two"), "write-0002", 0, b"abc", False)
+    assert not left.exists() and len(list(tmp_path.iterdir())) == 1
+    files.drop(str(tmp_path / "two"), "write-0002")  # the hub gave up
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("identifier", ["", "../../x", "a" * 65, "UPPER-0001", None])
+def test_the_name_of_a_write_is_only_ever_a_name(files, tmp_path, identifier):
+    with pytest.raises(device.RpcError) as refused:
+        files.write(str(tmp_path / "file"), identifier, 0, b"x", True, sha256=sha(b"x"))
+    assert refused.value.code == device.INVALID_PARAMS and list(tmp_path.iterdir()) == []
+
+
+def test_folders_are_made(files, tmp_path):
+    made = files.make_folder(str(tmp_path / "a" / "b"))
+    assert made == {"path": str(tmp_path / "a" / "b"), "created": True}
+    assert files.make_folder(str(tmp_path / "a" / "b"))["created"] is False
+    (tmp_path / "file").write_bytes(b"x")
+    with pytest.raises(device.RpcError) as refused:
+        files.make_folder(str(tmp_path / "file"))
+    assert refused.value.code == device.EXISTS

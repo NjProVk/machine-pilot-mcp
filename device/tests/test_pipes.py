@@ -75,10 +75,10 @@ def test_a_job_goes_on_when_the_session_ends(session, tmp_path):
 
 def test_the_owners_limits_hold_over_ssh_too(tmp_path):
     folder = device.make_private(tmp_path / "server" / "device")
-    device.Limits(no_run=True).save(folder / "limits.json")
+    device.Limits(read_only=True).save(folder / "limits.json")
     session = Session(tmp_path / "server")
     session.write(id=session.hello["id"], result={"protocol": 1})
-    assert session.hello["params"]["allows"] == []
+    assert session.hello["params"]["allows"] == ["read"]
     assert session.ask(1, "job/start", id="job-00000001", command="echo hi")["error"]["code"] == device.NOT_ALLOWED
     session.close()
 
@@ -88,6 +88,7 @@ def test_cleaning_leaves_only_what_the_owner_decided(session, tmp_path):
     session.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(60)"))
     device.make_private(folder / "programs")
     (folder / "programs" / "old.py").write_text("x")
+    device.make_private(folder / "pieces")
     assert session.ask(2, "clean")["result"] == {}
     assert not folder.exists() and not (tmp_path / "server").exists()
     session.close()

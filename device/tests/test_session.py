@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import os
 import socket
 import threading
@@ -50,8 +51,9 @@ def test_the_machine_says_who_it_is(hub, program):
     assert machine["hostname"] == socket.gethostname() and machine["program"] == device.VERSION
     assert machine["os"] and machine["system"] and machine["user"] and machine["home"]
     assert machine["shell"] in ("powershell", "pwsh", "bash", "sh")
-    assert machine["encoding"].startswith("cp") if os.name == "nt" else machine["encoding"] == "utf-8"
-    assert hello["allows"] == ["run"] and hello["max_timeout"] == 0
+    for key in ("encoding", "file_encoding"):
+        assert machine[key].startswith("cp") if os.name == "nt" else machine[key] == "utf-8"
+    assert hello["allows"] == ["read", "write", "run"] and hello["max_timeout"] == 0
 
 
 def test_a_job_over_the_wire(hub, program):
@@ -90,14 +92,45 @@ def test_waiting_for_one_job_does_not_hold_up_the_rest(hub, program):
     assert time.monotonic() - started < 15
 
 
-def test_the_owner_can_refuse_commands(hub):
+def test_files_over_the_wire(hub, program, tmp_path):
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    path, content = str(tmp_path / "notes" / "file"), b"\x00one\n" * 100
+    data, digest = base64.b64encode(content).decode(), hashlib.sha256(content).hexdigest()
+    written = caller.ask(1, "file/write", id="write-0001", path=path, offset=0, data=data, last=True, sha256=digest)
+    assert written["result"] == {"path": path, "size": len(content), "result": "created"}
+    read = caller.ask(2, "file/read", path=path, offset=5, limit=10)["result"]
+    assert base64.b64decode(read["data"]) == content[5:15] and read["size"] == len(content)
+    assert caller.ask(3, "file/read", path=path, line=-1, digest=True)["result"]["sha256"] == digest
+    assert caller.ask(4, "folder/make", path=str(tmp_path / "notes" / "sub"))["result"]["created"] is True
+    listed = caller.ask(5, "file/read", path=str(tmp_path / "notes"))["result"]
+    assert [entry["name"] for entry in listed["entries"]] == ["file", "sub"]
+    caller.ask(6, "file/write", id="write-0002", path=path, offset=0, data=data)
+    assert caller.ask(7, "file/drop", id="write-0002", path=path)["result"] == {}
+    assert sorted(os.listdir(str(tmp_path / "notes"))) == ["file", "sub"]
+    assert "write    " + path in program.person.text and "read     " + path in program.person.text
+
+
+def test_the_owner_can_let_others_only_read(hub, tmp_path):
     program = paired_with(hub)
-    program.limits.no_run = True
+    program.limits.read_only = True
     Running(program.serve)
     caller, hello = welcome(hub)
-    assert hello["allows"] == []
-    refused = caller.ask(1, "job/start", id="job-00000001", command="echo hi")["error"]
-    assert refused["code"] == device.NOT_ALLOWED and "--no-run" in refused["message"]
+    assert hello["allows"] == ["read"]
+    path = str(tmp_path / "file")
+    # Whoever can write files can run commands: a profile, a scheduled task. So both go together.
+    write = {"id": "write-0001", "path": path, "data": "", "last": True, "sha256": hashlib.sha256().hexdigest()}
+    for number, (method, params) in enumerate(
+        [
+            ("job/start", {"id": "job-00000001", "command": "echo hi"}),
+            ("file/write", write),
+            ("file/drop", {"id": "write-0001", "path": path}),
+            ("folder/make", {"path": path}),
+        ]
+    ):
+        refused = caller.ask(number, method, **params)["error"]
+        assert refused["code"] == device.NOT_ALLOWED and "--read-only" in refused["message"]
+    assert not os.path.exists(path) and caller.ask(9, "file/read", path=str(tmp_path))["result"]["kind"] == "folder"
     program.stop()
 
 
@@ -116,6 +149,13 @@ def test_the_owner_can_refuse_commands(hub):
         ("job/read", {"id": "job-00000001", "wait": 1e9}, device.NO_SUCH_JOB),
         ("job/stop", {}, device.INVALID_PARAMS),
         ("job/stop", [], device.INVALID_REQUEST),
+        ("file/read", {}, device.INVALID_PARAMS),
+        ("file/read", {"path": "nowhere-at-all"}, device.NO_SUCH_FILE),
+        ("file/read", {"path": "/", "line": "last"}, device.INVALID_PARAMS),
+        ("file/write", {"path": "x", "id": "write-0001", "data": "*"}, device.INVALID_PARAMS),
+        ("file/write", {"path": "x", "id": "write-0001", "data": "", "last": True}, device.INVALID_PARAMS),
+        ("file/write", {"path": "x", "id": "write-0001", "data": "", "offset": -1}, device.INVALID_PARAMS),
+        ("folder/make", {"path": 7}, device.INVALID_PARAMS),
     ],
 )
 def test_a_wrong_request_is_answered_and_harms_nothing(hub, program, method, params, code):

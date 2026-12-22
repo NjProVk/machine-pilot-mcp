@@ -48,8 +48,9 @@ The first message of a paired machine:
 {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {
   "protocols": [1], "id": "m-3f9a1c2b", "secret": "...",
   "machine": {"name": "laptop", "hostname": "laptop", "os": "Linux", "system": "Ubuntu 24.04.1 LTS", "user": "maria",
-              "home": "/home/maria", "shell": "bash", "encoding": "utf-8", "program": "0.1.0", "python": "3.12.3"},
-  "allows": ["run"], "max_timeout": 0}}
+              "home": "/home/maria", "shell": "bash", "encoding": "utf-8", "file_encoding": "utf-8",
+              "program": "0.1.0", "python": "3.12.3"},
+  "allows": ["read", "write", "run"], "max_timeout": 0}}
 ```
 
 | Field | Meaning |
@@ -60,7 +61,8 @@ The first message of a paired machine:
 | `machine.os` | `Windows`, `Linux`, `macOS`, `Android` or `iOS (iSH)` |
 | `machine.shell` | what runs commands: `bash`, `sh`, `powershell` or `pwsh` |
 | `machine.encoding` | how to read output that is not valid UTF-8, a name such as `cp866` |
-| `allows` | what the owner of the machine permits. `run`: commands |
+| `machine.file_encoding` | the same for text files, such as `cp1251` |
+| `allows` | what the owner of the machine permits: `read` files, `write` them, `run` commands. A machine permits all three or only `read`, as whoever may do one of the other two can get to the last one |
 | `max_timeout` | the longest a command may run there, in seconds; 0 for no limit |
 
 The hub answers with the version it chose, `{"protocol": 1}`, and from then on asks. It refuses with `1001`, `1002` or
@@ -128,6 +130,67 @@ already it changes nothing, except that processes it left in the background are 
 
 `{"jobs": [...]}`, the newest first: the state of each job with its `command` and the time it was `created` (Unix time).
 A finished job is kept for seven days, and no more than 100 of them.
+
+### `file/read`
+
+A part of a file, or of the list of what is in a folder.
+
+| Parameter | Meaning |
+| --- | --- |
+| `path` | the file or the folder. A path that does not say where it begins starts in the home folder; `~` is understood |
+| `offset` | the first byte wanted, or the first entry of a folder; 0 by default. A negative number counts from the end |
+| `limit` | how many bytes at most, 65536 by default, 1 MiB at most. Of a folder: how many entries, 2000 at most |
+| `line` | instead of `offset`, the line to begin with: 1 is the first one, -1 the last |
+| `digest` | `true` to get the `sha256` too |
+
+The answer has the `path` in full, `modified` (Unix time) and `kind`.
+
+With `"kind": "file"`: `size` in bytes, `offset` and `data`, the bytes from there in base64. `mode` has the rights as a number,
+except on Windows. An answer to `line` has the number of that `line` and how many `lines` there are; a program need not
+count the lines of a file over 64 MiB and then gives `null`. `sha256` is empty for such a file. To read a whole file, ask until
+an answer has fewer bytes than the limit: some files do not tell their size.
+
+Lines are also found in a file that begins with the mark of UTF-16. The answer to `line` then has UTF-8 in `data`, and
+`offset` counts in that.
+
+With `"kind": "folder"`: `size` is the number of entries, `offset` the first one given, and `entries` a list of objects
+sorted by name:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | without the path |
+| `kind` | `file`, `folder`, `link` or `other`. A name that is not text also makes an entry `other` |
+| `size`, `modified` | of a file its bytes; Unix time |
+
+A link in a path is followed. A pipe or a device is not read.
+
+### `file/write`
+
+A file is written in pieces, one request each, and appears when it is whole. The machine keeps the pieces beside the
+file, or among its own files where nothing can be made beside it.
+
+| Parameter | Meaning |
+| --- | --- |
+| `id` | chosen by the hub for this file, like the id of a job |
+| `path` | the file. Folders that are missing are made. A link is followed |
+| `offset` | where the piece begins; the first one at 0, each next one where the last one ended |
+| `data` | the piece in base64 |
+| `last` | `true` with the last piece |
+| `sha256` | with the last piece, of the whole file |
+| `if_sha256` | with the last piece: replace the file only when it still has this digest, else refuse with `2006` |
+| `overwrite` | `false` to refuse with `2005` when there is a file already |
+| `mode` | the rights of a new file as a number, less what the user's umask forbids. A file that is replaced keeps its rights and its owner |
+
+The answer to the last piece has the `path` with links followed, the `size` and the `result`: `created`, `replaced` or
+`same`, when the file had this content already. So the last piece may be sent again after a broken connection, and any other
+piece may too.
+
+A machine removes the pieces of a file that was not finished after a day, or when it is told to by `file/drop` with the
+same `id` and `path`.
+
+### `folder/make`
+
+Makes the folder `path` and those it lies in. The answer has the `path` and `created`, which is `false` when it was there.
 
 ### `clean`
 
@@ -300,6 +363,10 @@ Nothing that comes over UDP is trusted. The digits, the line and the code decide
 | 2001 | `NOT_ALLOWED` | the owner of the machine does not permit this |
 | 2002 | `NO_SUCH_JOB` | the machine has no job with this id |
 | 2003 | `BUSY` | too many requests are waiting |
+| 2004 | `NO_SUCH_FILE` | there is no such file or folder |
+| 2005 | `EXISTS` | there is something at that path already |
+| 2006 | `CHANGED` | the file is not the one that was read |
+| 2007 | `FILE_FAILED` | the system does not permit it, or the disk is full: `message` has its words |
 
 `message` says in English what happened and is meant for people. A program goes by the code.
 

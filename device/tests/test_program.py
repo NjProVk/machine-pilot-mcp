@@ -67,10 +67,10 @@ def test_status_before_pairing(tmp_path):
 
 
 def test_the_limits_are_kept(tmp_path):
-    assert command("--no-run", "--max-timeout", "30", "status").returncode == 0
+    assert command("--read-only", "--max-timeout", "30", "status").returncode == 0
     said = command("status").stdout
-    assert "--no-run" in said and "30" in said
-    assert "--no-run" not in command("--run", "status").stdout
+    assert "--read-only" in said and "30" in said
+    assert "--read-only" not in command("--full-access", "status").stdout
 
 
 def test_status_and_forget_with_a_pairing():

@@ -290,6 +290,18 @@ def test_a_copy_of_this_machine_makes_the_program_stop(hub, program):
     assert (program.folder / "pairing.json").exists()
 
 
+def test_a_machine_that_was_asleep_connects_anew_at_once(hub, program, monkeypatch):
+    # The hub has long given it up. The clock that measures silence stands still during the sleep on most systems.
+    monkeypatch.setattr(device, "WATCH_EVERY", 0.2)
+    Running(program.serve)
+    before, _ = welcome(hub)
+    assert hub.quiet(1.0)
+    clock = device.time.time
+    monkeypatch.setattr(device.time, "time", lambda: clock() + 3600)
+    after, hello = welcome(hub, 5)
+    assert hello["id"] == "m1" and hub.quiet(1.0) and before is not after  # once
+
+
 def test_the_program_runs_once_on_a_machine(hub, program):
     Running(program.serve)
     welcome(hub)

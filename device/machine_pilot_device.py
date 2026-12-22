@@ -107,6 +107,7 @@ CONNECT_SECONDS = 8.0
 ANSWER_SECONDS = 30.0
 IDLE = 75.0  # the hub pings every 20 s: after this long without a word the connection is dead
 WATCH_EVERY = 3.0  # for what the owner does in another terminal
+ASLEEP = 20.0  # when a look comes so much too late, the machine was asleep
 RETRY_FIRST, RETRY_MAX = 1.0, 15.0  # a hub that has just started waits 20 s for the machines it knows
 ASK_EVERY = 2.0
 SEEK_SECONDS = 2.0
@@ -2881,12 +2882,15 @@ class Device:
 
     def _watch(self, over: threading.Event) -> None:
         """Whatever the owner does in another terminal holds for this program too: to end the pairing, to make a new
-        one, to allow less or more. The hub hears of the last with the next hello."""
+        one, to allow less or more. The hub hears of the last with the next hello. After a sleep the connection is dead,
+        and most systems do not count that time as silence."""
+        looked = time.time()
         while not over.wait(WATCH_EVERY):
-            pairing, told = self.pairing, self._told
+            pairing, told, before, looked = self.pairing, self._told, looked, time.time()
             if pairing is None:
                 return
-            if not self._still_paired(pairing) or (told is not None and self.machine.permits() != told):
+            changed = not self._still_paired(pairing) or (told is not None and self.machine.permits() != told)
+            if changed or looked - before > WATCH_EVERY + ASLEEP:
                 self._connect_anew()
 
     def _ended(self, pairing: Pairing, why: str) -> Optional[int]:

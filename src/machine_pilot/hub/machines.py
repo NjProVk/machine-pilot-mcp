@@ -54,7 +54,7 @@ def tell(away: Sequence[Away]) -> tuple[str, str]:
 
 
 class Machines:
-    def __init__(self, path: Path, journal: Journal, ssh: Ssh, changed: Callable[[str], None], mark: str = "test"):
+    def __init__(self, path: Path, journal: Journal, ssh: Ssh, changed: Callable[[str], None], mark: str):
         self.path, self.journal, self.ssh, self.changed = path, journal, ssh, changed
         self.mark = mark  # in the ids of all that this hub begins on a machine, where another hub may work too
         self.rows = load_machines(path)

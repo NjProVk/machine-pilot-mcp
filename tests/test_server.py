@@ -84,7 +84,7 @@ async def test_a_command_from_the_question_to_the_answer(client, hub, programs):
     await paired(hub, programs, "web1")
     await paired(hub, programs, "web2")
     listed = (await told(client, "machine_list")).splitlines()
-    assert listed[0] == "2 machines, 2 connected" and listed[1].startswith("web1 · ")
+    assert listed[0] == "2 machines" and listed[1].startswith("web1 · ")
     text = await told(client, "machine_run", command="echo hello", on=["web1", "web2"])
     assert re.fullmatch(r"j1 · web1, web2 · exit 0 · [\d.]+ s\n\[output (\w{6})\]\nhello\n\[end \1\]", text)
     assert "j1 · echo hello · web1, web2 exit 0" in await told(client, "machine_job")
@@ -188,6 +188,31 @@ async def test_a_client_that_cannot_ask_sends_the_user_to_a_terminal(client, hub
     await hub.pairing.answer(next(iter(hub.pairing.waiting)), True, by="test")
     await in_thread(program.showing.end)
     assert "phone" in await told(client, "machine_list")
+
+
+@pytest.mark.parametrize("era", ERAS)
+async def test_a_server_that_a_model_asks_for_needs_the_users_yes(served, hub, servers, era):
+    user = User(True)
+    async with connected(era, elicitation_callback=user) as client:
+        text = await told(client, "machine_add", ssh="maria@web1", name="front", labels=["prod"])
+        assert text.startswith("Added front (") and "prod" in text and "maria@web1" in user.questions[0]
+        assert "exit 0" in await told(client, "machine_run", command="echo hi", on=["front"])
+        user.answers = ["decline"]
+        before = len(servers.calls)
+        assert "said no" in await told(client, "machine_add", ssh="maria@web2")
+        user.answers = [True]
+        failed = await told(client, "machine_add", ssh="nowhere")
+        assert failed.startswith("ERROR") and "Could not resolve hostname" in failed
+        assert "user@host" in await told(client, "machine_add", ssh="-oProxyCommand=calc")
+        assert "one of them" in await told(client, "machine_add", ssh="web1", code="MP-1")
+    assert [row.name for row in hub.machines.rows] == ["front"]
+    assert "web2" not in str(servers.calls[before:])  # nothing was tried before the yes
+
+
+async def test_a_server_waits_for_a_yes_in_a_terminal(client, hub, servers):
+    text = await told(client, "machine_add", ssh="maria@web1")
+    assert "machine-pilot-mcp approve" in text and "maria@web1" in text and not servers.calls
+    assert await told(client, "machine_add", ssh="maria@web1") == text  # the same request, not a second one
 
 
 async def test_a_code_that_was_misread_is_told(client):

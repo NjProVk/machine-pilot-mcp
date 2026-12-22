@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -21,6 +22,10 @@ Progress = Callable[[int, int, str], None]  # how many are done, of how many, an
 
 class LinkLost(ConnectionError):
     """The connection broke. Whether the last request arrived is not known; the text says what happened."""
+
+
+class NotConnected(ConnectionError):
+    """The machine is not here. The text says why, or since when."""
 
 
 class WrongSecret(RpcError):
@@ -87,8 +92,15 @@ class Link:
     """A connection through which one side asks: the hub a machine, or a client the hub. Many requests may be
     under way at once."""
 
-    def __init__(self, stream: Stream, told: Callable[[str, dict[str, Any]], None] | None = None, keep: bool = True):
+    def __init__(
+        self,
+        stream: Stream,
+        told: Callable[[str, dict[str, Any]], None] | None = None,
+        keep: bool = True,
+        idle: float = 0.0,
+    ):
         self.stream = stream
+        self._idle, self._used = idle, time.monotonic()  # closed after this long without a question; 0 for never
         self.why = ""  # it is closed; what happened
         self.long = asyncio.Semaphore(LONG_REQUESTS)
         self._told, self._keeps, self._unasked = told, keep, 0
@@ -102,6 +114,8 @@ class Link:
         number = next(self._numbers)
         answer: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._answers[number] = answer
+        if method != "ping":
+            self._used = time.monotonic()
         try:
             await self.stream.send({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
             async with asyncio.timeout(patience):
@@ -152,6 +166,8 @@ class Link:
         try:
             while True:
                 await asyncio.sleep(PING_EVERY)
+                if self._idle and not self._answers and time.monotonic() - self._used > self._idle:
+                    raise LinkLost("nobody needed the connection")
                 await self.ask("ping", SILENCE - PING_EVERY)
                 self._unasked = 0
         except (LinkLost, RpcError) as exc:
@@ -160,7 +176,7 @@ class Link:
     def close(self, why: str) -> None:
         if self.why:
             return
-        self.why = why
+        self.why, self._used = why, time.monotonic()
         self.stream.close()
         for answer in self._answers.values():
             if not answer.done():

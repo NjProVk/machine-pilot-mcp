@@ -72,6 +72,7 @@ class HubClient:
         self,
         name: str,
         *,
+        agent: str = "",
         version: str = __version__,
         only: str = "",
         folder: Path | None = None,
@@ -79,6 +80,7 @@ class HubClient:
     ):
         self.name, self.version, self.only = name, version, only
         self.folder, self.pid = folder or device.state_folder() / "hub", os.getpid()
+        self.agent = agent  # the ssh agent of the terminal this program was started in
         self.patience = 20.0  # for a hub to be there
         self._launch = launch
         self._lock = asyncio.Lock()
@@ -205,7 +207,9 @@ class HubClient:
             theirs = bytes.fromhex(hello["nonce"])
             if not hmac.compare_digest(hello["proof"], device.proof(key, "hub", mine, theirs).hex()):
                 raise ValueError("not our hub")
-            await link.ask("enter", 10, proof=device.proof(key, "client", theirs, mine).hex(), only=self.only)
+            await link.ask(
+                "enter", 10, proof=device.proof(key, "client", theirs, mine).hex(), only=self.only, agent=self.agent
+            )
         except (LinkLost, RpcError, KeyError, TypeError, ValueError):
             link.close("this is not the hub")
             return None

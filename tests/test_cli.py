@@ -134,6 +134,48 @@ async def test_a_code_adds_the_machine_after_a_yes(typed, hub, programs, tmp_pat
     assert await command.end() == 0 and "No machine is waiting" in command.out
 
 
+async def test_a_server_is_added_and_removed(typed, hub, servers, tmp_path):
+    command = typed("add", "maria@web1", "--label", "prod")
+    assert await command.end() == 0 and command.out.startswith("Added web1 (") and "run web1" in command.out
+    assert hub.machines.rows[0].labels == ["prod"]
+    command = typed("run", "web1", "echo", "hello")
+    assert await command.end() == 0 and command.out == "hello\n"
+    command = typed("add", "nowhere")
+    assert await command.end() == 1 and "Could not resolve hostname" in command.err
+    command = typed("remove", "web1", "--clean")
+    assert await command.end() == 0 and not (tmp_path / "servers" / "web1").exists() and not hub.machines.rows
+    assert await typed("add", "web1").end() == 0
+    command = typed("remove", "web1")
+    assert await command.end() == 0 and "~/.machine-pilot" in command.out and (tmp_path / "servers" / "web1").exists()
+
+
+async def test_a_server_that_a_model_asked_for_is_answered_here(typed, hub, servers):
+    hub.ask_for_server("maria@web1", by="an agent")
+    person = Someone("y")
+    command = typed("approve", person=person)
+    assert await command.end() == 0 and "maria@web1" in command.out + person.questions[0]
+    assert "an agent" in command.out and [row.name for row in hub.machines.rows] == ["web1"]
+
+
+async def test_the_list_tells_servers_apart(typed, hub, servers):
+    row = await hub.add_server("web1", by="test")
+    hub.machines.links[row.id].close("the test")
+    await until(lambda: not hub.machines.links)
+    command = typed("list")
+    assert await command.end() == 0 and re.search(r"^web1 +by ssh ", command.out, re.MULTILINE)
+    servers.add("web1", error="ssh: connect to host web1 port 22: No route to host")
+    assert await typed("run", "web1", "hostname").end() == 1
+    command = typed("list")
+    assert await command.end() == 0 and re.search(r"^web1 +not reachable ", command.out, re.MULTILINE)
+    assert "web1: ssh: connect to host web1 port 22: No route to host" in command.out
+
+
+async def test_a_terminal_tells_the_hub_where_its_agent_is(typed, hub, monkeypatch):
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/somewhere/agent.1")
+    assert await typed("list").end() == 0
+    assert hub.ssh.agent_told == "/tmp/somewhere/agent.1"
+
+
 # Machines -----------------------------------------------------------------------------------------------
 async def test_the_list_and_its_changes(typed, hub, programs):
     program, machine = await paired(hub, programs, "web1")
@@ -232,11 +274,7 @@ async def test_the_state_of_things(typed, hub, programs, monkeypatch):
     await paired(hub, programs, "web1")
     command = typed("status")
     assert await command.end() == 0
-    assert (
-        "1 machine, 1 connected" in command.out
-        and str(hub.config.port) in command.out
-        and "Bluetooth" not in command.out
-    )
+    assert "1 machine\n" in command.out and str(hub.config.port) in command.out and "Bluetooth" not in command.out
     # Without a command, a person at a terminal reads this and not the silence of a server.
     monkeypatch.setattr(cli, "typed_by_a_person", lambda: True)
     command = typed()

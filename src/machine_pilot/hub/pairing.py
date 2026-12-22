@@ -43,7 +43,7 @@ class Request:
     """A machine that asks to be added and waits for a person here."""
 
     id: str
-    how: str  # digits, code
+    how: str  # digits, code; ssh for a server that a model asked for
     machine: dict[str, str]
     address: str
     via: str
@@ -67,6 +67,7 @@ class Request:
             "digits": self.digits,
             "name": self.name,
             "labels": self.labels,
+            "by": self.by,
         }
 
 
@@ -119,7 +120,7 @@ class Pairing:
         """Until when somebody unknown may call; 0 for not at all."""
         ends = [self.window_until, self._line.until if self._line else 0.0]
         ends += [time.time() + 1.0] if self._searches else []
-        ends += [request.until for request in self.waiting.values()]
+        ends += [request.until for request in self.waiting.values() if request.how != "ssh"]
         return max(end if end > time.time() else 0.0 for end in ends)
 
     def open_window(self, seconds: float = WINDOW_SECONDS) -> float:
@@ -300,23 +301,36 @@ class Pairing:
                 self._paused[address] = time.monotonic() + REFUSAL_PAUSE
 
     def _wait(self, how: str, stream: Stream, params: dict[str, Any], **more: Any) -> Request:
-        request = Request(
-            f"r{next(self._numbers)}",
-            how,
-            _described(params),
-            stream.address,
-            stream.via,
-            time.time() + REQUEST_SECONDS,
-            **more,
-        )
+        return self.expect(how, _described(params), stream.address, stream.via, **more)
+
+    def expect(self, how: str, machine: dict[str, str], address: str, via: str, **more: Any) -> Request:
+        """Put a machine before the person here. Whoever does it calls finish() in the end."""
+        until = time.time() + REQUEST_SECONDS
+        request = Request(f"r{next(self._numbers)}", how, machine, address, via, until, **more)
         self.waiting[request.id] = request
         self.changed("request")
         return request
 
+    def finish(self, request: Request, why: str, machine: Machine | None = None) -> None:
+        """A request waits no more. Whoever answered it hears how it ended."""
+        self.waiting.pop(request.id, None)
+        self.ended[request.id] = why
+        for old in list(self.ended)[:-MAX_ATTEMPTS]:
+            del self.ended[old]
+        if machine is not None:
+            request.outcome.set_result(machine)
+        elif not request.answer.done():
+            request.outcome.cancel()
+        elif request.answer.result():
+            request.outcome.set_exception(NoRequest(f"the machine was not added: {why}"))
+        else:
+            request.outcome.set_result(None)
+        self.changed("request")
+
     async def _agree(self, stream: Stream, request: Request, params: dict[str, Any], confirm: Any = None) -> bool:
         """Wait for two yeses, in any order: a person's here, and `pair/confirm` from the machine, which is sent
         after a yes there. The machine gets its credentials after both and nothing before."""
-        who = request.machine["name"] or request.address
+        who, machine = request.machine["name"] or request.address, None
         why = f"nobody on {self.hub_name()} answered in time"
         word = asyncio.create_task(stream.read(None, NEXT_MESSAGE))
         try:
@@ -337,7 +351,6 @@ class Pairing:
                         break
                     if confirm is not None:
                         machine = await self._admit(stream, confirm, request, params)
-                        request.outcome.set_result(machine)
                         why = f"it was added as {machine.name}"
                         return True
                 pending = {item for item in (word, request.answer) if not item.done()}
@@ -352,17 +365,7 @@ class Pairing:
             return False
         finally:
             word.cancel()
-            self.waiting.pop(request.id, None)
-            self.ended[request.id] = why
-            for old in list(self.ended)[:-MAX_ATTEMPTS]:
-                del self.ended[old]
-            if not request.answer.done() or request.outcome.done():
-                request.outcome.cancel()
-            elif request.answer.result():
-                request.outcome.set_exception(NoRequest(f"the machine was not added: {why}"))
-            else:
-                request.outcome.set_result(None)
-            self.changed("request")
+            self.finish(request, why, machine)
 
     @staticmethod
     async def _turn_away(stream: Stream, confirm: Any, why: str) -> None:

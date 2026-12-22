@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import fields, replace
@@ -13,13 +14,15 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
+from ..selection import SelectionError, check_labels, check_name
 from .bluetooth import Bluetooth
 from .calls import Calls
-from .links import Link, LinkLost, Stream, WrongSecret
+from .links import Link, LinkLost, NotConnected, Stream, WrongSecret
 from .machines import Machines
 from .network import Network
-from .pairing import NEXT_WORD, WINDOW_SECONDS, Pairing, Request
-from .store import Config, Identity, Journal, Machine
+from .pairing import NEXT_WORD, REQUEST_SECONDS, WINDOW_SECONDS, Pairing, Request
+from .ssh import Ssh, Target
+from .store import Config, Identity, Journal, Machine, clean_info
 
 FAILURES, FAILURES_FOR = 8, 60.0
 MAX_STRANGERS = 64  # connections that have not said yet who they are
@@ -58,7 +61,8 @@ class Hub:
         self.config = Config.load(self.folder / "config.json")
         self.journal = Journal(self.folder / "journal.jsonl")
         self.identity = Identity(self.folder)
-        self.machines = Machines(self.folder / "machines.json", self.journal, self.changed)
+        self.ssh = Ssh(self.config, self.folder)
+        self.machines = Machines(self.folder / "machines.json", self.journal, self.ssh, self.changed)
         self.pairing = Pairing(
             self.identity, lambda: self.config.hub_name, lambda: self.config.port, self.machines, self.changed
         )
@@ -72,6 +76,7 @@ class Hub:
         self._wake = asyncio.Event()
         self._port = asyncio.Lock()
         self._keeper: asyncio.Task[None] | None = None
+        self._asked: set[asyncio.Task[None]] = set()
 
     def changed(self, what: str) -> None:
         """Something a client may be showing is different now: machines, a request, the window, a job."""
@@ -86,10 +91,13 @@ class Hub:
     async def close(self) -> None:
         if self._keeper is not None:
             self._keeper.cancel()
+        for task in self._asked:
+            task.cancel()
         await self.calls.close()
         await self.network.close()
         self.bluetooth.close()
         await self.machines.close()
+        await self.ssh.close()
 
     # The port --------------------------------------------------------------------------------------------
     async def _set_port(self) -> None:
@@ -181,8 +189,58 @@ class Hub:
         finally:
             search.cancel()
 
-    async def remove(self, machine_id: str, by: str = "") -> Machine:
-        return await self.machines.remove(machine_id, by)
+    async def add_server(self, text: str, name: str = "", labels: list[str] | None = None, by: str = "") -> Machine:
+        """Add a server that the user can reach with `ssh`. It has to be there now."""
+        target = Target.read(text)
+        name, labels = self._check_server(target, name, labels or [])
+        session = await self.ssh.open(target)
+        info = clean_info(session.hello.get("machine"))
+        # A name says more than an address, and what the user typed more than what a server calls itself.
+        shown = info["hostname"] if re.fullmatch(r"[0-9.]+|.*:.*", target.host) else target.host
+        machine, _ = self.machines.make({"name": shown, **info}, name, labels, session.hello)
+        machine.kind, machine.how, machine.via, machine.secret_hash = "ssh", "ssh", "ssh", ""
+        machine.ssh = machine.address = str(target)
+        self.machines.add(machine, by)
+        self.machines.take(machine, session)
+        return machine
+
+    def _check_server(self, target: Target, name: str, labels: list[str]) -> tuple[str, list[str]]:
+        for row in self.machines.rows:
+            if row.ssh == str(target):
+                raise SelectionError(f"{target} is in the list already, as {row.name}")
+        return check_name(name, self.machines.names()) if name else "", check_labels(labels)
+
+    def ask_for_server(self, text: str, by: str, name: str = "", labels: list[str] | None = None) -> Request:
+        """A model wants a server. Nothing is sent there, not even a question to DNS, before a person says yes."""
+        target = Target.read(text)
+        for request in self.pairing.waiting.values():
+            if request.how == "ssh" and request.address == str(target):
+                return request
+        name, labels = self._check_server(target, name, labels or [])
+        request = self.pairing.expect("ssh", {"name": target.host}, str(target), "ssh", name=name, labels=labels, by=by)
+        task = asyncio.create_task(self._add_when_agreed(request))
+        self._asked.add(task)
+        task.add_done_callback(self._asked.discard)
+        return request
+
+    async def _add_when_agreed(self, request: Request) -> None:
+        machine, why = None, "nobody answered in time"
+        try:
+            async with asyncio.timeout(REQUEST_SECONDS):
+                yes = await asyncio.shield(request.answer)
+            why = "the answer was no"
+            if yes:
+                machine = await self.add_server(request.address, request.name, request.labels, request.by)
+                why = f"it was added as {machine.name}"
+        except TimeoutError:
+            pass
+        except (NotConnected, ValueError) as exc:
+            why = str(exc)
+        finally:
+            self.pairing.finish(request, why, machine)
+
+    async def remove(self, machine_id: str, by: str = "", clean: bool = False) -> Machine:
+        return await self.machines.remove(machine_id, by, clean)
 
     # A machine calls -------------------------------------------------------------------------------------
     async def _caller(self, stream: Stream) -> None:

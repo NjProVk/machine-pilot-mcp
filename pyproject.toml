@@ -66,7 +66,8 @@ ignore = [
 # One file for Python 3.8 and newer: typing.List and the rest stay.
 "device/**" = ["UP"]
 "src/machine_pilot/server.py" = ["A002", "B006"]  # `id=[]` in a tool: names for the model, defaults only read
-"tests/**" = ["PERF401"]  # what an endless stream gives is appended, not collected
+# In tests: what an endless stream gives is appended, and a short blocking call holds nobody up.
+"tests/**" = ["ASYNC220", "ASYNC221", "ASYNC240", "PERF401"]
 
 [tool.mypy]
 strict = true

@@ -207,9 +207,13 @@ class Found:
     text: str = ""
 
 
-async def _find(ctx: Here, code: str, name: str, labels: list[str]) -> Found:
+async def _find(ctx: Here, ssh: str, code: str, name: str, labels: list[str]) -> Found:
     """Runs again when the client brings the user's answer: it must come upon the same machine then."""
     state = await _state(ctx)
+    if ssh and code:
+        raise ToolError("ssh is for a server, code for a machine that shows one: give one of them")
+    if ssh:
+        return Found((await state.ask("server/ask", target=ssh, name=name, labels=labels))["request"])
     if code:
         return Found((await state.ask("pair/code", code=code, name=name, labels=labels))["request"])
     adding = (await state.ask("requests"))["window_until"] > 0
@@ -235,6 +239,8 @@ def _can_ask(ctx: Here) -> bool:
 
 def _who(request: dict[str, Any]) -> str:
     machine = request["machine"]
+    if request["how"] == "ssh":
+        return str(request["address"])
     return f"{machine['name']} ({render.machine(machine)}, at {request['address']})"
 
 
@@ -244,6 +250,8 @@ async def _question(ctx: Here, found: Annotated[Found, Resolve(_find)]) -> Elici
         return None
     if request["how"] == "digits":
         proof = f"Does it show {request['digits']}? Add it only if it does, and say yes there too."
+    elif request["how"] == "ssh":
+        proof = "It is reached by ssh, with your own keys."
     else:
         proof = "It showed the code that was given here."
     who = _who(request)
@@ -254,12 +262,14 @@ async def machine_add(
     ctx: Here,
     found: Annotated[Found, Resolve(_find)],
     answer: Annotated[ElicitationResult[Answer], Resolve(_question)],
+    ssh: Annotated[str, Field(description="user@host, user@host:port or a name from ~/.ssh/config")] = "",
     code: Annotated[str, Field(description="What the machine shows, such as on a screenshot: MP-...")] = "",
     name: str = "",
     labels: Labels = [],
 ) -> str:
-    """Add a machine of the user, who is asked to agree. With `code`: the machine that shows this code. Without
-    it: opens this computer for machines on its network and tells what the user has to run on the other one."""
+    """Add a machine of the user, who is asked to agree. With `ssh`: a server that the user can log in to without a
+    password; nothing is installed there. With `code`: the machine that shows this code. Without both: opens this
+    computer for machines on its network and tells what the user has to run on the other one."""
     state, request = await _state(ctx), found.request
     if request is None:
         return found.text
@@ -272,7 +282,7 @@ async def machine_add(
     yes = isinstance(answer, AcceptedElicitation) and answer.data.add
     told = await state.ask("pair/answer", request=request["id"], yes=yes, name=name, labels=labels)
     if told["machine"] is None:
-        return f"The user said no: {request['machine']['name']} was not added."
+        return f"The user said no: {who} was not added."
     row = told["machine"]
     labelled = f" Labels: {', '.join(row['labels'])}." if row["labels"] else ""
     return f"Added {row['name']} ({render.machine(row['info'])}).{labelled}"

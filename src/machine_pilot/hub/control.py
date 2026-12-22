@@ -25,7 +25,7 @@ from .. import __version__
 from ..selection import SelectionError
 from . import API
 from .calls import CallError
-from .links import LinkLost, Progress, Stream
+from .links import LinkLost, NotConnected, Progress, Stream
 from .output import BUDGET
 from .pairing import WINDOW_SECONDS, NoRequest
 from .service import Hub, PortError
@@ -130,6 +130,8 @@ class Control:
             "machine/rename": self._rename,
             "machine/label": self._label,
             "machine/remove": self._remove,
+            "server/add": self._add_server,
+            "server/ask": self._ask_for_server,
             "pair/open": self._open,
             "pair/close": self._close,
             "pair/line": self._line,
@@ -233,6 +235,7 @@ class Control:
                 await stream.refuse(enter.get("id"), RpcError(REFUSED, "the proof does not fit"))
                 raise ValueError("no proof")
             await stream.answer(enter.get("id"))
+            self.hub.ssh.hear_of_agent(params.text("agent", ""))
         except (RpcError, ValueError):
             raise LinkLost("this is not a client of the hub") from None
         name, version = device.clean(about.text("name", ""), 60), device.clean(about.text("version", ""), 20)
@@ -248,7 +251,7 @@ class Control:
             return
         except RpcError as exc:
             refusal = exc
-        except (SelectionError, CallError, NoRequest, PortError, ValueError) as exc:
+        except (SelectionError, CallError, NoRequest, NotConnected, PortError, ValueError) as exc:
             refusal = RpcError(REFUSED, str(exc))
         except Exception:
             log.exception("%s failed", name)
@@ -368,8 +371,17 @@ class Control:
         return {"machines": [row.public() for row in rows]}
 
     async def _remove(self, client: Client, params: Params) -> dict[str, Any]:
-        row = await self.hub.remove(self._one(client, params).id, by=client.name)
+        row = await self.hub.remove(self._one(client, params).id, by=client.name, clean=params.flag("clean"))
         return {"machine": row.public()}
+
+    async def _add_server(self, client: Client, params: Params) -> dict[str, Any]:
+        name, labels = params.text("name", ""), params.texts("labels", [])
+        row = await self.hub.add_server(params.text("target"), name, labels, by=client.name)
+        return {"machine": row.public()}
+
+    async def _ask_for_server(self, client: Client, params: Params) -> dict[str, Any]:
+        name, labels = params.text("name", ""), params.texts("labels", [])
+        return {"request": self.hub.ask_for_server(params.text("target"), client.name, name, labels).public()}
 
     # Adding machines -------------------------------------------------------------------------------------
     async def _open(self, client: Client, params: Params) -> dict[str, Any]:

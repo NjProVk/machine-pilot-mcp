@@ -21,8 +21,8 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
-from .links import LinkLost, Progress
-from .machines import Machines, NotConnected
+from .links import LinkLost, NotConnected, Progress
+from .machines import Machines
 from .output import BUDGET, HEAD, decode, head_of, plain, shares, tail_of
 from .store import Journal, Machine
 
@@ -217,7 +217,7 @@ class Calls:
         cancelled = asyncio.Event()
         self._preparing.append((token, cancelled))
         reaching = asyncio.gather(
-            *(self.machines.reach(row, self.machines.back_by(row.id)) for row in rows),
+            *(self.machines.reach(row, self.machines.back_by(row.id), patient=False) for row in rows),
             return_exceptions=True,
         )
         giving_up = asyncio.create_task(cancelled.wait())
@@ -474,36 +474,37 @@ class Calls:
         """End the command, and everything it started, on the machines meant."""
         call, parts = self.find(job, only)
         self.journal.write("stop", client=by, job=call.id, machines=[part.name for part in parts])
-        away = [
-            part.name
-            for part in parts
-            if part.state in ("running", "unknown") and not self.machines.online(part.machine)
-        ]
         self._stopped.update(part.job for part in parts)
         for part in parts:
             if part.state == "waiting":
                 part.skip("stopped before it was started")
-        await asyncio.gather(*(self._stop(part) for part in parts))
+        reached = await asyncio.gather(*(self._stop(part) for part in parts))
         self._note(call, *parts)
+        away = [part.name for part, was in zip(parts, reached, strict=True) if not was]
         if away:
             raise CallError(
                 f"{', '.join(away)}: not connected, so the command goes on there. Try again when it is back"
             )
         return await self.show(call, parts, BUDGET)
 
-    async def _stop(self, part: Part) -> None:
+    async def _stop(self, part: Part) -> bool:
+        """End a part. False when its machine is not there to be told."""
         starting = self._starting.get(part.job)
         if starting is not None:
             await starting.wait()  # a machine can only end what it knows
-        link = self.machines.link(part.machine)
-        if link is None or part.state == "skipped" or (part.state == "ended" and not part.left_running):
-            return
-        try:
-            part.take(await link.ask("job/stop", id=part.job))
-        except LinkLost:
-            pass
-        except RpcError as exc:
-            self._refused(part, exc)
+        while part.state in ("running", "unknown") or part.left_running:
+            link = await self.machines.fetch(self.machines.get(part.machine))
+            if link is None:
+                return False
+            try:
+                part.take(await link.ask("job/stop", id=part.job))
+                break
+            except LinkLost:
+                continue
+            except RpcError as exc:
+                self._refused(part, exc)
+                break
+        return True
 
     async def cancel(self, token: str, by: str = "") -> None:
         """The client took back a request that is still being answered."""
@@ -551,10 +552,12 @@ class Calls:
 
     async def _read(self, part: Part, budget: int, offset: int | None) -> _Output | None:
         """As much of a part's output as one answer can hold: its beginning and its end."""
-        link = self.machines.link(part.machine)
-        if link is None or part.state not in ("running", "ended"):
+        if part.state not in ("running", "ended"):
             return None
         row = self.machines.get(part.machine)
+        link = await self.machines.fetch(row)
+        if link is None:
+            return None
         encoding = row.info.get("encoding", "utf-8") if row else "utf-8"
         try:
             status = await link.ask("job/read", id=part.job, offset=offset or 0, limit=budget)

@@ -168,22 +168,32 @@ def machine(info: dict[str, str]) -> str:
     return " · ".join(part for part in (info.get("system"), info.get("shell"), info.get("user")) if part)
 
 
+def standing(row: dict[str, Any], now: float) -> tuple[str, bool]:
+    """How the connection to a machine stands, if that has to be said, and whether the machine is away."""
+    if row["online"]:
+        return "", False
+    if row["problem"]:
+        return f"not reachable: {row['problem']}", True
+    if row["kind"] == "ssh":
+        return "by ssh, when it is needed", False
+    if row["expected"]:
+        return "connecting: look again in a few seconds", False
+    return f"not connected, last seen {ago(now - row['seen'])}", True
+
+
 def machines(rows: list[dict[str, Any]], now: float, label: str = "") -> str:
     if not rows:
         if label:
             return f"No machine has the label {label}."
         return "No machines yet. machine_add tells how the user adds one."
-    online = sum(row["online"] for row in rows)
-    lines = [f"{len(rows)} machine{'s' if len(rows) > 1 else ''}, {online} connected"]
+    away = sum(standing(row, now)[1] for row in rows)
+    lines = [f"{len(rows)} machine{'s' if len(rows) > 1 else ''}" + (f", {away} not connected" if away else "")]
     for row in rows:
         words = [row["name"], machine(row["info"])]
         if row["labels"]:
             words.append(f"labels: {', '.join(row['labels'])}")
         if "run" not in row["allows"]:
             words.append("runs no commands: its owner forbids it")
-        if row["expected"]:
-            words.append("connecting: look again in a few seconds")
-        elif not row["online"]:
-            words.append(f"not connected, last seen {ago(now - row['seen'])}")
+        words.append(standing(row, now)[0])
         lines.append(" · ".join(word for word in words if word))
     return "\n".join(lines)

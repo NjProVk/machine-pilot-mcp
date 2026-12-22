@@ -2,9 +2,12 @@
 
 import asyncio
 import contextlib
+import json
 import os
+import signal
 import socket
 import time
+from pathlib import Path
 
 import machine_pilot_device as device
 from people import Running, Someone
@@ -67,6 +70,33 @@ class Program:
             self.running.thread.join(10)
         if jobs:
             self.device.machine.jobs.stop_all()
+
+
+class Servers:
+    """The servers that the stand-in knows."""
+
+    def __init__(self, folder):
+        self.folder, self.file, self.plan = folder, folder / "servers.json", {}
+        self.write()
+
+    def write(self):
+        self.file.write_text(json.dumps(self.plan), encoding="utf-8")
+
+    def add(self, host, **how):
+        self.plan[host] = {"home": str(self.folder / host), **how}
+        self.write()
+
+    @property
+    def calls(self):
+        log = Path(f"{self.file}.log")
+        return [json.loads(line) for line in log.read_text("utf-8").splitlines()] if log.exists() else []
+
+    def cut(self):
+        """The connection that was made last breaks."""
+        os.kill(self.calls[-1]["pid"], signal.SIGTERM)
+
+    def jobs(self, host):
+        return device.JobStore(self.folder / host / "device" / "jobs")
 
 
 async def in_thread(call, *arguments):

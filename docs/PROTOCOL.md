@@ -10,6 +10,7 @@ another device program, or another hub.
 - [What a hub asks](#what-a-hub-asks)
 - [What a hub tells](#what-a-hub-tells)
 - [Pairing](#pairing)
+- [Over SSH](#over-ssh)
 - [Finding each other](#finding-each-other)
 - [Errors](#errors)
 - [Times and limits](#times-and-limits)
@@ -29,8 +30,8 @@ A line that is not such an object ends the connection. The machine then comes ba
 
 ## The connection
 
-The machine always calls the hub, never the other way round, so a machine opens no port. The hub listens on TCP port
-47900 unless its user chose another.
+A paired machine always calls the hub, never the other way round, so it opens no port. The hub listens on TCP port
+47900 unless its user chose another. Servers are the exception: the hub reaches them [over SSH](#over-ssh).
 
 Everything is inside TLS 1.2 or newer. The hub's certificate is its own, signed by nobody else. Its **fingerprint** is the
 SHA-256 of the certificate in DER form. A paired machine keeps the fingerprint and closes a connection that shows another
@@ -127,6 +128,11 @@ already it changes nothing, except that processes it left in the background are 
 
 `{"jobs": [...]}`, the newest first: the state of each job with its `command` and the time it was `created` (Unix time).
 A finished job is kept for seven days, and no more than 100 of them.
+
+### `clean`
+
+Ends all jobs and removes what the program keeps on the machine for the hub: jobs with their outputs, copies of the
+program, the journal. What the owner of the machine decided (`limits.json`) stays. Answered with `{}`.
 
 ### The state of a job
 
@@ -239,6 +245,23 @@ given the code answers with an invitation, whose proof only a holder of the key 
 `proof` = proof(key, `"invite"`, fingerprint, port in 2 bytes), in hexadecimal. The machine ignores any other invitation. It
 connects to the sender's address and that port, checks the fingerprint and sends `pair/code` with `tag`, `nonce` and `proof`
 as for a line. The hub asks its user and answers. The machine asks nobody: showing the code to somebody was its yes.
+
+## Over SSH
+
+Nothing is installed on a server and nothing is paired: whoever can log in there may run commands anyway. The hub runs the
+`ssh` of its user, and `ssh` proves both sides. The protocol goes through the standard input and output of one command, in
+the clear as far as this document is concerned, since `ssh` encrypts it.
+
+1. The hub runs `python3 -I -c "import sys;exec(sys.stdin.buffer.readline())"` on the server, with the first Python of
+   version 3.8 or newer that it finds there.
+2. It sends one line of Python, which reads the device program from the bytes that follow, keeps it as a file in
+   `~/.machine-pilot/device/programs` (the processes that watch over jobs are started from that file) and runs it with a
+   random mark.
+3. The program writes the mark as a line of its own. The hub skips everything before it: a login shell may greet its user.
+4. The program sends `hello` as in [Saying hello](#saying-hello), without `id` and `secret`. The hub answers, and asks.
+
+When the connection breaks, the program ends and its jobs go on. The hub logs in again when it needs the server, asks for
+the job by its id and reads on. It closes a connection that nobody has needed for ten minutes.
 
 ## Finding each other
 

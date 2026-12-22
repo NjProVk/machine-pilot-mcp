@@ -8,6 +8,7 @@ import hmac
 import secrets
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,23 +17,34 @@ from machine_pilot_device import RpcError
 
 from .. import selection
 from ..render import ago
-from .links import Link, LinkLost, Stream, WrongSecret
+from .links import Link, LinkLost, NotConnected, Stream, WrongSecret
+from .ssh import Session, Ssh, Target
 from .store import Journal, Machine, clean_info, load_machines, save_machines
 
 SETTLING = 20.0  # machines call again at least every 15 s: for so long one that is away may be on its way back
+IDLE = 600.0  # a connection to a server is closed when nobody has needed it for this long
+RETRY_FIRST, RETRY_MAX = 5.0, 60.0  # between two attempts to reach a server that nobody is waiting for
 
 
-class NotConnected(ConnectionError):
-    """The machine is not here. The text says since when."""
+@dataclass
+class _Failure:
+    """The last attempt to reach a server."""
+
+    why: str
+    count: int
+    until: float  # of time.monotonic: when to try again
 
 
 class Machines:
-    def __init__(self, path: Path, journal: Journal, changed: Callable[[str], None]):
-        self.path, self.journal, self.changed = path, journal, changed
+    def __init__(self, path: Path, journal: Journal, ssh: Ssh, changed: Callable[[str], None]):
+        self.path, self.journal, self.ssh, self.changed = path, journal, ssh, changed
         self.rows = load_machines(path)
         self.links: dict[str, Link] = {}
         self.began = time.monotonic()
         self._lost: dict[str, float] = {}  # when a connection ended
+        self._dialling: dict[str, asyncio.Task[Link]] = {}  # to servers; one attempt for all who wait
+        self._failures: dict[str, _Failure] = {}
+        self._stays: set[asyncio.Task[None]] = set()
         self._removed: set[str] = set()
         self._arrivals = asyncio.Event()
 
@@ -62,13 +74,13 @@ class Machines:
         or the network blinked."""
         return max(self.began, self._lost.get(machine_id, self.began)) + SETTLING
 
-    def expected(self, machine_id: str) -> bool:
-        return not self.online(machine_id) and time.monotonic() < self.back_by(machine_id)
+    def expected(self, row: Machine) -> bool:
+        return row.kind == "device" and not self.online(row.id) and time.monotonic() < self.back_by(row.id)
 
     async def settle(self, wait: float) -> None:
         """Give machines that are on their way back a moment to arrive."""
         until = time.monotonic() + wait
-        while any(self.expected(row.id) for row in self.rows) and time.monotonic() < until:
+        while any(self.expected(row) for row in self.rows) and time.monotonic() < until:
             try:
                 async with asyncio.timeout(min(1.0, until - time.monotonic())):
                     await self._arrivals.wait()
@@ -77,7 +89,13 @@ class Machines:
 
     def public(self, only: str = "") -> list[dict[str, Any]]:
         return [
-            dict(row.public(), online=self.online(row.id), expected=self.expected(row.id)) for row in self.seen_by(only)
+            {
+                **row.public(),
+                "online": self.online(row.id),
+                "expected": self.expected(row),
+                "problem": self._failures[row.id].why if row.id in self._failures else "",
+            }
+            for row in self.seen_by(only)
         ]
 
     def save(self) -> None:
@@ -123,20 +141,25 @@ class Machines:
             self.journal.write("label", machine=row.name, id=row.id, labels=labels, by=by)
         self.save()
 
-    async def remove(self, machine_id: str, by: str) -> Machine:
-        """Take a machine off the list. It is told so now, or when it calls next, and erases its half."""
+    async def remove(self, machine_id: str, by: str, clean: bool = False) -> Machine:
+        """Take a machine off the list. A paired one is told so now, or when it calls next, and erases its half.
+        clean: first remove what was left on it, or fail if that cannot be done."""
         row = self._row(machine_id)
+        if clean:
+            link = await self.reach(row, time.monotonic(), patient=False)
+            await link.ask("clean", 60.0)
         self.rows.remove(row)
         self._removed.add(row.id)
+        self._failures.pop(row.id, None)
         self.save()
-        self.journal.write("remove", machine=row.name, id=row.id, by=by)
-        link = self.links.pop(row.id, None)
-        if link is not None:
+        self.journal.write("remove", machine=row.name, id=row.id, by=by, clean=clean)
+        link_now = self.links.pop(row.id, None)
+        if link_now is not None:
             try:
-                await link.stream.tell("revoked")
+                await link_now.stream.tell("revoked")
             except LinkLost:
                 pass
-            link.close("the machine was removed")
+            link_now.close("the machine was removed")
         return row
 
     def _row(self, machine_id: str) -> Machine:
@@ -160,13 +183,25 @@ class Machines:
         row.address, row.via, row.seen = stream.address, stream.via, time.time()
         return row, Link(stream)
 
-    async def stay(self, row: Machine, link: Link, number: Any) -> None:
-        """Keep a machine that said hello, until its connection ends."""
+    def take(self, row: Machine, session: Session) -> Link:
+        """A server that has been reached is a machine like the others."""
+        link = self.links[row.id] = Link(session, idle=IDLE)
+        row.info, row.allows = clean_info(session.hello.get("machine")), _allowed(session.hello)
+        row.start, row.seen = session.start, time.time()
+        self._failures.pop(row.id, None)
+        task = asyncio.create_task(self.stay(row, link))
+        self._stays.add(task)
+        task.add_done_callback(self._stays.discard)
+        return link
+
+    async def stay(self, row: Machine, link: Link, hello: Any = None) -> None:
+        """Keep a machine until its connection ends. hello: the number of the hello that waits for its answer."""
         old = self.links.get(row.id)
         self.links[row.id] = link  # before the answer: a machine that is removed right now must hear of it
         try:
-            await link.stream.answer(number, protocol=device.PROTOCOLS[-1])
-            if old is not None:
+            if hello is not None:
+                await link.stream.answer(hello, protocol=device.PROTOCOLS[-1])
+            if old is not None and old is not link:
                 await _replace(old)
             self.save()
             self._arrivals.set()
@@ -180,8 +215,11 @@ class Machines:
                 self._lost[row.id], row.seen = time.monotonic(), time.time()
                 self.save()
 
-    async def reach(self, row: Machine, until: float) -> Link:
-        """The connection to a machine. One that is away may come back until this time (of time.monotonic)."""
+    async def reach(self, row: Machine, until: float, patient: bool = True) -> Link:
+        """The connection to a machine. A paired one calls by itself, and may come back until this time (of
+        time.monotonic). A server is called: again and again until then when patient, else once and at once."""
+        if row.kind == "ssh":
+            return await self._call(row, until, patient)
         while (link := self.link(row.id)) is None:
             if self.get(row.id) is None:
                 raise NotConnected("it was removed from the list")
@@ -196,6 +234,49 @@ class Machines:
                 continue
         return link
 
+    async def fetch(self, row: Machine | None) -> Link | None:
+        """The connection to a machine for somebody who waits for an answer now, if there is one or one can be made."""
+        try:
+            return await self.reach(row, time.monotonic(), patient=False) if row is not None else None
+        except NotConnected:
+            return None
+
+    async def _call(self, row: Machine, until: float, patient: bool) -> Link:
+        while (link := self.link(row.id)) is None:
+            if self.get(row.id) is None:
+                raise NotConnected("it was removed from the list")
+            failure = self._failures.get(row.id)
+            if patient and failure is not None and failure.until > time.monotonic():
+                await asyncio.sleep(max(0.0, min(failure.until, until) - time.monotonic()))
+                if time.monotonic() >= until:
+                    raise NotConnected(failure.why)
+                continue
+            dialling = self._dialling.get(row.id)
+            if dialling is None:
+                dialling = self._dialling[row.id] = asyncio.create_task(self._dial(row))
+            try:
+                return await asyncio.shield(dialling)
+            except NotConnected:
+                if not patient or time.monotonic() >= until:
+                    raise
+        return link
+
+    async def _dial(self, row: Machine) -> Link:
+        try:
+            session = await self.ssh.open(Target.read(row.ssh), row.start)
+        except NotConnected as exc:
+            count = self._failures[row.id].count + 1 if row.id in self._failures else 1
+            pause = min(RETRY_MAX, RETRY_FIRST * 2 ** (count - 1))
+            self._failures[row.id] = _Failure(str(exc), count, time.monotonic() + pause)
+            self.changed("machines")
+            raise
+        finally:
+            del self._dialling[row.id]
+        if self.get(row.id) is None:
+            session.close()
+            raise NotConnected("it was removed from the list")
+        return self.take(row, session)
+
     def drop(self, via: str, why: str) -> None:
         """End the connections that come this way. The machines call again as long as they can."""
         for link in list(self.links.values()):
@@ -203,8 +284,11 @@ class Machines:
                 link.close(why)
 
     async def close(self) -> None:
+        for dialling in list(self._dialling.values()):
+            dialling.cancel()
         for link in list(self.links.values()):
             link.close("the hub ended")
+        await asyncio.gather(*self._stays, *self._dialling.values(), return_exceptions=True)
 
 
 async def _replace(old: Link) -> None:

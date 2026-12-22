@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import secrets
 import sys
 import threading
@@ -56,11 +57,15 @@ class Asker:
     async def about(self, request: dict[str, Any]) -> bool:
         """Put the question about one machine. True when it was added."""
         who, info = request["machine"]["name"] or request["address"], request["machine"]
-        say(f"\n{who} asks to be added: {render.machine(info)}, at {request['address']}")
+        if request["how"] == "ssh":
+            say(f"\n{request['by'] or 'A program'} asks for a server: {request['address']}, by ssh with your own keys.")
+            question = f"Add {request['address']}? [y/N] "
+        else:
+            say(f"\n{who} asks to be added: {render.machine(info)}, at {request['address']}")
         if request["how"] == "digits":
             say(f"\n    {request['digits']}\n")
             question = f"Does {who} show {request['digits']}? [y/N] "
-        else:
+        elif request["how"] == "code":
             question = f"It showed the code that was given here. Add {who}? [y/N] "
         try:
             yes = await self._ask(question, request["id"])
@@ -147,6 +152,12 @@ async def _wait_for_machines(asker: Asker) -> int:
         await asyncio.sleep(LOOK_EVERY)
 
 
+async def add(hub: HubClient, args: argparse.Namespace) -> int:
+    added = (await hub.call("server/add", target=args.target, name=args.name, labels=args.label))["machine"]
+    say(f"Added {added['name']} ({render.machine(added['info'])}). Try it: {PROGRAM} run {added['name']} hostname")
+    return 0
+
+
 async def approve(hub: HubClient, args: argparse.Namespace, person: device.Person) -> int:
     asker = Asker(hub, person)
     requests = (await asker.look())["requests"]
@@ -169,13 +180,24 @@ async def list_machines(hub: HubClient, args: argparse.Namespace) -> int:
         say(f"No machines yet. Add one: {PROGRAM} pair")
         return 0
     lines = [("NAME", "STATE", "SYSTEM", "USER", "LABELS")]
-    for row in rows:
-        state = "connected" if row["online"] else f"last seen {render.ago(time.time() - row['seen'])}"
-        lines.append((row["name"], state, row["info"]["system"], row["info"]["user"], ", ".join(row["labels"])))
+    lines += [
+        (row["name"], _state(row), row["info"]["system"], row["info"]["user"], ", ".join(row["labels"])) for row in rows
+    ]
     widths = [max(len(line[column]) for line in lines) for column in range(5)]
     for line in lines:
         say("  ".join(word.ljust(width) for word, width in zip(line, widths, strict=True)).rstrip())
+    for row in rows:
+        if row["problem"]:
+            say(f"\n{row['name']}: {row['problem']}")
     return 0
+
+
+def _state(row: dict[str, Any]) -> str:
+    if row["online"]:
+        return "connected"
+    if row["kind"] == "ssh":
+        return "not reachable" if row["problem"] else "by ssh"
+    return f"last seen {render.ago(time.time() - row['seen'])}"
 
 
 async def rename(hub: HubClient, args: argparse.Namespace) -> int:
@@ -192,8 +214,13 @@ async def label(hub: HubClient, args: argparse.Namespace) -> int:
 
 
 async def remove(hub: HubClient, args: argparse.Namespace) -> int:
-    machine = (await hub.call("machine/remove", machine=args.machine))["machine"]
-    say(f"Removed {machine['name']}. It erases its half of the pairing, now or when it is connected next.")
+    machine = (await hub.call("machine/remove", machine=args.machine, clean=args.clean))["machine"]
+    if args.clean:
+        say(f"Removed {machine['name']}, and what was left on it.")
+    elif machine["kind"] == "ssh":
+        say(f"Removed {machine['name']}. Outputs of commands stay there in ~/.machine-pilot; --clean removes them too.")
+    else:
+        say(f"Removed {machine['name']}. It erases its half of the pairing, now or when it is connected next.")
     return 0
 
 
@@ -367,13 +394,17 @@ def parser() -> argparse.ArgumentParser:
         made.set_defaults(work=work)
         return made
 
+    one = command("add", add, "add a server that you can reach with ssh; nothing is installed on it")
+    one.add_argument("target", metavar="[USER@]HOST[:PORT]", help="or a name from ~/.ssh/config")
+    one.add_argument("--name", default="", help="what to call it; its host name by default")
+    one.add_argument("--label", action="append", default=[], help="a label for it; can be repeated")
     one = command("pair", pair, "add a machine by comparing six digits here and there")
     ways = one.add_mutually_exclusive_group()
     ways.add_argument("--line", action="store_true", help="for a machine without a terminal or on another network")
     ways.add_argument("--code", metavar="CODE", help=f"for a machine that shows a code (`{device.PROGRAM} code`)")
     one.add_argument("--name", default="", help="what to call the machine")
     one.add_argument("--label", action="append", default=[], help="a label for it; can be repeated")
-    command("approve", approve, "answer the machines that are waiting, such as one a model asked to add")
+    command("approve", approve, "answer the machines that are waiting, such as one a server a model asked for")
     one = command("list", list_machines, "list the machines")
     one.add_argument("--json", action="store_true", help="with everything that is known, as JSON")
     one = command("rename", rename, "call a machine something else")
@@ -385,6 +416,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--remove", action="append", default=[], metavar="LABEL")
     one = command("remove", remove, "take a machine off the list")
     one.add_argument("machine")
+    one.add_argument("--clean", action="store_true", help="also remove from it the outputs of commands and the like")
     one = command("run", run, "run a command on one machine or on several")
     one.add_argument("--cwd", default="", help="the folder there; the home folder by default")
     one.add_argument("--one-by-one", action="store_true", help="one machine after the other, up to the first failure")
@@ -403,7 +435,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 async def _work(args: argparse.Namespace, person: device.Person) -> int:
-    hub = HubClient("terminal", only=args.only)
+    hub = HubClient("terminal", only=args.only, agent=os.environ.get("SSH_AUTH_SOCK", ""))
     try:
         if args.command in ("pair", "approve"):
             return int(await args.work(hub, args, person))

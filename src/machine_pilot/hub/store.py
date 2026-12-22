@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import shutil
 import socket
 import ssl
 import time
@@ -34,6 +35,7 @@ class Config:
     port: int = device.DEFAULT_PORT
     listen: str = ""  # one address of this computer, such as a VPN's; empty for all of them
     name: str = ""  # what this computer calls itself towards machines; its host name when empty
+    ssh: str = ""  # the ssh program; the system's own when empty
     bluetooth: bool = False
     bluetooth_channel: int = device.BLUETOOTH_CHANNEL
 
@@ -66,6 +68,10 @@ class Config:
                 raise ValueError(f"listen is an address of this computer, or empty for all: not {text!r}") from None
         elif key == "name":
             self.name = clean(text, 40)
+        elif key == "ssh":
+            if text and not shutil.which(text):
+                raise ValueError(f"ssh is the path of a program, or empty for the system's own: there is no {text!r}")
+            self.ssh = text
         else:
             raise ValueError(f"there is no setting {key!r}. There are: {', '.join(item.name for item in fields(self))}")
 
@@ -132,13 +138,15 @@ def clean_info(given: Any) -> dict[str, str]:
 class Machine:
     id: str
     name: str
-    kind: str = "device"  # it runs the device program and calls in
+    kind: str = "device"  # it runs the device program and calls in. "ssh": a server that the hub calls
+    ssh: str = ""  # whom to call
+    start: str = ""  # the way to start a program there that worked last
     labels: list[str] = field(default_factory=list)
     info: dict[str, str] = field(default_factory=dict)
     allows: list[str] = field(default_factory=list)
     how: str = ""  # how it was added: digits, line, code
     address: str = ""
-    via: str = "network"  # or bluetooth
+    via: str = "network"  # or bluetooth, ssh
     added: float = 0.0
     seen: float = 0.0
     secret_hash: str = ""

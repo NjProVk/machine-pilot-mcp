@@ -46,6 +46,7 @@ import ipaddress
 import json
 import os
 import platform
+import queue
 import random
 import re
 import select
@@ -418,6 +419,7 @@ SEGMENT = 512 * 1024  # a job's output is kept in files of this size, named by w
 HEAD_SEGMENTS, TAIL_SEGMENTS = 2, 4  # of a longer output, the first and the last of them stay
 MAX_COMMAND = 100000  # Linux takes no single argument over 128 KiB
 KEEP_JOBS, KEEP_SECONDS = 100, 7 * 86400
+KEEP_PROGRAMS = 30 * 86400
 STOP_AFTER = 3600
 START_WAIT = 30.0
 STOP_GRACE = 3.0
@@ -1087,6 +1089,8 @@ class Machine:
             return self.jobs.stop(params.get("id"))
         if method == "job/list":
             return {"jobs": self.jobs.list()}
+        if method == "clean":
+            return self._clean()
         raise RpcError(METHOD_NOT_FOUND, "this program does not know %s" % method)
 
     def _start(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1101,6 +1105,26 @@ class Machine:
         if result["new"]:
             self.log("run", "%s  %s" % (params["id"], command))
         return result
+
+    def _clean(self) -> Dict[str, Any]:
+        """Remove what was left here for the hub: jobs with their outputs, copies of this program, the journal.
+        What the owner decided (limits.json) stays."""
+        for job in self.jobs.list():
+            self.jobs.stop(job["id"])
+        with self._journal:
+            for name in ("jobs", "programs"):
+                shutil.rmtree(str(self.folder / name), ignore_errors=True)
+            for name in ("journal.log", "journal.log.1"):
+                try:
+                    (self.folder / name).unlink()
+                except OSError:
+                    pass
+            for folder in (self.folder, self.folder.parent):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    break  # something else is in it
+        return {}
 
     def log(self, action: str, detail: str) -> None:
         self.say("%s  %-7s  %s" % (time.strftime("%H:%M:%S"), action, clean(detail, 300)))
@@ -1125,15 +1149,84 @@ class PinError(ConnectionError):
     """Another program answers in the place of the paired computer: it has another certificate."""
 
 
-class Connection:
-    """TLS to a hub over any stream socket, one JSON object a line. One thread reads, any may write.
+class Wire:
+    """The protocol, whatever carries it: one JSON object a line, both ways. One thread reads, any may write."""
+
+    def __init__(self, place: str):
+        self.place = place
+        self._buffer, self._searched = bytearray(), 0
+        self._number = 0
+
+    def _flush(self, data: bytes = b"") -> None:
+        raise NotImplementedError
+
+    def _more(self, wait: float) -> bytes:
+        """What came next; nothing at the end; socket.timeout after a silence of this many seconds."""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+    def send(self, message: Dict[str, Any]) -> None:
+        self._flush(encode(message))
+
+    def receive(self, wait: float) -> Dict[str, Any]:
+        """The next message. ConnectionError when there will be none: closed, silent for too long, or
+        something that is not the protocol."""
+        try:
+            while True:
+                end = self._buffer.find(b"\n", self._searched)
+                if end >= 0:
+                    line = bytes(self._buffer[: end + 1])
+                    del self._buffer[: end + 1]
+                    self._searched = 0
+                    return decode(line)
+                self._searched = len(self._buffer)
+                if self._searched > MAX_LINE:
+                    raise ValueError("too long")
+                data = self._more(wait)
+                if not data:
+                    raise ConnectionError("%s closed the connection" % self.place)
+                self._buffer += data
+        except socket.timeout:
+            raise ConnectionError("%s was silent for %d s" % (self.place, wait)) from None
+        except ValueError as exc:
+            raise ConnectionError("%s sent something that is not the protocol (%s)" % (self.place, exc)) from None
+
+    def notify(self, method: str, **params: Any) -> None:
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def request(self, method: str, **params: Any) -> int:
+        self._number += 1
+        self.send({"jsonrpc": "2.0", "id": self._number, "method": method, "params": params})
+        return self._number
+
+    def result(self, message: Dict[str, Any], number: int) -> Dict[str, Any]:
+        """What a message gives as the answer to our request; RpcError when the hub refused it."""
+        error, result = message.get("error"), message.get("result")
+        if message.get("id") != number or "method" in message or not isinstance(result or error or {}, dict):
+            raise ConnectionError("%s sent something else than an answer" % self.place)
+        if isinstance(error, dict):
+            code, message_text = error.get("code"), clean(error.get("message"), 300)
+            raise RpcError(code if isinstance(code, int) else INTERNAL_ERROR, message_text or "refused")
+        return result or {}
+
+    def ask(self, method: str, wait: float = ANSWER_SECONDS, **params: Any) -> Dict[str, Any]:
+        """Send a request and read its answer: for the beginning, while the hub asks nothing itself."""
+        number = self.request(method, **params)
+        return self.result(self.receive(wait), number)
+
+
+class Connection(Wire):
+    """TLS to a hub over any stream socket.
 
     The TLS state lives in memory and is touched under a lock; the socket is waited on outside it. Reading
     and writing one SSLSocket from two threads is not promised by OpenSSL and has hung in released versions
     of Python, and RFCOMM sockets cannot be wrapped everywhere."""
 
     def __init__(self, raw: socket.socket, place: str, timeout: float = 15.0):
-        self.place, self._raw = place, raw
+        super().__init__(place)
+        self._raw = raw
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE  # the pin or the six digits are the check here, not an authority
@@ -1141,8 +1234,6 @@ class Connection:
         self._in, self._out = ssl.MemoryBIO(), ssl.MemoryBIO()
         self._tls = context.wrap_bio(self._in, self._out)
         self._state, self._wire = threading.Lock(), threading.Lock()
-        self._buffer, self._searched = bytearray(), 0
-        self._number = 0
         try:
             raw.settimeout(timeout)
             while True:
@@ -1178,7 +1269,8 @@ class Connection:
                 self._in.write_eof()
         return bool(data)
 
-    def _more(self) -> bytes:
+    def _more(self, wait: float) -> bytes:
+        self._raw.settimeout(wait)
         while True:
             with self._state:
                 try:
@@ -1194,56 +1286,6 @@ class Connection:
                 return data
             self._fill()
 
-    def send(self, message: Dict[str, Any]) -> None:
-        self._flush(encode(message))
-
-    def receive(self, wait: float) -> Dict[str, Any]:
-        """The next message. ConnectionError when there will be none: closed, silent for too long, or
-        something that is not the protocol."""
-        try:
-            self._raw.settimeout(wait)
-            while True:
-                end = self._buffer.find(b"\n", self._searched)
-                if end >= 0:
-                    line = bytes(self._buffer[: end + 1])
-                    del self._buffer[: end + 1]
-                    self._searched = 0
-                    return decode(line)
-                self._searched = len(self._buffer)
-                if self._searched > MAX_LINE:
-                    raise ValueError("too long")
-                data = self._more()
-                if not data:
-                    raise ConnectionError("%s closed the connection" % self.place)
-                self._buffer += data
-        except socket.timeout:
-            raise ConnectionError("%s was silent for %d s" % (self.place, wait)) from None
-        except ValueError as exc:
-            raise ConnectionError("%s sent something that is not the protocol (%s)" % (self.place, exc)) from None
-
-    def notify(self, method: str, **params: Any) -> None:
-        self.send({"jsonrpc": "2.0", "method": method, "params": params})
-
-    def request(self, method: str, **params: Any) -> int:
-        self._number += 1
-        self.send({"jsonrpc": "2.0", "id": self._number, "method": method, "params": params})
-        return self._number
-
-    def result(self, message: Dict[str, Any], number: int) -> Dict[str, Any]:
-        """What a message gives as the answer to our request; RpcError when the hub refused it."""
-        error, result = message.get("error"), message.get("result")
-        if message.get("id") != number or "method" in message or not isinstance(result or error or {}, dict):
-            raise ConnectionError("%s sent something else than an answer" % self.place)
-        if isinstance(error, dict):
-            code, message_text = error.get("code"), clean(error.get("message"), 300)
-            raise RpcError(code if isinstance(code, int) else INTERNAL_ERROR, message_text or "refused")
-        return result or {}
-
-    def ask(self, method: str, wait: float = ANSWER_SECONDS, **params: Any) -> Dict[str, Any]:
-        """Send a request and read its answer: for the beginning, while the hub asks nothing itself."""
-        number = self.request(method, **params)
-        return self.result(self.receive(wait), number)
-
     def close(self) -> None:
         try:
             self._raw.shutdown(socket.SHUT_RDWR)  # wakes a thread that waits in recv()
@@ -1256,6 +1298,41 @@ class Connection:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+class Pipes(Wire):
+    """The two pipes of an ssh session. ssh has proved both sides, so there is no TLS and no secret here."""
+
+    def __init__(self, reading: int, writing: int):
+        super().__init__("the hub")
+        self._writing = writing
+        self._writes = threading.Lock()
+        # A thread that reads, as Windows cannot wait for a pipe and give up after a while.
+        self._come: "queue.Queue[bytes]" = queue.Queue(64)
+        threading.Thread(target=self._read, args=(reading,), daemon=True).start()
+
+    def _read(self, reading: int) -> None:
+        data = b"-"
+        while data:
+            try:
+                data = os.read(reading, 65536)
+            except OSError:
+                data = b""
+            self._come.put(data)
+
+    def _more(self, wait: float) -> bytes:
+        try:
+            return self._come.get(timeout=wait)
+        except queue.Empty:
+            raise socket.timeout() from None
+
+    def _flush(self, data: bytes = b"") -> None:
+        with self._writes:
+            while data:
+                data = data[os.write(self._writing, data) :]
+
+    def close(self) -> None:
+        pass  # the pipes go with the program
 
 
 class Ear:
@@ -1522,6 +1599,89 @@ def bluetooth_connect(address: str, channel: int, timeout: float) -> socket.sock
         raw.close()
         raise
     return raw
+
+
+# ==========================================================================================================
+# Answering a hub
+# ==========================================================================================================
+def serve_hub(link: Wire, machine: Machine) -> str:
+    """Answer the requests of a hub until it says goodbye: "revoked" or "replaced". ConnectionError when the
+    connection breaks before."""
+    gone, slots = threading.Event(), threading.BoundedSemaphore(MAX_REQUESTS)
+
+    def answer(number: Any, method: str, params: Any) -> None:
+        reply: Dict[str, Any] = {"jsonrpc": "2.0", "id": number}
+        try:
+            if not isinstance(params, dict):
+                raise RpcError(INVALID_REQUEST, "params is an object")
+            reply["result"] = machine.answer(method, params, gone)
+        except RpcError as exc:
+            reply["error"] = {"code": exc.code, "message": exc.message}
+        except Exception as exc:  # one bad request must not end the others
+            reply["error"] = {"code": INTERNAL_ERROR, "message": "%s: %s" % (type(exc).__name__, exc)}
+        try:
+            link.send(reply)
+        except (OSError, ValueError):
+            pass  # the connection went first: the hub asks again when this machine is back
+
+    def answer_and_free(number: Any, method: str, params: Any) -> None:
+        try:
+            answer(number, method, params)
+        finally:
+            slots.release()
+
+    try:
+        while True:
+            message = link.receive(IDLE)
+            method, number, params = message.get("method"), message.get("id"), message.get("params", {})
+            if method in ("revoked", "replaced"):
+                return str(method)
+            if not isinstance(method, str) or number is None:
+                continue
+            if method == "ping":  # at once, however many requests are waiting
+                answer(number, method, params)
+            elif slots.acquire(blocking=False):
+                threading.Thread(target=answer_and_free, args=(number, method, params), daemon=True).start()
+            else:
+                busy = {"code": BUSY, "message": "%d requests are waiting already" % MAX_REQUESTS}
+                link.send({"jsonrpc": "2.0", "id": number, "error": busy})
+    finally:
+        gone.set()
+
+
+def serve_pipes(mark: str) -> int:
+    """`_pipes MARK`: what a hub starts here over ssh, after it has sent this file. There is nobody to pair with:
+    whoever can log in may run commands anyway."""
+    # Our own copies of the pipes. What else may print or read in this process gets nothing of the protocol.
+    reading, writing = os.dup(0), os.dup(1)
+    nothing = os.open(os.devnull, os.O_RDWR)
+    os.dup2(nothing, 0)
+    os.dup2(nothing, 1)
+    if sys.platform == "win32":
+        for handle in (reading, writing):
+            msvcrt.setmode(handle, os.O_BINARY)
+    folder = make_private(state_folder() / "device")
+    _remove_old_programs(folder / "programs")
+    machine = Machine(folder, Limits.load(folder / "limits.json"), say=lambda text: None)
+    link = Pipes(reading, writing)
+    try:
+        # A shell may have written something of its own before this program began: the hub skips all before the mark.
+        link._flush(("\n%s\n" % mark).encode("ascii"))
+        link.ask("hello", **machine.introduction())
+        serve_hub(link, machine)
+    except (OSError, RpcError):
+        pass  # the hub has gone. The jobs go on
+    return 0
+
+
+def _remove_old_programs(folder: Path) -> None:
+    """A hub leaves a copy of each version of this file here, for the jobs that it supervises."""
+    try:
+        for path in folder.iterdir():
+            if path != Path(os.path.abspath(__file__)) and time.time() - _modified(path) > KEEP_PROGRAMS:
+                shutil.rmtree(str(path)) if path.is_dir() else path.unlink()
+    except OSError:
+        pass
 
 
 # ==========================================================================================================
@@ -2053,57 +2213,13 @@ class Device:
 
     def _session(self, link: Connection, pairing: Pairing) -> Optional[int]:
         """Answer the hub until the connection breaks (an exception) or the hub says goodbye (an exit code)."""
-        gone, slots = threading.Event(), threading.BoundedSemaphore(MAX_REQUESTS)
-
-        def answer(number: Any, method: str, params: Any) -> None:
-            reply: Dict[str, Any] = {"jsonrpc": "2.0", "id": number}
-            try:
-                if not isinstance(params, dict):
-                    raise RpcError(INVALID_REQUEST, "params is an object")
-                reply["result"] = self.machine.answer(method, params, gone)
-            except RpcError as exc:
-                reply["error"] = {"code": exc.code, "message": exc.message}
-            except Exception as exc:  # one bad request must not end the others
-                reply["error"] = {"code": INTERNAL_ERROR, "message": "%s: %s" % (type(exc).__name__, exc)}
-            try:
-                link.send(reply)
-            except (OSError, ValueError):
-                pass  # the connection went first: the hub asks again when this machine is back
-
-        def answer_and_free(number: Any, method: str, params: Any) -> None:
-            try:
-                answer(number, method, params)
-            finally:
-                slots.release()
-
-        try:
-            while True:
-                message = link.receive(IDLE)
-                method, number, params = message.get("method"), message.get("id"), message.get("params", {})
-                if method == "revoked":
-                    return self._ended(pairing, "this machine was removed there")
-                if method == "replaced":
-                    self.person.say(
-                        "Another program connected to %s as this machine: its pairing was copied to "
-                        "another computer. This program ends." % pairing.name
-                    )
-                    return 1
-                if not isinstance(method, str) or number is None:
-                    continue
-                if method == "ping":  # at once, however many requests are waiting
-                    answer(number, method, params)
-                elif slots.acquire(blocking=False):
-                    threading.Thread(target=answer_and_free, args=(number, method, params), daemon=True).start()
-                else:
-                    link.send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": number,
-                            "error": {"code": BUSY, "message": "%d requests are waiting already" % MAX_REQUESTS},
-                        }
-                    )
-        finally:
-            gone.set()
+        if serve_hub(link, self.machine) == "revoked":
+            return self._ended(pairing, "this machine was removed there")
+        self.person.say(
+            "Another program connected to %s as this machine: its pairing was copied to "
+            "another computer. This program ends." % pairing.name
+        )
+        return 1
 
 
 # ==========================================================================================================
@@ -2196,6 +2312,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if arguments[:1] == ["_job"] and len(arguments) == 2:
         return supervise(Path(arguments[1]))
+    if arguments[:1] == ["_pipes"] and len(arguments) == 2:
+        return serve_pipes(arguments[1])
     args = _parser().parse_args(arguments)
     device = Device(hub=args.hub or "", name=args.name, bluetooth=args.bluetooth or "")
     if args.no_run is not None or args.max_timeout is not None:

@@ -1,0 +1,131 @@
+"""The program at the end of an ssh session: the same protocol over its standard input and output."""
+
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import machine_pilot_device as device
+import pytest
+from helpers import eventually, python
+
+
+class Session:
+    """The hub's end of an ssh session."""
+
+    def __init__(self, home, *arguments):
+        env = dict(os.environ, **{device.HOME_VARIABLE: str(home)})
+        argv = [sys.executable, "-I", device.__file__, "_pipes", "the-mark", *arguments]
+        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        while self.process.stdout.readline().strip() != b"the-mark":
+            assert self.process.poll() is None
+        self.hello = self.read()
+
+    def read(self):
+        return json.loads(self.process.stdout.readline())
+
+    def write(self, **message):
+        self.process.stdin.write(json.dumps(dict(message, jsonrpc="2.0")).encode() + b"\n")
+        self.process.stdin.flush()
+
+    def ask(self, number, method, **params):
+        self.write(id=number, method=method, params=params)
+        answer = self.read()
+        assert answer["id"] == number, answer
+        return answer
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.wait(20)
+        self.process.stdout.close()
+
+
+@pytest.fixture
+def session(tmp_path):
+    made = Session(tmp_path / "server")
+    made.write(id=made.hello["id"], result={"protocol": 1})
+    yield made
+    made.close()
+    device.JobStore(tmp_path / "server" / "device" / "jobs").stop_all()
+
+
+def test_it_speaks_the_protocol_without_a_secret(session):
+    hello = session.hello
+    assert hello["method"] == "hello" and hello["params"]["protocols"] == [1] and "run" in hello["params"]["allows"]
+    assert hello["params"]["machine"]["hostname"] and not {"id", "secret"} & set(hello["params"])
+    assert session.ask(1, "ping")["result"] == {}
+    session.ask(2, "job/start", id="job-00000001", command=python("print('hi')"))
+    ended = session.ask(3, "job/read", id="job-00000001", wait=30, until="end")["result"]
+    assert ended["exit_code"] == 0 and base64.b64decode(ended["data"]).strip() == b"hi"
+
+
+def test_a_job_goes_on_when_the_session_ends(session, tmp_path):
+    session.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(2); print('done')"))
+    session.close()
+    assert session.process.returncode == 0
+    again = Session(tmp_path / "server")
+    again.write(id=again.hello["id"], result={"protocol": 1})
+    ended = again.ask(1, "job/read", id="job-00000001", wait=30, until="end")["result"]
+    assert ended["exit_code"] == 0 and base64.b64decode(ended["data"]).strip() == b"done"
+    again.close()
+
+
+def test_the_owners_limits_hold_over_ssh_too(tmp_path):
+    folder = device.make_private(tmp_path / "server" / "device")
+    device.Limits(no_run=True).save(folder / "limits.json")
+    session = Session(tmp_path / "server")
+    session.write(id=session.hello["id"], result={"protocol": 1})
+    assert session.hello["params"]["allows"] == []
+    assert session.ask(1, "job/start", id="job-00000001", command="echo hi")["error"]["code"] == device.NOT_ALLOWED
+    session.close()
+
+
+def test_cleaning_leaves_only_what_the_owner_decided(session, tmp_path):
+    folder = tmp_path / "server" / "device"
+    session.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(60)"))
+    device.make_private(folder / "programs")
+    (folder / "programs" / "old.py").write_text("x")
+    assert session.ask(2, "clean")["result"] == {}
+    assert not folder.exists() and not (tmp_path / "server").exists()
+    session.close()
+    device.make_private(folder)
+    device.Limits(max_timeout=5).save(folder / "limits.json")
+    again = Session(tmp_path / "server")
+    again.write(id=again.hello["id"], result={"protocol": 1})
+    assert again.ask(1, "clean")["result"] == {} and [path.name for path in folder.iterdir()] == ["limits.json"]
+    again.close()
+
+
+def test_a_session_whose_other_end_is_gone_does_not_stay(monkeypatch):
+    # The hub's computer went to sleep: sshd may keep the session for hours, and each return would add another.
+    from_hub, to_program = os.pipe()
+    from_program, to_hub = os.pipe()
+    wire = device.Pipes(from_hub, to_hub)
+    began = time.monotonic()
+    with pytest.raises(ConnectionError, match="silent"):
+        wire.receive(0.5)
+    assert time.monotonic() - began < 5
+    os.write(to_program, b'{"id": 1}\n{"id"')
+    assert wire.receive(5) == {"id": 1}
+    threading.Timer(0.2, os.write, (to_program, b": 2}\n")).start()
+    assert wire.receive(5) == {"id": 2}
+    wire.send({"id": 3})
+    assert os.read(from_program, 100) == b'{"id":3}\n'
+    os.close(to_program)
+    with pytest.raises(ConnectionError, match="closed"):
+        wire.receive(5)
+    for handle in (from_program,):
+        os.close(handle)
+
+
+def test_old_copies_of_the_program_are_removed(tmp_path):
+    folder = device.make_private(tmp_path / "server" / "device" / "programs")
+    for name, days in (("old", 40), ("recent", 2)):
+        (folder / (name + ".py")).write_text("x")
+        moment = time.time() - days * 86400
+        os.utime(str(folder / (name + ".py")), (moment, moment))
+    Session(tmp_path / "server").close()
+    assert eventually(lambda: [path.name for path in folder.iterdir()] == ["recent.py"], 5)

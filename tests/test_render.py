@@ -132,16 +132,23 @@ def test_a_name_that_changed_is_still_reachable():
 def test_the_list_of_machines():
     def row(name, **more):
         info = {"system": "Ubuntu 24.04", "shell": "bash", "user": "maria"}
-        usual = {"labels": [], "allows": ["run"], "online": True, "expected": False, "seen": 0.0}
+        usual = {"kind": "device", "labels": [], "allows": ["run"], "seen": 0.0}
+        usual.update(online=True, expected=False, problem="")
         return {"name": name, "info": info, **usual, **more}
 
     text = render.machines([row("web1", labels=["web", "prod"]), row("db1", online=False, seen=0.0)], now=7300.0)
     assert text.splitlines() == [
-        "2 machines, 1 connected",
+        "2 machines, 1 not connected",
         "web1 · Ubuntu 24.04 · bash · maria · labels: web, prod",
         "db1 · Ubuntu 24.04 · bash · maria · not connected, last seen 2 hours ago",
     ]
     assert "connecting" in render.machines([row("db1", online=False, expected=True)], now=0.0)
+    servers = [row("web2", kind="ssh", online=False), row("web3", kind="ssh", online=False, problem="No route to host")]
+    assert render.machines(servers, now=0.0).splitlines() == [
+        "2 machines, 1 not connected",
+        "web2 · Ubuntu 24.04 · bash · maria · by ssh, when it is needed",
+        "web3 · Ubuntu 24.04 · bash · maria · not reachable: No route to host",
+    ]
     assert "runs no commands" in render.machines([row("db1", allows=[])], now=0.0)
     assert "machine_add" in render.machines([], now=0.0)
     assert render.machines([], now=0.0, label="web") == "No machine has the label web."

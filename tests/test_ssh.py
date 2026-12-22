@@ -1,0 +1,325 @@
+"""Servers over ssh. `ssh` is a stand-in here (fake_ssh.py), and all that it starts is real. test_sshd.py has the
+same with a real ssh and sshd."""
+
+import asyncio
+import os
+import socket
+from pathlib import Path
+
+import pytest
+from bench import paired, until
+from helpers import python
+
+from machine_pilot.hub import agent, calls, ssh
+from machine_pilot.hub.pairing import NoRequest
+from machine_pilot.hub.service import Hub
+from machine_pilot.selection import SelectionError
+
+pytestmark = pytest.mark.anyio
+
+SLEEP = python("import time; time.sleep(60)")
+
+
+def text_of(result, name="web1"):
+    part = next(part for part in result["parts"] if part["name"] == name)
+    return "".join(piece["text"] for piece in result["outputs"][part["output"]]["pieces"])
+
+
+# Adding -------------------------------------------------------------------------------------------------
+async def test_a_server_needs_nothing_but_ssh_and_opens_no_port(hub, servers):
+    row = await hub.add_server("maria@web1:2222", labels=["prod"], by="test")
+    assert (row.name, row.kind, row.ssh, row.labels, row.how) == ("web1", "ssh", "maria@web1:2222", ["prod"], "ssh")
+    assert row.info["hostname"] == socket.gethostname() and row.allows == ["run"]
+    before = len(servers.calls)
+    result = await hub.calls.run("echo hello", ["web1"], wait=30)
+    assert text_of(result) == "hello\n" and len(servers.calls) == before  # the same connection
+    assert not hub.network.is_open and not hub.pairing.needed_until()
+
+
+async def test_ssh_is_called_so_that_it_cannot_ask_or_be_tricked(hub, servers):
+    await hub.add_server("maria@web1:2222", by="test")
+    call = servers.calls[0]
+    assert (call["host"], call["user"], call["port"]) == ("web1", "maria", "2222")
+    options = call["options"]
+    assert options["BatchMode"] == "yes" and options["RequestTTY"] == "no" and options["ClearAllForwardings"] == "yes"
+    assert options["ForwardAgent"] == "no" and options["ForwardX11"] == "no" and options["RemoteCommand"] == "none"
+    assert (
+        int(options["ConnectTimeout"]) and int(options["ServerAliveInterval"]) and int(options["ServerAliveCountMax"])
+    )
+    assert not {"StrictHostKeyChecking", "UserKnownHostsFile", "IdentityFile", "IdentityAgent"} & set(options)
+
+
+NO_TARGETS = """-oProxyCommand=calc|maria@-web1|web1;id|web1 id|$(id)|`id`||@web1|web1:|web1:0|web1:70000|web1:22:33x
+|web1/x|maria@|-l@web1|we
+b1|web1&calc|web1>x|'web1'|%h"""
+
+
+@pytest.mark.parametrize("target", [*NO_TARGETS.split("|"), "a" * 300])
+async def test_a_target_is_a_host_and_nothing_else(hub, servers, target):
+    with pytest.raises(ValueError, match="user@host"):
+        await hub.add_server(target, by="test")
+    assert not servers.calls
+
+
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("web1", ("web1", "", 0)),
+        ("maria@web1.example.com:22", ("web1.example.com", "maria", 22)),
+        ("10.0.0.5", ("10.0.0.5", "", 0)),
+        ("maria@corp.example@web1", ("web1", "maria@corp.example", 0)),
+        ("CORP\\maria@web1", ("web1", "CORP\\maria", 0)),
+        ("2001:db8::7", ("2001:db8::7", "", 0)),
+        ("root@[fe80::1%eth0]:2222", ("fe80::1%eth0", "root", 2222)),
+    ],
+)
+def test_the_ways_to_write_a_target(text, parts):
+    target = ssh.Target.read(f" {text} ")
+    assert (target.host, target.user, target.port) == parts and ssh.Target.read(str(target)) == target
+
+
+async def test_the_same_server_is_added_once(hub, servers):
+    await hub.add_server("web1", by="test")
+    with pytest.raises(SelectionError, match="web1"):
+        await hub.add_server("web1", name="other", by="test")
+
+
+async def test_what_a_shell_says_first_does_no_harm(hub, servers):
+    servers.add("noisy", noise='Welcome to noisy!\r\n{"jsonrpc": "2.0", "id": 1}\nlast words without an end')
+    await hub.add_server("noisy", by="test")
+    assert text_of(await hub.calls.run("echo hello", ["noisy"], wait=30), "noisy") == "hello\n"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the shells of a Windows server")
+@pytest.mark.parametrize("shell", ["cmd", "powershell"])
+async def test_a_windows_server(hub, servers, shell):
+    servers.add("win", shell=shell)
+    row = await hub.add_server("win", by="test")
+    assert text_of(await hub.calls.run("echo hello", ["win"], wait=30), "win") == "hello\n" and row.start
+    before = len(servers.calls)
+    hub.machines.links[row.id].close("the test")
+    await hub.calls.run("echo hello", ["win"], wait=30)
+    assert len(servers.calls) == before + 1  # what worked the first time is tried first
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a POSIX server")
+async def test_a_server_without_a_usable_python_is_told_apart(hub, servers, tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "sh").symlink_to("/bin/sh")
+    (tools / "python3").write_text("#!/bin/sh\nexit 1\n")  # one that is too old answers this way
+    (tools / "python3").chmod(0o755)
+    servers.add("bare", env={"PATH": str(tools), "HOME": str(tmp_path)})
+    if any(map(os.path.exists, ssh.PLACES.split())):
+        pytest.skip("this computer has a Python where servers have theirs")
+    with pytest.raises(ssh.Unreachable, match=r"Python 3\.8 or newer.*apt install python3"):
+        await hub.add_server("bare", by="test")
+
+
+CHANGED = "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed."
+
+
+@pytest.mark.parametrize(
+    ("error", "advice"),
+    [
+        ("Host key verification failed.", r"does not know .* by hand.*ssh bad"),
+        (CHANGED, "has changed"),
+        ("maria@bad: Permission denied (publickey).", "Permission denied.*key"),
+        ("ssh: connect to host bad port 22: Connection refused", "Connection refused"),
+    ],
+)
+async def test_an_error_of_ssh_comes_with_what_to_do(hub, servers, error, advice):
+    servers.add("bad", error=error)
+    with pytest.raises(ssh.Unreachable, match=advice):
+        await hub.add_server("bad", by="test")
+    assert not hub.machines.rows and len(servers.calls) == 1
+
+
+# Working ------------------------------------------------------------------------------------------------
+async def test_a_server_and_a_paired_machine_in_one_call(hub, servers, programs):
+    await hub.add_server("web1", by="test")
+    await paired(hub, programs, "laptop")
+    result = await hub.calls.run("echo hello", ["all"], wait=30)
+    assert [part["name"] for part in result["parts"]] == ["web1", "laptop"] and len(result["outputs"]) == 1
+
+
+async def test_a_broken_connection_neither_loses_nor_repeats_a_command(hub, servers, tmp_path):
+    await hub.add_server("web1", by="test")
+    before, count = len(servers.calls), tmp_path / "count"
+    command = python(f"import time; open({str(count)!r}, 'a').write('x'); time.sleep(2); print('done')")
+    asking = asyncio.create_task(hub.calls.run(command, ["web1"], wait=40))
+    await until(count.exists)
+    servers.cut()
+    result = await asking
+    assert text_of(result) == "done\n" and count.read_text() == "x" and len(servers.calls) == before + 1
+
+
+async def test_calls_that_come_together_share_one_connection(hub, servers):
+    row = await hub.add_server("web1", by="test")
+    hub.machines.links[row.id].close("the test")
+    await until(lambda: not hub.machines.links)
+    before = len(servers.calls)
+    results = await asyncio.gather(*(hub.calls.run(f"echo {number}", ["web1"], wait=30) for number in range(4)))
+    assert [text_of(result).strip() for result in results] == ["0", "1", "2", "3"]
+    assert len(servers.calls) == before + 1
+
+
+async def test_a_connection_nobody_needs_is_closed_and_made_again(hub, servers, monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.links.PING_EVERY", 0.1)
+    monkeypatch.setattr("machine_pilot.hub.machines.IDLE", 0.5)
+    await hub.add_server("web1", by="test")
+    await until(lambda: not hub.machines.links)
+    assert text_of(await hub.calls.run("echo again", ["web1"], wait=30)) == "again\n"
+    # A command that is still running needs it, however long it takes.
+    await hub.calls.run(python("import time; time.sleep(3)"), ["web1"], wait=0)
+    before = len(servers.calls)
+    result = await hub.calls.read("j2", wait=30)
+    assert result["parts"][0]["exit_code"] == 0 and len(servers.calls) == before
+    # What it wrote can be read when the connection is long closed.
+    await until(lambda: not hub.machines.links)
+    assert text_of(await hub.calls.read("j1")) == "again\n"
+
+
+async def test_a_server_that_is_down_is_named_with_the_reason_and_nothing_starts(hub, servers, programs, tmp_path):
+    row = await hub.add_server("web1", by="test")
+    await paired(hub, programs, "laptop")
+    servers.add("web1", error="ssh: connect to host web1 port 22: Connection timed out")
+    hub.machines.links[row.id].close("the test")
+    count = tmp_path / "count"
+    with pytest.raises(calls.CallError, match=r"web1.*Connection timed out.*Nothing was started"):
+        await hub.calls.run(python(f"open({str(count)!r}, 'a').write('x')"), ["all"], wait=5)
+    assert not count.exists()
+    listed = next(one for one in hub.machines.public() if one["name"] == "web1")
+    assert not listed["online"] and "timed out" in listed["problem"]
+
+
+async def test_a_server_that_went_away_is_not_hammered(hub, servers, monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.machines.RETRY_FIRST", 0.4)
+    await hub.add_server("web1", by="test")
+    await hub.calls.run(SLEEP, ["web1"], wait=0)
+    await until(lambda: hub.calls.recent()[0]["parts"][0]["state"] == "running")
+    plan = dict(servers.plan["web1"])
+    servers.add("web1", error="ssh: connect to host web1 port 22: No route to host")
+    before = len(servers.calls)
+    servers.cut()
+    await asyncio.sleep(4)
+    assert 2 <= len(servers.calls) - before <= 5  # after 0.4, 0.8, 1.6... seconds
+    servers.plan["web1"] = plan
+    servers.write()
+    assert (await hub.calls.stop("j1"))["parts"][0]["reason"] == "stopped"  # a person asks: it is tried at once
+
+
+async def test_a_hub_that_starts_again_finds_the_servers(hub, servers, folder):
+    await hub.add_server("web1", by="test")
+    await hub.calls.run(python("import time; time.sleep(2); print('done')"), ["web1"], wait=0)
+    await until(lambda: hub.calls.recent()[0]["parts"][0]["state"] == "running")
+    await hub.close()
+    again = Hub(folder)
+    await again.start()
+    try:
+        assert text_of(await again.calls.read("j1", wait=30)) == "done\n"
+    finally:
+        await again.close()
+
+
+# Leaving ------------------------------------------------------------------------------------------------
+async def test_removing_a_server_leaves_it_as_it_is_or_clean(hub, servers, tmp_path):
+    row = await hub.add_server("web1", by="test")
+    await hub.calls.run("echo hello", ["web1"], wait=30)
+    home = tmp_path / "servers" / "web1"
+    assert [path.suffix for path in (home / "device" / "programs").iterdir() if path.is_file()] == [".py"]
+    await hub.remove(row.id, by="test")
+    assert not hub.machines.rows and not hub.machines.links and (home / "device" / "jobs").exists()
+    row = await hub.add_server("web1", by="test")
+    await hub.remove(row.id, by="test", clean=True)
+    assert not home.exists() and not hub.machines.rows
+
+
+async def test_a_server_that_cannot_be_reached_is_not_said_to_be_clean(hub, servers):
+    row = await hub.add_server("web1", by="test")
+    servers.add("web1", error="ssh: connect to host web1 port 22: No route to host")
+    hub.machines.links[row.id].close("the test")
+    with pytest.raises(ssh.Unreachable, match="No route"):
+        await hub.remove(row.id, by="test", clean=True)
+    assert hub.machines.rows
+
+
+# Asked for by a model -----------------------------------------------------------------------------------
+async def test_a_model_can_only_ask_for_a_server(hub, servers):
+    request = hub.ask_for_server("maria@web1", by="an agent", name="front", labels=["prod"])
+    assert request.how == "ssh" and request.public()["address"] == "maria@web1"
+    assert hub.ask_for_server("maria@web1", by="an agent") is request
+    await asyncio.sleep(0.3)
+    assert not servers.calls and not hub.network.is_open  # not even a look before the user's yes
+    row = await hub.pairing.answer(request.id, True, by="test")
+    assert (row.name, row.labels, row.kind) == ("front", ["prod"], "ssh") and not hub.pairing.waiting
+
+
+async def test_a_no_and_a_failure_add_no_server(hub, servers):
+    request = hub.ask_for_server("web1", by="an agent")
+    assert await hub.pairing.answer(request.id, False, by="test") is None and not servers.calls
+    servers.add("bad", error="Host key verification failed.")
+    request = hub.ask_for_server("bad", by="an agent")
+    with pytest.raises(NoRequest, match="by hand"):
+        await hub.pairing.answer(request.id, True, by="test")
+    assert not hub.machines.rows and not hub.pairing.waiting
+
+
+# The agent with the user's keys -------------------------------------------------------------------------
+@pytest.fixture
+def sockets(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Windows has one agent, on a pipe that ssh knows")
+    opened = []
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.setattr(agent, "ask_system", lambda: "")
+
+    def make(name, listening=True):
+        # The path of a socket has to be short.
+        path = f"/tmp/mp-{os.getpid()}-{name}"
+        opened.append((socket.socket(socket.AF_UNIX), path))
+        Path(path).unlink(missing_ok=True)
+        opened[-1][0].bind(path)
+        if listening:
+            opened[-1][0].listen()
+        return path
+
+    yield make
+    for made, path in opened:
+        made.close()
+        Path(path).unlink(missing_ok=True)
+
+
+def test_an_agent_is_looked_for_in_order(sockets, monkeypatch):
+    own, told, system = sockets("own"), sockets("told"), sockets("system")
+    assert agent.find("") == agent.Agent("", "none")
+    monkeypatch.setattr(agent, "ask_system", lambda: system)
+    assert agent.find("") == agent.Agent(system, "system")
+    assert agent.find(told) == agent.Agent(told, "terminal")
+    monkeypatch.setenv("SSH_AUTH_SOCK", own)
+    assert agent.find(told) == agent.Agent(own, "environment")
+
+
+def test_only_a_living_agent_of_this_user_is_used(sockets, monkeypatch, tmp_path):
+    told = sockets("told")
+    plain = tmp_path / "file"
+    plain.write_text("not a socket")
+    for wrong in (str(plain), str(tmp_path / "gone"), sockets("dead", listening=False)):
+        monkeypatch.setenv("SSH_AUTH_SOCK", wrong)
+        assert agent.find(told).path == told, wrong
+    monkeypatch.setattr(agent.os, "getuid", lambda: 12345)
+    assert agent.find(told) == agent.Agent("", "none")
+
+
+async def test_ssh_gets_the_agent_the_terminal_told_of(hub, servers, sockets, folder):
+    told = sockets("told")
+    hub.ssh.hear_of_agent(told)
+    await hub.add_server("web1", by="test")
+    assert servers.calls[-1]["agent"] == told
+    again = Hub(folder)  # the path outlives the hub: it is all that is kept
+    assert again.ssh.agent_told == told and (folder / "ssh-agent").read_text().strip() == told
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows")
+def test_windows_uses_the_ssh_that_knows_its_agent():
+    assert ssh.program("")[0].lower().endswith(r"system32\openssh\ssh.exe") and agent.find("x").where == "windows"

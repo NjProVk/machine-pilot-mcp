@@ -1,9 +1,12 @@
 import json
+import sys
+from pathlib import Path
 
 import machine_pilot_device as device
 import pytest
-from bench import Program, free_port
+from bench import Program, Servers, free_port
 
+from machine_pilot.hub import ssh
 from machine_pilot.hub.control import Control
 from machine_pilot.hub.service import Hub
 
@@ -59,3 +62,16 @@ def programs(tmp_path):
     yield make
     for program in made:
         program.close()
+
+
+@pytest.fixture
+def servers(tmp_path, monkeypatch):
+    (tmp_path / "servers").mkdir()
+    made = Servers(tmp_path / "servers")
+    monkeypatch.setenv("FAKE_SSH", str(made.file))
+    monkeypatch.setattr(ssh, "program", lambda _: [sys.executable, str(Path(__file__).with_name("fake_ssh.py"))])
+    monkeypatch.setattr("machine_pilot.hub.machines.SETTLING", 0.0)
+    made.add("web1")
+    yield made
+    for host in made.plan:
+        made.jobs(host).stop_all()

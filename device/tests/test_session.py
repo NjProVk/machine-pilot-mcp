@@ -134,6 +134,18 @@ def test_the_owner_can_let_others_only_read(hub, tmp_path):
     program.stop()
 
 
+def test_a_paired_machine_keeps_its_own_journal(hub, program):
+    # It is the record of its owner. The other computer cannot take it away.
+    Running(program.serve)
+    caller, _ = welcome(hub)
+    caller.ask(1, "job/start", id="job-aaaa-1", command=python("print('hi')"))
+    caller.ask(2, "job/read", id="job-aaaa-1", wait=20, until="end")
+    assert caller.ask(3, "clean", hub="aaaa")["result"] == {"others": False}
+    assert caller.ask(4, "job/list")["result"]["jobs"] == []
+    journal = (device.state_folder() / "device" / "journal.log").read_text(encoding="utf-8")
+    assert "job-aaaa-1" in journal and '"clean"' in journal and "clean" in program.person.text
+
+
 @pytest.mark.parametrize(
     ("method", "params", "code"),
     [

@@ -1,6 +1,7 @@
 """Files and folders that go from one machine to others, and to and from a folder of this computer."""
 
 import asyncio
+import itertools
 import os
 import threading
 import time
@@ -150,6 +151,16 @@ async def test_pieces_are_as_large_as_the_line_takes_in_a_moment(hub, web, monke
     assert (web["web2"] / "big").read_bytes() == (web["web1"] / "big").read_bytes()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="modes of POSIX")
+async def test_a_private_folder_stays_private(hub, web):
+    grow(web["web1"], home__keys__inner__key=b"x", home__open__page=b"x")
+    (web["web1"] / "home" / "keys").chmod(0o700)
+    (web["web1"] / "home").chmod(0o750)
+    assert (await copy(hub, "home", "home"))["parts"][0]["exit_code"] == 0
+    modes = {name: (web["web2"] / name).stat().st_mode & 0o777 for name in ("home", "home/keys", "home/open")}
+    assert modes == {"home": 0o750, "home/keys": 0o700, "home/open": 0o755}
+
+
 # What stands in the way ---------------------------------------------------------------------------------
 async def test_nothing_is_replaced_without_being_asked(hub, web):
     grow(web["web1"], site__a=b"new", site__sub__b=b"new", site__c=b"new")
@@ -282,6 +293,114 @@ async def test_names_that_differ_only_in_case(hub, web, monkeypatch):
     hub.machines.rows[1].info["os"] = "macOS"
     result = await copy(hub, "site", "www")
     assert "are one name on web2" in why(result) and result["parts"][0]["words"] == "readme" and not tree(web["web2"])
+
+
+async def test_a_file_that_never_ends_is_given_up(hub, web, monkeypatch):
+    monkeypatch.setattr(copies, "BEYOND", 50_000)
+    monkeypatch.setattr(copies, "PIECE", 1000)
+    entry = {"name": "x", "kind": "file", "size": 5, "modified": 0}
+    listing = {"kind": "folder", "path": "site", "size": 1, "offset": 0, "modified": 0, "entries": [entry]}
+    answer, sent = AtHome.answer, []
+
+    def endless(self, method, params):
+        if self.folder != web["web1"]:
+            sent.append(params.get("data", ""))
+            return answer(self, method, params)
+        if params["path"] == "site":
+            return listing
+        return {"kind": "file", "size": 5, "data": "QUFB" * 334, "mode": 10**30}
+
+    monkeypatch.setattr(AtHome, "answer", endless)
+    part = (await copy(hub, "site", "www"))["parts"][0]
+    assert part["exit_code"] == 1 and "far beyond" in part["words"] and len(sent) < 100
+    assert tree(web["web2"]) == {"www": None}
+
+
+async def test_a_name_that_is_too_long_is_none(hub, web, monkeypatch):
+    entry = {"name": "x" * 100_000, "kind": "file", "size": 5, "modified": 0}
+    listing = {"kind": "folder", "path": "site", "size": 1, "offset": 0, "modified": 0, "entries": [entry]}
+    answer = AtHome.answer
+    monkeypatch.setattr(
+        AtHome, "answer", lambda self, *all: listing if self.folder == web["web1"] else answer(self, *all)
+    )
+    assert "no file can have" in why(await copy(hub, "site", "www"))
+
+
+# A file that is not the same any more ---------------------------------------------------------------------
+def replacing(monkeypatch, web, times, how):
+    """Before the third piece of the file is read, something happens to it, so many times."""
+    asked, answer = [], AtHome.answer
+
+    def changing(self, method, params):
+        if method == "file/read" and params["path"] == "big" and params.get("offset"):
+            asked.append(params["offset"])
+            if asked.count(2000) <= times and params["offset"] == 2000:
+                how(web["web1"] / "big")
+        return answer(self, method, params)
+
+    monkeypatch.setattr(copies, "PIECE", 1000)
+    monkeypatch.setattr(AtHome, "answer", changing)
+
+
+def replace(path):
+    path.with_name("new").write_bytes(b"new" * 3000)
+    os.replace(path.with_name("new"), path)
+
+
+async def test_a_file_that_is_replaced_meanwhile_is_copied_anew(hub, web, monkeypatch):
+    grow(web["web1"], big=b"old" * 3000)
+    replacing(monkeypatch, web, 1, replace)
+    part = (await copy(hub, "big", "big"))["parts"][0]
+    assert (part["exit_code"], part["files"], part["size"]) == (0, 1, 9000)
+    assert tree(web["web2"]) == {"big": b"new" * 3000}
+
+
+async def test_a_file_that_does_not_hold_still_is_told(hub, web, monkeypatch):
+    grow(web["web1"], big=b"old" * 3000)
+    replacing(monkeypatch, web, 9, replace)
+    part = (await copy(hub, "big", "big"))["parts"][0]
+    assert (part["exit_code"], part["files"], part["size"]) == (1, 0, 0) and "changed" in part["words"]
+    assert tree(web["web2"]) == {}
+
+
+@pytest.mark.parametrize("how", ["cut", "rewritten"])
+async def test_a_file_whose_content_changes_in_its_place(hub, web, monkeypatch, how):
+    grow(web["web1"], big=b"old" * 3000)
+    content = b"" if how == "cut" else b"new" * 3000
+
+    def change(path):
+        time.sleep(0.05)
+        path.write_bytes(content)
+
+    replacing(monkeypatch, web, 1, change)
+    assert (await copy(hub, "big", "big"))["parts"][0]["exit_code"] == 0
+    assert tree(web["web2"]) == {"big": content}
+
+
+async def test_a_log_that_grows_is_copied_as_far_as_it_went(hub, web, monkeypatch):
+    grow(web["web1"], big=b"line\n" * 1000)
+
+    def more(path):
+        with path.open("ab") as stream:
+            stream.write(b"more\n" * 100)
+
+    replacing(monkeypatch, web, 1, more)
+    assert (await copy(hub, "big", "big"))["parts"][0]["exit_code"] == 0
+    assert tree(web["web2"])["big"].startswith(b"line\n" * 1000)
+
+
+async def test_a_disk_that_numbers_its_files_anew_each_time(hub, web, monkeypatch):
+    # As some of those do that are not a disk but a program: the shared one of a phone, sshfs.
+    grow(web["web1"], big=b"old" * 3000)
+    answer, numbers = AtHome.answer, itertools.count()
+
+    def numbering(self, method, params):
+        result = answer(self, method, params)
+        return dict(result, identity=str(next(numbers))) if method == "file/read" else result
+
+    monkeypatch.setattr(copies, "PIECE", 1000)
+    monkeypatch.setattr(AtHome, "answer", numbering)
+    assert (await copy(hub, "big", "big"))["parts"][0]["exit_code"] == 0
 
 
 # This computer ------------------------------------------------------------------------------------------

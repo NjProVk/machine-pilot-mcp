@@ -7,6 +7,7 @@ import re
 import socket
 from pathlib import Path
 
+import machine_pilot_device as device
 import pytest
 from bench import paired, until
 from helpers import python
@@ -174,6 +175,7 @@ async def test_a_connection_nobody_needs_is_closed_and_made_again(hub, servers, 
     assert text_of(await hub.calls.run("echo again", ["web1"], wait=30)) == "again\n"
     # A command that is still running needs it, however long it takes.
     await hub.calls.run(python("import time; time.sleep(3)"), ["web1"], wait=0)
+    await until(lambda: hub.calls.recent()[0]["parts"][0]["state"] == "running")
     before = len(servers.calls)
     result = await hub.calls.read("j2", wait=30)
     assert result["parts"][0]["exit_code"] == 0 and len(servers.calls) == before
@@ -343,6 +345,39 @@ async def test_ssh_gets_the_agent_the_terminal_told_of(hub, servers, sockets, fo
 @pytest.mark.skipif(os.name != "nt", reason="Windows")
 def test_windows_uses_the_ssh_that_knows_its_agent():
     assert ssh.program("")[0].lower().endswith(r"system32\openssh\ssh.exe") and agent.find("x").where == "windows"
+
+
+async def test_two_computers_clean_only_their_own(hub, servers, tmp_path):
+    # Both hubs log in to the same account.
+    other = Hub(device.make_private(tmp_path / "other" / "hub"))
+    await other.start()
+    try:
+        for one in (hub, other):
+            await one.add_server("web1", by="test")
+        await other.calls.run(python("import time; time.sleep(60)"), ["web1"], wait=0)
+        await until(lambda: other.calls.recent()[0]["parts"][0]["state"] == "running")
+        await hub.calls.run("echo hi", ["web1"], wait=30)
+        await hub.remove(hub.machines.rows[0].id, clean=True)
+        assert [job["state"] for job in servers.jobs("web1").list()] == ["running"]
+        assert text_of(await other.calls.run("echo still", ["web1"], wait=30)) == "still\n"
+    finally:
+        await other.close()
+
+
+async def test_a_connection_that_breaks_while_it_is_cleaned(hub, servers, monkeypatch):
+    row = await hub.add_server("web1", by="test")
+    await hub.calls.run("echo hi", ["web1"], wait=30)
+    link, ask = hub.machines.links[row.id], hub.machines.links[row.id].ask
+
+    async def breaking(method, *all, **more):
+        if method == "clean":
+            servers.cut()
+            await asyncio.sleep(0.3)
+        return await ask(method, *all, **more)
+
+    monkeypatch.setattr(link, "ask", breaking)
+    await hub.remove(row.id, clean=True)
+    assert not hub.machines.rows and not (servers.folder / "web1" / "device" / "jobs").exists()
 
 
 # What a server says ---------------------------------------------------------------------------------------

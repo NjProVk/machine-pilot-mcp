@@ -83,20 +83,44 @@ def test_the_owners_limits_hold_over_ssh_too(tmp_path):
     session.close()
 
 
+def test_cleaning_is_for_one_hub(session, tmp_path):
+    # A desktop and a laptop of one person use the same account of a server.
+    folder = tmp_path / "server" / "device"
+    sleep = python("import time; time.sleep(60)")
+    for number, name in enumerate(("job-aaaa-1", "job-bbbb-1")):
+        session.ask(number, "job/start", id=name, command=sleep)
+    session.ask(2, "file/write", id="write-aaaa-1", path=str(tmp_path / "file"), offset=0, data="")
+    assert session.ask(3, "clean", hub="aaaa")["result"] == {"others": True}
+    left = session.ask(4, "job/list")["result"]["jobs"]
+    assert [(job["id"], job["state"]) for job in left] == [("job-bbbb-1", "running")]
+    assert (folder / "journal.log").exists() and [path.name for path in tmp_path.iterdir()] == ["server"]
+    assert session.ask(5, "clean", hub="bbbb")["result"] == {"others": False}
+    assert not folder.exists()
+    assert session.ask(6, "job/start", id="job-aaaa-2", command="echo hi")["result"]["state"]  # and it goes on
+    ended = session.ask(7, "job/read", id="job-aaaa-2", wait=30, until="end")["result"]
+    assert ended["reason"] == "exit" and ended["exit_code"] == 0
+
+
+@pytest.mark.parametrize("hub", [None, "", "a", "../x", "AAAA", 7])
+def test_cleaning_needs_to_know_whose(session, hub):
+    assert session.ask(1, "clean", hub=hub)["error"]["code"] == device.INVALID_PARAMS
+
+
 def test_cleaning_leaves_only_what_the_owner_decided(session, tmp_path):
     folder = tmp_path / "server" / "device"
-    session.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(60)"))
+    session.ask(1, "job/start", id="job-aaaa-1", command=python("import time; time.sleep(60)"))
     device.make_private(folder / "programs")
     (folder / "programs" / "old.py").write_text("x")
     device.make_private(folder / "pieces")
-    assert session.ask(2, "clean")["result"] == {}
+    assert session.ask(2, "clean", hub="aaaa")["result"] == {"others": False}
     assert not folder.exists() and not (tmp_path / "server").exists()
     session.close()
     device.make_private(folder)
     device.Limits(max_timeout=5).save(folder / "limits.json")
     again = Session(tmp_path / "server")
     again.write(id=again.hello["id"], result={"protocol": 1})
-    assert again.ask(1, "clean")["result"] == {} and [path.name for path in folder.iterdir()] == ["limits.json"]
+    assert again.ask(1, "clean", hub="aaaa")["result"] == {"others": False}
+    assert [path.name for path in folder.iterdir()] == ["limits.json"]
     again.close()
 
 

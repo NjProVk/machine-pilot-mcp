@@ -54,8 +54,9 @@ def tell(away: Sequence[Away]) -> tuple[str, str]:
 
 
 class Machines:
-    def __init__(self, path: Path, journal: Journal, ssh: Ssh, changed: Callable[[str], None]):
+    def __init__(self, path: Path, journal: Journal, ssh: Ssh, changed: Callable[[str], None], mark: str = "test"):
         self.path, self.journal, self.ssh, self.changed = path, journal, ssh, changed
+        self.mark = mark  # in the ids of all that this hub begins on a machine, where another hub may work too
         self.rows = load_machines(path)
         self.links: dict[str, Link] = {}
         self.began = time.monotonic()
@@ -166,7 +167,7 @@ class Machines:
         row = self._row(machine_id)
         if clean:
             try:
-                await self.ask(row, "clean")
+                await self.ask(row, "clean", hub=self.mark)
             except RpcError as exc:
                 raise NotConnected("it refused to be cleaned", exc.message) from None
         self.rows.remove(row)

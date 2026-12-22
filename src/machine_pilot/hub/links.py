@@ -62,7 +62,7 @@ class Stream:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, address: str, via: str = "network"):
         self._reader, self._writer = reader, writer
         self._buffer = bytearray()
-        self._large = asyncio.Lock()
+        self._large, self._closed = asyncio.Lock(), False
         self.address, self.via = address, via
         self.received = self.written = 0  # bytes
 
@@ -95,7 +95,7 @@ class Stream:
     @property
     def unsent(self) -> int:
         """Bytes that wait here because the other side, or the line to it, does not take them."""
-        return self._writer.transport.get_write_buffer_size()
+        return 0 if self._closed else self._writer.transport.get_write_buffer_size()
 
     async def send(self, message: dict[str, Any]) -> None:
         """Returns when the message is on its way. It waits before writing, too: whoever does not read must not fill
@@ -130,9 +130,12 @@ class Stream:
 
     def close(self) -> None:
         """What was written still leaves, but nobody waits for long for a side that does not take it."""
+        if self._closed:
+            return
         try:
+            waiting, self._closed = self.unsent, True
             self._writer.close()
-            if self.unsent:
+            if waiting:
                 asyncio.get_running_loop().call_later(FLUSH, self._writer.transport.abort)
         except (OSError, RuntimeError):
             pass
@@ -165,8 +168,6 @@ class Link:
         number = next(self._numbers)
         answer: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._answers[number] = answer
-        if method != "ping":
-            self._used = time.monotonic()
         try:
             await self.stream.send({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
             message = await self._answered(answer, method, patience)
@@ -177,6 +178,8 @@ class Link:
             raise LinkLost(self.why) from None
         finally:
             self._answers.pop(number, None)
+            if method != "ping":
+                self._used = time.monotonic()
         error, result = message.get("error"), message.get("result")
         if isinstance(error, dict):
             code, data = error.get("code"), error.get("data")

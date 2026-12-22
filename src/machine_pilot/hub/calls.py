@@ -252,8 +252,10 @@ class Calls:
         """A new call on machines, given by id and name."""
         self._prune()
         number = max(self._calls, default=0) + 1
-        # The part after the number tells this hub's jobs from those of another hub on the same machine.
-        parts = [Part(machine, name, f"job-{number}-{secrets.token_hex(4)}") for machine, name in machines]
+        parts = [
+            Part(machine, name, f"job-{self.machines.mark}-{number}-{secrets.token_hex(4)}")
+            for machine, name in machines
+        ]
         call = self._calls[number] = Call(number, token, command, at=time.time(), parts=parts, **more)
         self._save(call)
         return call
@@ -525,7 +527,7 @@ class Calls:
                 part.state = "running"
             self._save(call)
             try:
-                await Transfer(plan, origin, targets, overwrite).run()
+                await Transfer(plan, origin, targets, overwrite, self.machines.mark).run()
             except NotConnected as exc:
                 lost, said = f"{origin.name}, where it comes from: {exc}", exc.words
             for part, target in zip(call.parts, targets, strict=True):

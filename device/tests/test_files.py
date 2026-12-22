@@ -120,6 +120,33 @@ def test_a_file_whose_size_is_not_told(files):
     assert files.read("/proc/self/status", 0, 100, line=2)["line"] == 2
 
 
+def test_another_file_at_the_same_path_is_told(files, tmp_path):
+    path = tmp_path / "log"
+    path.write_bytes(b"one")
+    first = files.read(str(path), 0, 10)["identity"]
+    path.write_bytes(b"one and more")
+    assert files.read(str(path), 0, 10)["identity"] == first
+    (tmp_path / "new").write_bytes(b"two")
+    os.replace(str(tmp_path / "new"), str(path))
+    assert files.read(str(path), 0, 10)["identity"] != first
+
+
+@pytest.mark.skipif(os.name != "nt", reason="paths of Windows")
+@pytest.mark.parametrize(
+    "path", [r"\\127.0.0.1\none\x", "//127.0.0.1/none/x", r"\\?\UNC\127.0.0.1\none\x", r"\??\C:\x", r"\\.\pipe\x"]
+)
+def test_a_path_does_not_lead_to_another_computer(files, path):
+    # Windows would go there at once, and introduce the user to whoever answers.
+    for ask in (
+        lambda: files.read(path),
+        lambda: files.make_folder(path),
+        lambda: files.write(path, "write-0001", 0, b"", True, sha256=sha(b"")),
+    ):
+        with pytest.raises(device.RpcError, match="a command can") as refused:
+            ask()
+        assert refused.value.code == device.INVALID_PARAMS
+
+
 def test_a_path_begins_at_home(files, tmp_path):
     (tmp_path / "notes").write_bytes(b"x")
     for path in ("notes", "~/notes", str(tmp_path / "notes")):
@@ -316,14 +343,39 @@ def test_a_file_that_another_program_holds(files, tmp_path):
 
 
 def test_forgotten_pieces_are_cleared_away(files, tmp_path):
-    files.write(str(tmp_path / "one"), "write-0001", 0, b"abc", False)
-    left = next(tmp_path.iterdir())
+    folders = [tmp_path / name for name in ("one", "two", "kept")]
+    for folder in folders[:2]:
+        files.write(str(folder / "file"), "write-" + folder.name + "-1", 0, b"abc", False)
+    left, fresh = (next(folder.iterdir()) for folder in folders[:2])
     old = time.time() - 2 * 86400
     os.utime(str(left), (old, old))
-    files.write(str(tmp_path / "two"), "write-0002", 0, b"abc", False)
-    assert not left.exists() and len(list(tmp_path.iterdir())) == 1
-    files.drop(str(tmp_path / "two"), "write-0002")  # the hub gave up
-    assert list(tmp_path.iterdir()) == []
+    device.Files(tmp_path / "kept")  # when the program starts, and wherever the file was to go
+    assert not left.exists() and fresh.exists() and len(list(folders[2].iterdir())) == 1
+    os.utime(str(fresh), (old, old))
+    files.write(str(folders[0] / "file"), "write-three-1", 0, b"abc", False)  # a program may run for months
+    assert not fresh.exists() and len(list(folders[2].iterdir())) == 1
+    files.drop(str(folders[0] / "file"), "write-three-1")  # the hub gave up
+    assert not list(folders[0].iterdir()) and not list(folders[2].iterdir())
+
+
+def test_a_damaged_note_removes_nothing_but_itself(files, tmp_path):
+    (tmp_path / "mine").write_bytes(b"x")
+    kept, old = tmp_path / "kept", time.time() - 2 * 86400
+    kept.mkdir()
+    for name, content in (("write-0001.at", str(tmp_path / "mine").encode()), ("write-0002.at", b"\xff\xfe\x00")):
+        (kept / name).write_bytes(content)
+        os.utime(str(kept / name), (old, old))
+    os.utime(str(tmp_path / "mine"), (old, old))
+    device.Files(kept)
+    files.remove("0001")
+    assert (tmp_path / "mine").exists() and not list(kept.iterdir())
+
+
+def test_a_file_that_comes_at_once_leaves_no_note(files, tmp_path):
+    write(files, tmp_path / "file", b"x")
+    assert [path.name for path in tmp_path.iterdir()] == ["file"]
+    write(files, tmp_path / "long", LINES, identifier="write-0002")
+    assert not list((tmp_path / "kept").iterdir())
 
 
 @pytest.mark.parametrize("identifier", ["", "../../x", "a" * 65, "UPPER-0001", None])
@@ -331,6 +383,19 @@ def test_the_name_of_a_write_is_only_ever_a_name(files, tmp_path, identifier):
     with pytest.raises(device.RpcError) as refused:
         files.write(str(tmp_path / "file"), identifier, 0, b"x", True, sha256=sha(b"x"))
     assert refused.value.code == device.INVALID_PARAMS and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="modes of POSIX")
+def test_a_folder_that_others_may_not_enter_stays_one(files, tmp_path):
+    (tmp_path / "private").mkdir(mode=0o700)
+    assert files.read(str(tmp_path / "private"))["mode"] == 0o700
+    assert next(one for one in files.read(str(tmp_path))["entries"] if one["name"] == "private")["mode"] == 0o700
+    files.make_folder(str(tmp_path / "copy"), 0o700)
+    files.make_folder(str(tmp_path / "strict"), 0o500)
+    assert stat.S_IMODE((tmp_path / "copy").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / "strict").stat().st_mode) == 0o700  # something is still to go into it
+    files.make_folder(str(tmp_path / "copy"), 0o755)
+    assert stat.S_IMODE((tmp_path / "copy").stat().st_mode) == 0o700  # it was there already
 
 
 def test_folders_are_made(files, tmp_path):
@@ -341,3 +406,6 @@ def test_folders_are_made(files, tmp_path):
     with pytest.raises(device.RpcError) as refused:
         files.make_folder(str(tmp_path / "file"))
     assert refused.value.code == device.EXISTS
+    with pytest.raises(device.RpcError) as refused:
+        files.make_folder(str(tmp_path / "file" / "inner" / "more"))
+    assert refused.value.code == device.EXISTS and "inner" not in str(refused.value)

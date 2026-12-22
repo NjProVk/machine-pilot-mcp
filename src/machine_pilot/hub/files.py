@@ -180,9 +180,9 @@ def edited(text: str, edits: Sequence[tuple[str, str]]) -> str:
     return text
 
 
-async def send(ask: Ask, path: str, data: bytes, **options: Any) -> dict[str, Any]:
+async def send(ask: Ask, path: str, data: bytes, mark: str, **options: Any) -> dict[str, Any]:
     """Write a file in as many pieces as it takes. Options are those of the last piece."""
-    identifier, place = f"write-{secrets.token_hex(8)}", 0
+    identifier, place = f"write-{mark}-{secrets.token_hex(8)}", 0
     while True:
         piece = data[place : place + PIECE]
         request: dict[str, Any] = {"id": identifier, "path": path, "offset": place}
@@ -364,7 +364,7 @@ class Files:
     async def _write(self, row: Machine, path: str, data: bytes, before: str) -> str | Trouble:
         ask = self._asking(row, time.monotonic() + 60.0)  # begun is to be ended, also after a break
         try:
-            answer = await send(ask, path, data, if_sha256=before)
+            answer = await send(ask, path, data, self.machines.mark, if_sha256=before)
         except NotConnected as exc:
             text = f"{exc}. Whether the file was written is not known: read it when the machine is back"
             return Trouble(text, exc.words)

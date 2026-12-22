@@ -63,7 +63,8 @@ class Hub:
         self.journal = Journal(self.folder / "journal.jsonl")
         self.identity = Identity(self.folder)
         self.ssh = Ssh(self.config, self.folder)
-        self.machines = Machines(self.folder / "machines.json", self.journal, self.ssh, self.changed)
+        mark = self.identity.fingerprint.hex()[:8]
+        self.machines = Machines(self.folder / "machines.json", self.journal, self.ssh, self.changed, mark)
         self.pairing = Pairing(
             self.identity, lambda: self.config.hub_name, lambda: self.config.port, self.machines, self.changed
         )

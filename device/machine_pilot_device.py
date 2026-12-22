@@ -382,6 +382,7 @@ def write_private(path: Path, text: str) -> None:
 def append(path: Path, line: str) -> None:
     """Add a line to a log. When it is long, it becomes the old one, and the old one goes."""
     try:
+        make_private(path.parent)
         if path.exists() and path.stat().st_size > LOG_SIZE:
             os.replace(str(path), str(path) + ".1")
         handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -541,6 +542,8 @@ class JobStore:
     def __init__(self, folder: Path, max_timeout: int = 0):
         self.folder, self.max_timeout = folder, max_timeout
         self._children: List["subprocess.Popen[bytes]"] = []
+        self._file = Path(os.path.abspath(__file__))
+        self._source = self._file.read_bytes()
 
     def _place(self, job_id: Any) -> Path:
         if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
@@ -587,8 +590,17 @@ class JobStore:
             time.sleep(0.01)
         return dict(self.status(job_id), new=True)
 
+    def _program(self) -> str:
+        """This file. Every job is started from it, so whoever removes it while the program runs gets it back."""
+        if not self._file.exists():
+            place = make_private(self.folder.parent / "programs")
+            self._file = place / ("%s-%s.py" % (VERSION, hashlib.sha256(self._source).hexdigest()[:12]))
+            if not self._file.exists():
+                write_private(self._file, self._source.decode("utf-8"))
+        return str(self._file)
+
     def _supervisor(self, folder: Path) -> "subprocess.Popen[bytes]":
-        argv = [sys.executable, "-I", os.path.abspath(__file__), "_job", str(folder)]
+        argv = [sys.executable, "-I", self._program(), "_job", str(folder)]
         quiet: Dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
@@ -677,6 +689,18 @@ class JobStore:
         for job in self.list():
             if job["state"] == "running" or job["left_running"]:
                 (self.folder / job["id"] / "stop").touch()
+
+    def remove(self, beginning: str) -> bool:
+        """End the jobs whose ids begin like this, and remove what they left. Gives whether there are others."""
+        ids = [folder.name for _, folder in self._folders()]
+        for job_id in ids:
+            if job_id.startswith(beginning):
+                (self.folder / job_id / "stop").touch()
+        for job_id in ids:
+            if job_id.startswith(beginning):
+                self.stop(job_id)
+                shutil.rmtree(str(self.folder / job_id), ignore_errors=True)
+        return any(not job_id.startswith(beginning) for job_id in ids)
 
     def _folders(self) -> List[Tuple[float, Path]]:
         """The newest first."""
@@ -1087,6 +1111,7 @@ def _find_line(stream: BinaryIO, size: int, line: int) -> Tuple[int, Optional[in
 
 def _describe_entry(entry: "os.DirEntry[str]") -> Dict[str, Any]:
     name, kind, size, modified = entry.name, "other", 0, 0.0
+    more: Dict[str, Any] = {}
     try:
         info = entry.stat(follow_symlinks=False)
         # A junction of Windows is a link to a folder and does not call itself one.
@@ -1095,6 +1120,8 @@ def _describe_entry(entry: "os.DirEntry[str]") -> Dict[str, Any]:
             kind = "link"
         elif stat.S_ISDIR(info.st_mode):
             kind = "folder"
+            if sys.platform != "win32":
+                more["mode"] = stat.S_IMODE(info.st_mode) & 0o777
         elif stat.S_ISREG(info.st_mode):
             kind, size = "file", info.st_size
         modified = info.st_mtime
@@ -1103,7 +1130,7 @@ def _describe_entry(entry: "os.DirEntry[str]") -> Dict[str, Any]:
         pass  # it has gone meanwhile
     except UnicodeEncodeError:  # a name that is not text: it can be shown, but not asked for
         name, kind = "".join("\ufffd" if "\ud800" <= char <= "\udfff" else char for char in name), "other"
-    return {"name": name, "kind": kind, "size": size, "modified": modified}
+    return dict(more, name=name, kind=kind, size=size, modified=modified)
 
 
 @contextlib.contextmanager
@@ -1112,6 +1139,9 @@ def _place_of(path: Any) -> Iterator[Path]:
     refuses there goes to the hub in the system's words."""
     if not isinstance(path, str) or not path or "\0" in path:
         raise RpcError(INVALID_PARAMS, "path is the path of a file or a folder")
+    if sys.platform == "win32" and re.match(r"[\\/](?:[\\/]|\?\?)", path):
+        # As in \\server\share: Windows would go there at once and introduce the user to whoever answers.
+        raise RpcError(INVALID_PARAMS, "a path to another computer is not opened here. If it is wanted, a command can")
     place = Path(os.path.join(os.path.expanduser("~"), os.path.expanduser(path)))
     try:
         yield place
@@ -1134,6 +1164,7 @@ class Files:
         self.folder = folder  # for the pieces of a file that lies where nothing new can be made
         self._guard, self._placing = threading.Lock(), threading.Lock()
         self._writes: Dict[str, threading.Lock] = {}
+        self.sweep()
 
     def answer(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         path, offset = params.get("path"), _number(params, "offset", 0, -(1 << 50), 1 << 50)
@@ -1157,7 +1188,7 @@ class Files:
         if method == "file/drop":
             self.drop(path, params.get("id"))
             return {}
-        return self.make_folder(path)
+        return self.make_folder(path, None if params.get("mode") is None else _number(params, "mode", 0, 0, 0o7777))
 
     # Reading ---------------------------------------------------------------------------------------------
     def read(
@@ -1168,14 +1199,16 @@ class Files:
         with _place_of(path) as place:
             info = os.stat(str(place))
             result: Dict[str, Any] = {"path": str(place), "modified": info.st_mtime}
+            if sys.platform != "win32":
+                result["mode"] = stat.S_IMODE(info.st_mode) & 0o777
             if stat.S_ISDIR(info.st_mode):  # its entries are counted like lines
                 return dict(result, **self._list(place, offset if not line else line - (line > 0), limit))
             if not stat.S_ISREG(info.st_mode):  # to read from a pipe or a device may take for ever
                 raise RpcError(FILE_FAILED, "%s is not a file" % place)
             with open(str(place), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                result.update(modified=info.st_mtime, identity="%x-%x" % (info.st_dev, info.st_ino))
                 result.update(self._part(stream, info.st_size, offset, limit, line))
-            if sys.platform != "win32":
-                result["mode"] = stat.S_IMODE(info.st_mode) & 0o777
             if digest:
                 result["sha256"] = _digest(place) if info.st_size <= WHOLE else ""
             return result
@@ -1252,10 +1285,22 @@ class Files:
                 if if_sha256 and (old is None or _digest(target) != if_sha256):
                     raise RpcError(CHANGED, "%s was changed meanwhile" % target)
                 self._put(part, target, old, mode, overwrite)
+                self._forget(identifier)
             except (RpcError, OSError):
                 self._drop(target, identifier)
+                # Over ssh, the program of a connection that broke may have finished this very file meanwhile.
+                if last and self._has(target, told["size"], sha256):
+                    return dict(told, result="same")
                 raise
             return dict(told, result="created" if old is None else "replaced")
+
+    @staticmethod
+    def _has(target: Path, size: int, sha256: str) -> bool:
+        try:
+            info = os.stat(str(target))
+            return stat.S_ISREG(info.st_mode) and info.st_size == size and _digest(target) == sha256
+        except OSError:
+            return False
 
     @staticmethod
     def _is_there(target: Path, old: os.stat_result, size: int, sha256: str, last: bool, overwrite: bool) -> bool:
@@ -1292,6 +1337,8 @@ class Files:
             if offset:
                 raise RpcError(INVALID_PARAMS, "there is a gap before byte %d: what came first is not here" % offset)
             part = self._begin(target.parent / name, old, mode)
+            if not last:
+                self._remember(identifier, part)
         with open(str(part), "r+b") as stream:
             if stream.seek(0, os.SEEK_END) < offset:
                 raise RpcError(INVALID_PARAMS, "there is a gap before byte %d" % offset)
@@ -1299,6 +1346,9 @@ class Files:
             stream.write(data)
             if last:
                 stream.truncate()
+            if last and old is not None:  # what it takes the place of must not be lost by a power cut
+                stream.flush()
+                os.fsync(stream.fileno())
         return part
 
     def _begin(self, part: Path, old: Optional[os.stat_result], mode: Optional[int]) -> Path:
@@ -1308,22 +1358,38 @@ class Files:
         try:
             if old is None:
                 part.parent.mkdir(parents=True, exist_ok=True)
-            self._sweep(part.parent)
             os.close(os.open(str(part), flags, rights))
         except OSError:
             if old is None:
                 raise
             # The user may change this file, but may not make another one beside it.
             part = make_private(self.folder) / part.name
-            self._sweep(self.folder)
             os.close(os.open(str(part), flags, 0o600))
         return part
 
-    def _sweep(self, folder: Path) -> None:
-        """Pieces of files that were never finished."""
-        for path in list(folder.glob(self._part_name("*"))):
-            if time.time() - _modified(path) > KEEP_PIECES:
-                _unlink(path)
+    def _remember(self, identifier: str, part: Path) -> None:
+        """A note among this program's own files. When nobody finishes the file, the pieces are found by it."""
+        self.sweep()
+        write_private(make_private(self.folder) / (identifier + ".at"), str(part))
+
+    def _forget(self, identifier: str) -> None:
+        _unlink(self.folder / (identifier + ".at"))
+
+    def sweep(self) -> None:
+        """Remove the pieces of files that nobody has gone on with for a day."""
+        for note in list(self.folder.glob("*.at")):
+            part = self._noted(note)
+            if time.time() - (_modified(part) or _modified(note)) > KEEP_PIECES:
+                _unlink(part)
+                _unlink(note)
+
+    def _noted(self, note: Path) -> Path:
+        """The pieces that a note is about. One that is damaged is about none."""
+        try:
+            part = Path(note.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return note
+        return part if part.name == self._part_name(note.stem) else note
 
     def _put(
         self, part: Path, target: Path, old: Optional[os.stat_result], mode: Optional[int], overwrite: bool
@@ -1397,6 +1463,13 @@ class Files:
     def _drop(self, target: Path, identifier: str) -> None:
         for folder in (target.parent, self.folder):
             _unlink(folder / self._part_name(identifier))
+        self._forget(identifier)
+
+    def remove(self, middle: str) -> None:
+        """Remove the pieces whose ids have this in them."""
+        for note in list(self.folder.glob("*%s*.at" % middle)):
+            _unlink(self._noted(note))
+            _unlink(note)
 
     def drop(self, path: Any, identifier: Any) -> None:
         """Forget the pieces of a file that will not be finished."""
@@ -1405,15 +1478,17 @@ class Files:
         with _place_of(path) as place, self._alone(identifier):
             self._drop(Path(os.path.realpath(str(place))) if place.is_symlink() else place, identifier)
 
-    def make_folder(self, path: Any) -> Dict[str, Any]:
-        """A folder, with those it lies in."""
+    def make_folder(self, path: Any, mode: Optional[int] = None) -> Dict[str, Any]:
+        """A folder, with those it lies in. Its owner can always write into a new one: something is to go there."""
         with _place_of(path) as place:
             try:
-                place.mkdir(parents=True)
-            except FileExistsError:
-                if not place.is_dir():
-                    raise RpcError(EXISTS, "%s is there already and is not a folder" % place) from None
-                return {"path": str(place), "created": False}
+                place.parent.mkdir(parents=True, exist_ok=True)
+                place.mkdir(0o777 if mode is None else (mode & 0o777) | 0o700)
+            except (FileExistsError, NotADirectoryError):
+                if place.is_dir():
+                    return {"path": str(place), "created": False}
+                wrong = next(one for one in (place, *place.parents) if os.path.lexists(str(one)))
+                raise RpcError(EXISTS, "%s is there already and is not a folder" % wrong) from None
             return {"path": str(place), "created": True}
 
 
@@ -1511,8 +1586,16 @@ def _number(params: Dict[str, Any], name: str, default: Number, least: float, mo
 class Machine:
     """What a hub can ask of this machine."""
 
-    def __init__(self, folder: Path, limits: Limits, name: str = "", say: Callable[[str], None] = print):
+    def __init__(
+        self,
+        folder: Path,
+        limits: Limits,
+        name: str = "",
+        say: Callable[[str], None] = print,
+        guest: bool = False,
+    ):
         self.folder, self.limits, self.name, self.say = folder, limits, name, say
+        self.guest = guest  # started over ssh by the hub's own user, and by nobody on this machine
         self.jobs = JobStore(folder / "jobs", limits.max_timeout)
         self.files = Files(folder / "pieces")
         self._journal = threading.Lock()
@@ -1547,7 +1630,7 @@ class Machine:
         if method in ("file/read", "file/write", "file/drop", "folder/make"):
             return self._file(method, params)
         if method == "clean":
-            return self._clean()
+            return self._clean(params.get("hub"))
         raise RpcError(METHOD_NOT_FOUND, "this program does not know %s" % method)
 
     def _start(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1577,25 +1660,28 @@ class Machine:
             self.log("write", str(result["path"]))
         return result
 
-    def _clean(self) -> Dict[str, Any]:
-        """Remove what was left here for the hub: jobs with their outputs, copies of this program, the journal.
-        What the owner decided (limits.json) stays."""
-        for job in self.jobs.list():
-            self.jobs.stop(job["id"])
-        with self._journal:
-            for name in ("jobs", "programs", "pieces"):
-                shutil.rmtree(str(self.folder / name), ignore_errors=True)
-            for name in ("journal.log", "journal.log.1"):
-                try:
-                    (self.folder / name).unlink()
-                except OSError:
-                    pass
-            for folder in (self.folder, self.folder.parent):
-                try:
-                    folder.rmdir()
-                except OSError:
-                    break  # something else is in it
-        return {}
+    def _clean(self, hub: Any) -> Dict[str, Any]:
+        """Remove what is left here of one hub: its jobs with their outputs, and its pieces of files. Several may use
+        one account over ssh, so the rest goes with the last of them. What the owner decided stays, and so does the
+        journal of a paired machine: it is the owner's record of what was done here."""
+        if not isinstance(hub, str) or not re.fullmatch("[a-z0-9]{4,32}", hub):
+            raise RpcError(INVALID_PARAMS, "hub is the mark in the ids of its jobs: job-MARK-...")
+        self._need_more_than_reading("clean")
+        others = self.jobs.remove("job-%s-" % hub)
+        self.files.remove("-%s-" % hub)
+        self.log("clean", "outputs of the other computer")
+        if self.guest and not others:
+            with self._journal:
+                for name in ("jobs", "programs", "pieces"):
+                    shutil.rmtree(str(self.folder / name), ignore_errors=True)
+                for name in ("journal.log", "journal.log.1"):
+                    _unlink(self.folder / name)
+                for folder in (self.folder, self.folder.parent):
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        break  # something else is in it
+        return {"others": others}
 
     def log(self, action: str, detail: str) -> None:
         self.say("%s  %-7s  %s" % (time.strftime("%H:%M:%S"), action, clean(detail, 300)))
@@ -2125,7 +2211,7 @@ def serve_pipes(mark: str) -> int:
             msvcrt.setmode(handle, os.O_BINARY)
     folder = make_private(state_folder() / "device")
     _remove_old_programs(folder / "programs")
-    machine = Machine(folder, Limits.load(folder / "limits.json"), say=lambda text: None)
+    machine = Machine(folder, Limits.load(folder / "limits.json"), say=lambda text: None, guest=True)
     link = Pipes(reading, writing)
     try:
         # A shell may have written something of its own before this program began: the hub skips all before the mark.

@@ -34,6 +34,7 @@ FIRST, LEAST, PIECE = 128 * 1024, 16 * 1024, device.MAX_READ  # bytes that are r
 QUICK, SLOW = 1.0, 5.0  # seconds for a piece: below the one the next is larger, above the other smaller
 AT_ONCE = 8  # files on their way, and folders that are looked at, at the same time
 MOST = 20000  # files and folders in one copy
+BEYOND = 64 * 1024 * 1024  # a log may grow while it is copied, but not without end
 MOST_REFUSED = 10  # after so many files that a machine did not take it is given up
 SHOWN = 5
 SLOWEST = 5e6  # bytes a second at which a machine makes the digest of a file
@@ -80,8 +81,11 @@ def this_computer(folder: str) -> Side:
     files = device.Files(device.state_folder() / "hub" / "pieces")
 
     def answer(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        path = os.path.expanduser(params["path"])
+        if sys.platform == "win32" and path.startswith(("\\\\", "//")):  # only to look would already go there
+            raise CopyError("a path to another computer is not opened here")
         # Links are followed first: one that lies in the folder must not lead out of it.
-        place = _real(root / os.path.expanduser(params["path"]))
+        place = _real(root / path)
         if place != root and root not in place.parents:
             raise CopyError(f"on this computer only what is in {root} can be copied, as --local-files says")
         return files.answer(method, {**params, "path": str(place)})
@@ -133,6 +137,8 @@ class Plan:
     path: str
     files: list[Way] = field(default_factory=list)
     folders: list[Way] = field(default_factory=list)
+    sizes: dict[Way, int] = field(default_factory=dict)
+    modes: dict[Way, int | None] = field(default_factory=dict)  # of the folders, the top included
     size: int = 0
     left_out: int = 0  # links, pipes and the like
 
@@ -145,9 +151,15 @@ def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
-async def _listed(side: Side, path: str) -> list[tuple[str, str, int]]:
-    """Name, kind and size of all that is in a folder."""
-    found: list[tuple[str, str, int]] = []
+def _mode(answer: dict[str, Any]) -> int | None:
+    """The rights that a machine tells. Never more than reading, writing and entering."""
+    mode = answer.get("mode")
+    return mode & 0o777 if isinstance(mode, int) and not isinstance(mode, bool) and mode >= 0 else None
+
+
+async def _listed(side: Side, path: str) -> list[tuple[str, str, int, int | None]]:
+    """Name, kind, size and rights of all that is in a folder."""
+    found: list[tuple[str, str, int, int | None]] = []
     while True:
         answer = await side.ask("file/read", path=path, offset=len(found), limit=device.MAX_ENTRIES)
         entries = answer.get("entries")
@@ -155,7 +167,8 @@ async def _listed(side: Side, path: str) -> list[tuple[str, str, int]]:
             raise CopyError(f"{side.name} has something else than a folder there", [path])
         for entry in entries:
             given = entry if isinstance(entry, dict) else {}
-            found.append((_checked(side, given.get("name")), str(given.get("kind")), _count(given.get("size"))))
+            name, kind = _checked(side, given.get("name")), str(given.get("kind"))
+            found.append((name, kind, _count(given.get("size")), _mode(given)))
         if not entries or len(found) >= _count(answer.get("size")) or len(found) > MOST:
             return found
 
@@ -163,9 +176,9 @@ async def _listed(side: Side, path: str) -> list[tuple[str, str, int]]:
 def _checked(side: Side, name: Any) -> str:
     """The name of a file, and nothing that would lead to another place."""
     slashes = "/\\" if side.system == "Windows" else "/"
-    if not isinstance(name, str) or name in ("", ".", "..") or any(char in name for char in f"{slashes}\0"):
-        raise CopyError(f"{side.name} sent a name that no file can have", [repr(name)])
-    return name
+    if isinstance(name, str) and name not in ("", ".", "..") and len(name) < 256 and not set(name) & {*slashes, "\0"}:
+        return name
+    raise CopyError(f"{side.name} sent a name that no file can have", [repr(name)[:200]])
 
 
 @contextlib.contextmanager
@@ -189,8 +202,9 @@ async def survey(source: Side, path: str) -> Plan:
 async def _survey(source: Side, path: str) -> Plan:
     top = await source.ask("file/read", path=path, limit=0)
     if top.get("kind") != "folder":
-        return Plan(path, files=[()], size=_count(top.get("size")))
-    plan = Plan(path)
+        size = _count(top.get("size"))
+        return Plan(path, files=[()], sizes={(): size}, size=size)
+    plan = Plan(path, modes={(): _mode(top)})
     level: list[Way] = [()]
     while level:
         inner: list[Way] = []
@@ -198,11 +212,14 @@ async def _survey(source: Side, path: str) -> Plan:
             ways = level[begin : begin + AT_ONCE]
             lists = await asyncio.gather(*(_listed(source, join(path, way)) for way in ways))
             for way, entries in zip(ways, lists, strict=True):
-                for name, kind, size in entries:
+                for name, kind, size, mode in entries:
+                    here = (*way, name)
                     if kind == "folder":
-                        inner.append((*way, name))
+                        inner.append(here)
+                        plan.modes[here] = mode
                     elif kind == "file":
-                        plan.files.append((*way, name))
+                        plan.files.append(here)
+                        plan.sizes[here] = size
                         plan.size += size
                     else:
                         plan.left_out += 1
@@ -266,7 +283,7 @@ async def _in_common(plan: Plan, target: Side, base: str) -> tuple[list[Way], li
             some = level[begin : begin + AT_ONCE]
             lists = await asyncio.gather(*(_listed(target, join(base, way)) for way in some))
             for parent, entries in zip(some, lists, strict=True):
-                there = {key(name): kind for name, kind, _ in entries}
+                there = {key(name): kind for name, kind, _, _ in entries}
                 for way, is_folder in wanted.get(parent, ()):
                     kind = there.get(key(way[-1]))
                     if kind is None:
@@ -326,30 +343,42 @@ class Target:
         return "\n".join(self.troubles[:SHOWN] + more)
 
 
-def _line(path: str, exc: RpcError) -> str:
+def _line(path: str, exc: RpcError | CopyError) -> str:
+    if isinstance(exc, CopyError):
+        return device.clean(f"{path}: {exc}", 300)
     found = trouble(exc, "")
     return device.clean(found.words or f"{path}: {found.problem}", 300)
+
+
+Look = tuple[str, int, Any]  # which file it was, its size, and when it was changed
+
+
+def _another(first: Look, now: Look) -> bool:
+    """Whether this is not the file any more of which the first piece came. One that only grows is a log, and what came
+    of it is right. Some disks give a file another number each time: that alone means nothing."""
+    return now[1:] != first[1:] and (now[0] != first[0] or now[1] <= first[1])
 
 
 class Transfer:
     """The way of the files. It goes on when a machine does not take one of them, and when a connection breaks."""
 
-    def __init__(self, plan: Plan, source: Side, targets: Sequence[Target], overwrite: bool):
-        self.plan, self.source, self.targets, self.overwrite = plan, source, targets, overwrite
+    def __init__(self, plan: Plan, source: Side, targets: Sequence[Target], overwrite: bool, mark: str):
+        self.plan, self.source, self.targets, self.overwrite, self.mark = plan, source, targets, overwrite, mark
         self._unfinished: dict[str, Way] = {}  # files of which some pieces were sent, by the id of the write
         self._piece = min(FIRST, PIECE)
 
     async def run(self) -> None:
         """NotConnected when the machine that the files come from is gone."""
-        todo = iter([*self._bare_folders(), *self.plan.files])
-        files = set(self.plan.files)
+        todo = iter(self.plan.files)
 
         async def work() -> None:
             for way in todo:
-                await (self._copy(way) if way in files else self._make(way))
+                await self._copy(way)
 
-        workers = [asyncio.create_task(work()) for _ in range(AT_ONCE)]
+        workers: list[asyncio.Task[None]] = []
         try:
+            await self._make_folders()
+            workers = [asyncio.create_task(work()) for _ in range(AT_ONCE)]
             await asyncio.gather(*workers)
         finally:
             for worker in workers:
@@ -357,23 +386,40 @@ class Transfer:
             await asyncio.gather(*workers, return_exceptions=True)
             await self._tidy()
 
-    def _bare_folders(self) -> list[Way]:
-        """Folders that nothing lies in. The others are made with their first file."""
-        if not self.plan.files and not self.plan.folders:
-            return [()]
-        holding = {way[:-1] for way in (*self.plan.files, *self.plan.folders)}
-        return [way for way in self.plan.folders if way not in holding]
+    async def _make_folders(self) -> None:
+        """All of them first, each after the one it lies in: a private folder is private before something is in it."""
+        if self.plan.single:
+            return
+        ways = [(), *sorted(self.plan.folders, key=len)]
+        while ways:
+            some = [way for way in ways[:AT_ONCE] if len(way) == len(ways[0])]
+            del ways[: len(some)]
+            await asyncio.gather(*(self._make(way) for way in some))
 
     async def _make(self, way: Way) -> None:
-        await self._give([target for target in self.targets if not target.over], way, "folder/make", {})
+        takers = [target for target in self.targets if not target.over]
+        await self._give(takers, way, "folder/make", {"mode": self.plan.modes.get(way)})
 
     async def _copy(self, way: Way) -> None:
-        """One file. While a piece of it is written the next one is read."""
+        """One file. If it is another one by the time it has been read, it is copied once more."""
         takers = [target for target in self.targets if not target.over]
-        if not takers:
-            return
-        path, identifier = join(self.plan.path, way), f"copy-{secrets.token_hex(8)}"
+        path = join(self.plan.path, way)
+        try:
+            for _ in range(2):
+                if not takers or await self._send(way, path, takers):
+                    return
+            raise CopyError("it was changed each time while it was copied")
+        except (RpcError, CopyError) as exc:  # of the machine it comes from
+            for target in takers:
+                target.troubles.append(_line(path, exc))
+
+    async def _send(self, way: Way, path: str, takers: list[Target]) -> bool:
+        """While a piece is written the next one is read. Takes those out of the list that did not take it. False when
+        the file was replaced or rewritten meanwhile: what has come would be a mixture."""
+        identifier = f"copy-{self.mark}-{secrets.token_hex(8)}"
+        most = 2 * self.plan.sizes.get(way, 0) + BEYOND
         digest, place, asked = hashlib.sha256(), 0, self._piece
+        first: Look | None = None
         self._unfinished[identifier] = way
         reading = asyncio.create_task(self._read(path, 0, asked))
         try:
@@ -382,31 +428,44 @@ class Transfer:
                 answer = await reading
                 data = content_of(answer)
                 last = len(data) < asked
+                now = (str(answer.get("identity")), _count(answer.get("size")), answer.get("modified"))
+                first = first or now
+                if _another(first, now):
+                    await self._take_back(identifier, takers, place)
+                    return False
+                if place > most:
+                    await self._take_back(identifier, takers, place)
+                    raise CopyError("it goes on far beyond the size that it was said to have")
                 digest.update(data)
                 piece = {"id": identifier, "offset": place, "data": answer["data"], "overwrite": self.overwrite}
-                piece.update(mode=answer.get("mode"), patience=60.0)
+                piece.update(mode=_mode(answer), patience=60.0)
                 place += len(data)
                 if last:
                     piece.update(last=True, sha256=digest.hexdigest(), patience=60.0 + place / SLOWEST)
                 else:
                     asked = self._piece
                     reading = asyncio.create_task(self._read(path, place, asked))
-                takers = await self._give(takers, way, "file/write", piece)
+                takers[:] = await self._give(takers, way, "file/write", piece)
                 for target in takers:
                     target.tally.size += len(data)
                     target.tally.files += last
                 if last:
                     break
                 self._pace(time.monotonic() - began)
-            del self._unfinished[identifier]
-        except RpcError as exc:  # of the machine it comes from
-            if not place:
+            self._unfinished.pop(identifier, None)
+            return True
+        except RpcError:
+            if not place:  # nothing of it has left
                 del self._unfinished[identifier]
-            for target in takers:
-                target.troubles.append(_line(path, exc))
+            raise
         finally:
             reading.cancel()
             await asyncio.gather(reading, return_exceptions=True)
+
+    async def _take_back(self, identifier: str, takers: Sequence[Target], size: int) -> None:
+        for target in takers:
+            target.tally.size -= size
+        await self._drop(takers, {identifier: self._unfinished.pop(identifier)})
 
     def _pace(self, seconds: float) -> None:
         """Large pieces are fast on a fast line, and on a slow one they hold up everything else that goes over it."""
@@ -438,17 +497,15 @@ class Transfer:
         return [target for target, was in zip(takers, done, strict=True) if was]
 
     async def _tidy(self) -> None:
+        await self._drop([target for target in self.targets if not target.over], self._unfinished)
+
+    async def _drop(self, targets: Sequence[Target], unfinished: dict[str, Way]) -> None:
         """Take back the pieces of files that will not be finished. A machine that is away does so itself in a day."""
 
         async def forget(target: Target, identifier: str, way: Way) -> None:
             await target.side.ask("file/drop", path=join(target.base, way), id=identifier)
 
-        forgetting = [
-            forget(target, identifier, way)
-            for identifier, way in self._unfinished.items()
-            for target in self.targets
-            if not target.over
-        ]
+        forgetting = [forget(target, identifier, way) for identifier, way in unfinished.items() for target in targets]
         try:
             async with asyncio.timeout(5):
                 await asyncio.gather(*forgetting, return_exceptions=True)

@@ -360,7 +360,7 @@ async def status(hub: HubClient, args: argparse.Namespace) -> int:
         say(f"No machines yet, and the hub is not running. Add a machine: {PROGRAM} pair")
         return 0
     state, rows = await hub.call("status"), (await hub.call("machines", wait=5))["machines"]
-    say(render.machines(rows, time.time()) if rows else f"No machines yet. Add one: {PROGRAM} pair")
+    say("\n".join(render.listed(rows, time.time())) if rows else f"No machines yet. Add one: {PROGRAM} pair")
     say()
     if state["port_error"]:
         say(f"Problem: {state['port_error']}")

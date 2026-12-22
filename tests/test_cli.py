@@ -318,7 +318,8 @@ async def test_the_state_of_things(typed, hub, programs, monkeypatch):
     await paired(hub, programs, "web1")
     command = typed("status")
     assert await command.end() == 0
-    assert "1 machine\n" in command.out and str(hub.config.port) in command.out and "Bluetooth" not in command.out
+    assert command.out.startswith("1 machine\nweb1 · ") and str(hub.config.port) in command.out
+    assert "Bluetooth" not in command.out and "[output" not in command.out  # the marks are for a model
     # Without a command, a person at a terminal reads this and not the silence of a server.
     monkeypatch.setattr(cli, "typed_by_a_person", lambda: True)
     command = typed()

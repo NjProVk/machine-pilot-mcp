@@ -316,12 +316,19 @@ def standing(row: dict[str, Any], now: float) -> tuple[str, bool]:
 
 
 def machines(rows: list[dict[str, Any]], now: float, label: str = "", mark: str = "") -> str:
+    """The list for a model."""
     if not rows:
         if label:
             return f"No machine has the label {label}."
         return "No machines yet. machine_add tells how the user adds one."
+    title, lines = listed(rows, now)
+    return title + framed(lines, mark)
+
+
+def listed(rows: list[dict[str, Any]], now: float) -> tuple[str, str]:
+    """How many machines there are, and the lines about them. In each of these a machine speaks of itself."""
     away = sum(standing(row, now)[1] for row in rows)
-    lines = []  # with what machines say of themselves in each of them
+    lines = []
     for row in rows:
         words = [row["name"], machine(row["info"])]
         if row["labels"]:
@@ -332,7 +339,7 @@ def machines(rows: list[dict[str, Any]], now: float, label: str = "", mark: str 
         lines.append(" · ".join(word for word in words if word))
     lines += [f"{row['name']}: {row['words']}" for row in rows if row["words"] and not row["online"]]
     title = f"{len(rows)} machine{'s' if len(rows) > 1 else ''}" + (f", {away} not connected" if away else "")
-    return title + framed("\n".join(lines), mark)
+    return title, "\n".join(lines)
 
 
 def wanted(name: str, labels: Sequence[str]) -> str:

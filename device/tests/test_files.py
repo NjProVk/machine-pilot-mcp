@@ -5,6 +5,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 import machine_pilot_device as device
@@ -14,11 +15,16 @@ LINES = b"".join(b"line %d\n" % number for number in range(1, 1001))
 
 
 @pytest.fixture
-def files(tmp_path, monkeypatch):
+def files(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(device.Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    return device.Files(tmp_path / "kept")
+    return device.Files(tmp_path_factory.mktemp("own") / "pieces")
+
+
+def left(files):
+    """What the program keeps among its own files of those that are on their way."""
+    return [path for path in files.folder.glob("*") if path.suffix != ".lock"]
 
 
 def sha(data):
@@ -238,7 +244,7 @@ def test_a_piece_or_an_end_that_comes_twice_does_no_harm(files, tmp_path):
 def test_an_end_that_another_process_has_reached_first(files, tmp_path, monkeypatch):
     # The connection of a server broke. The old program there is still at the last piece when the new one gets it again.
     target, content = tmp_path / "file", b"abcdef"
-    old = device.Files(tmp_path / "kept")
+    old = device.Files(files.folder)
     old.write(str(target), "write-0001", 0, content[:3], False)
     digest = device._digest
 
@@ -250,7 +256,7 @@ def test_an_end_that_another_process_has_reached_first(files, tmp_path, monkeypa
     monkeypatch.setattr(device, "_digest", slowly)
     answer = files.write(str(target), "write-0001", 3, content[3:], True, sha256=sha(content))
     assert answer["result"] == "same" and target.read_bytes() == content
-    assert not list((tmp_path / "kept").iterdir())
+    assert not left(files)
 
 
 def test_what_arrived_damaged_is_not_put_in_place(files, tmp_path):
@@ -271,6 +277,32 @@ def test_a_file_that_changed_since_it_was_read_is_left_alone(files, tmp_path):
     with pytest.raises(device.RpcError) as refused:
         write(files, tmp_path / "gone", b"x", identifier="write-0003", if_sha256=sha(b"old"))
     assert refused.value.code == device.CHANGED
+
+
+def test_two_who_edit_a_file_at_once_do_not_undo_each_other(files, tmp_path, monkeypatch):
+    # Both have read the same content. Over ssh each hub has a program of its own there.
+    target, other = tmp_path / "file", device.Files(files.folder)
+    target.write_bytes(b"old")
+    put, results, second = device.Files._put, {}, []
+
+    def edit(program, identifier, content):
+        try:
+            told = program.write(str(target), identifier, 0, content, True, sha256=sha(content), if_sha256=sha(b"old"))
+            results[content] = told["result"]
+        except device.RpcError as exc:
+            results[content] = exc.code
+
+    def slowly(self, *arguments):
+        if not second:
+            second.append(threading.Thread(target=edit, args=(other, "write-0002", b"second")))
+            second[0].start()
+            time.sleep(0.3)
+        return put(self, *arguments)
+
+    monkeypatch.setattr(device.Files, "_put", slowly)
+    edit(files, "write-0001", b"first")
+    second[0].join(20)
+    assert results == {b"first": "replaced", b"second": device.CHANGED} and target.read_bytes() == b"first"
 
 
 def test_a_file_is_replaced_only_when_that_was_asked(files, tmp_path):
@@ -317,7 +349,7 @@ def test_a_file_in_a_folder_where_nothing_can_be_created(files, tmp_path):
     folder.chmod(0o500)
     try:
         assert write(files, folder / "conf", b"new" * 1000)["result"] == "replaced"
-        assert (folder / "conf").read_bytes() == b"new" * 1000 and not list((tmp_path / "kept").iterdir())
+        assert (folder / "conf").read_bytes() == b"new" * 1000 and not left(files)
         with pytest.raises(device.RpcError, match="ermission"):
             write(files, folder / "other", b"new", identifier="write-0002")
     finally:
@@ -361,24 +393,23 @@ def test_a_file_that_another_program_holds(files, tmp_path):
 
 
 def test_forgotten_pieces_are_cleared_away(files, tmp_path):
-    folders = [tmp_path / name for name in ("one", "two", "kept")]
-    for folder in folders[:2]:
+    one, two, old = tmp_path / "one", tmp_path / "two", time.time() - 2 * 86400
+    for folder in (one, two):
         files.write(str(folder / "file"), "write-" + folder.name + "-1", 0, b"abc", False)
-    left, fresh = (next(folder.iterdir()) for folder in folders[:2])
-    old = time.time() - 2 * 86400
-    os.utime(str(left), (old, old))
-    device.Files(tmp_path / "kept")  # when the program starts, and wherever the file was to go
-    assert not left.exists() and fresh.exists() and len(list(folders[2].iterdir())) == 1
+    forgotten, fresh = next(one.iterdir()), next(two.iterdir())
+    os.utime(str(forgotten), (old, old))
+    device.Files(files.folder)  # when the program starts, and wherever the file was to go
+    assert not forgotten.exists() and fresh.exists() and len(left(files)) == 1
     os.utime(str(fresh), (old, old))
-    files.write(str(folders[0] / "file"), "write-three-1", 0, b"abc", False)  # a program may run for months
-    assert not fresh.exists() and len(list(folders[2].iterdir())) == 1
-    files.drop(str(folders[0] / "file"), "write-three-1")  # the hub gave up
-    assert not list(folders[0].iterdir()) and not list(folders[2].iterdir())
+    files.write(str(one / "file"), "write-three-1", 0, b"abc", False)  # a program may run for months
+    assert not fresh.exists() and len(left(files)) == 1
+    files.drop(str(one / "file"), "write-three-1")  # the hub gave up
+    assert not list(one.iterdir()) and not left(files)
 
 
 def test_a_damaged_note_removes_nothing_but_itself(files, tmp_path):
     (tmp_path / "mine").write_bytes(b"x")
-    kept, old = tmp_path / "kept", time.time() - 2 * 86400
+    kept, old = files.folder, time.time() - 2 * 86400
     kept.mkdir()
     for name, content in (("write-0001.at", str(tmp_path / "mine").encode()), ("write-0002.at", b"\xff\xfe\x00")):
         (kept / name).write_bytes(content)
@@ -393,7 +424,7 @@ def test_a_file_that_comes_at_once_leaves_no_note(files, tmp_path):
     write(files, tmp_path / "file", b"x")
     assert [path.name for path in tmp_path.iterdir()] == ["file"]
     write(files, tmp_path / "long", LINES, identifier="write-0002")
-    assert not list((tmp_path / "kept").iterdir())
+    assert not left(files)
 
 
 @pytest.mark.parametrize("identifier", ["", "../../x", "a" * 65, "UPPER-0001", None])

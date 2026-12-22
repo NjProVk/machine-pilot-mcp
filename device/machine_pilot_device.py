@@ -1322,9 +1322,10 @@ class Files:
                     return told
                 if _digest(part) != sha256:
                     raise RpcError(FILE_FAILED, "%s arrived damaged and was not put in its place" % target)
-                if if_sha256 and (old is None or _digest(target) != if_sha256):
-                    raise RpcError(CHANGED, "%s was changed meanwhile" % target)
-                self._put(part, target, old, mode, overwrite)
+                with self._deciding(target):
+                    if if_sha256 and (old is None or _digest(target) != if_sha256):
+                        raise RpcError(CHANGED, "%s was changed meanwhile" % target)
+                    self._put(part, target, old, mode, overwrite)
                 self._forget(identifier)
             except (RpcError, OSError):
                 self._drop(target, identifier)
@@ -1333,6 +1334,19 @@ class Files:
                     return dict(told, result="same")
                 raise
             return dict(told, result="created" if old is None else "replaced")
+
+    @contextlib.contextmanager
+    def _deciding(self, target: Path) -> Iterator[None]:
+        """Between the look at a file and its replacement nobody else may replace it: two who edit it at the same time
+        would undo each other's work. Over ssh the other one may be at it in a program of its own."""
+        name = hashlib.sha256(os.path.normcase(str(target)).encode("utf-8", "replace")).hexdigest()[:2]
+        lock = FileLock(make_private(self.folder) / ("%s.lock" % name))  # a few files for all, and none for each
+        if not lock.acquire(wait=30.0):
+            raise RpcError(BUSY, "somebody else is writing here")
+        try:
+            yield
+        finally:
+            lock.release()
 
     @staticmethod
     def _has(target: Path, size: int, sha256: str) -> bool:

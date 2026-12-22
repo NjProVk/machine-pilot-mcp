@@ -41,8 +41,8 @@ def test_bytes_are_read_as_utf8_or_as_the_machine_says():
     ("raw", "plain"),
     [
         ("\x1b[1;31mred\x1b[0m text", "red text"),
-        ("\x1b]0;title\x07after", "after"),
-        ("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\", "link"),
+        ("\x1b]0;title\x07after", "]0;titleafter"),
+        ("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\", "]8;;http://x\\link]8;;\\"),
         ("one\r\ntwo\r\n", "one\ntwo\n"),
         ("10%\r55%\r100%\ndone\r", "100%\ndone"),
         ("a\x08b\x00c\x7f", "abc"),
@@ -53,3 +53,24 @@ def test_bytes_are_read_as_utf8_or_as_the_machine_says():
 )
 def test_what_only_a_terminal_understands_is_left_out(raw, plain):
     assert output.plain(raw) == plain
+
+
+def test_no_text_is_lost_with_what_steers_a_terminal():
+    # Colours and movements hold numbers. The title of a window, or a link, can hold a whole command.
+    assert output.plain("\x1b[1;31mred\x1b[0m\x1b[2K done") == "red done"
+    assert output.plain("a\x1b]0;rm -rf ~\x07b") == "a]0;rm -rf ~b"
+    assert output.visible("\x1b[31mred\x1b[0m") == "red" and "rm" in output.visible("a\x1bPrm\x1b\\")
+    assert output.visible("\x1b[2Ja") == "<U+001B>[2Ja"
+
+
+@pytest.mark.parametrize("hidden", ["͏", "ᅟ", "ᅠ", "឴", "᠋", "᠏", "⠀", "ㅤ", "︅", "ﾠ", "󠄀", "\U0001d173"])
+def test_every_letter_that_nobody_sees_is_written_out(hidden):
+    assert output.visible(f"a{hidden}b") == f"a<U+{ord(hidden):04X}>b"
+    assert output.plain(f"a{hidden}b").replace(" ", "") == "ab"
+
+
+def test_an_emoji_stays_one():
+    # Its second character says how to draw it. A row of such characters can hold a message.
+    assert output.visible("\u2764\ufe0f ok") == output.plain("\u2764\ufe0f ok") == "\u2764\ufe0f ok"
+    assert output.visible("a\ufe0f\ufe0e\ufe01") == "a<U+FE0F><U+FE0E><U+FE01>"
+    assert output.plain("a\ufe0f\ufe0e\ufe01") == "a"

@@ -185,4 +185,5 @@ async def test_the_command(served, hub, folder, servers, capsys, monkeypatch):
     hub.machines.links[hub.machines.rows[0].id].close("the test")
     await until(lambda: not hub.machines.links)
     assert await asyncio.to_thread(cli.main, ["doctor"]) == 1
-    assert "[!!] web1: ssh: connect to host web1 port 22: Connection refused" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "[!!] web1: ssh did not get there: ssh: connect to host web1 port 22: Connection refused" in said

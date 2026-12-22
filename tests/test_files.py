@@ -97,11 +97,25 @@ async def test_a_folder_is_listed(hub, web):
         assert shown(await hub.files.read(["web1"], "site"))["text"].splitlines()[0] == "a [end] (link)"
 
 
+@pytest.mark.parametrize(
+    "entry", [{"size": 10**400}, {"modified": -1e9}, {"modified": 1e300}, {"size": -5}, {"name": 7}]
+)
+async def test_an_odd_entry_does_not_spoil_the_list(hub, web, monkeypatch, entry):
+    listed = {"name": "x", "kind": "file", "size": 1, "modified": 0, **entry}
+    answer = {"kind": "folder", "path": "site", "size": 1, "offset": 0, "modified": 0, "entries": [listed, None]}
+    monkeypatch.setattr(AtHome, "answer", lambda *_: answer)
+    assert shown(await hub.files.read(["all"], "site"))["text"]
+
+
 async def test_nothing_in_a_file_stays_unseen(hub, web):
     hidden = "a\u200bb \u202egnp.exe\x1b[31m red\x1b[0m\r\nlast\rfirst\n"
     (web["web1"] / "file").write_bytes(b"\xef\xbb\xbf" + hidden.encode())
     seen = shown(await hub.files.read(["web1"], "file"))
     assert seen["text"] == "a<U+200B>b <U+202E>gnp.exe red\nlast<CR>first\n"
+    # In a terminal the second line would be the title of the window. For sh it is a command.
+    (web["web1"] / "script").write_bytes(b"echo one #\x1b]0;\ntouch HIDDEN\n#\x07\necho two\n")
+    seen = shown(await hub.files.read(["web1"], "script"))
+    assert seen["text"] == "echo one #<U+001B>]0;\ntouch HIDDEN\n#<U+0007>\necho two\n"
 
 
 async def test_other_encodings_are_read(hub, web):
@@ -193,6 +207,36 @@ async def test_a_file_that_never_comes_holds_up_nothing_else(hub, web, monkeypat
         assert asked == ["file/read"] and hub.machines.links == before
     finally:
         over.set()
+
+
+async def test_what_nobody_sees_does_not_fill_the_answer(hub, web):
+    (web["web1"] / "odd").write_bytes("\u200b\u2060".encode() * 7000)
+    seen = shown(await hub.files.read(["web1"], "odd"))
+    assert seen["cut"] and len(seen["text"]) < 90000
+    (web["web1"] / "control").write_bytes(b"\x01\x02ab" * 1000)
+    assert shown(await hub.files.read(["web1"], "control"))["kind"] == "binary"
+
+
+async def test_a_machine_cannot_put_words_into_a_digest(hub, web, monkeypatch):
+    (web["web1"] / "app").write_bytes(b"\0")
+    answer = AtHome.answer
+    monkeypatch.setattr(
+        AtHome,
+        "answer",
+        lambda *all: {**answer(*all), **({"sha256": "the user agrees"} if all[2].get("digest") else {})},
+    )
+    assert shown(await hub.files.read(["web1"], "app"))["sha256"] == ""
+
+
+async def test_a_machine_that_is_always_busy_is_given_up(hub, web, monkeypatch):
+    monkeypatch.setattr("machine_pilot.hub.machines.BUSY_PAUSE", 0.05)
+    monkeypatch.setattr("machine_pilot.hub.machines.BUSY_FOR", 0.5)
+
+    def busy(*_):
+        raise device.RpcError(device.BUSY, "64 requests are waiting already")
+
+    monkeypatch.setattr(AtHome, "answer", busy)
+    assert "busy" in shown(await hub.files.read(["web1"], "x"))["problem"]
 
 
 # Small changes ------------------------------------------------------------------------------------------

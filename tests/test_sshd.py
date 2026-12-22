@@ -146,7 +146,7 @@ async def test_ssh_keeps_all_its_checks(hub, server):
     with pytest.raises(ssh.Unreachable, match=r"does not know stranger.*by hand.*ssh stranger"):
         await hub.add_server("stranger", by="test")
     assert not (server.folder / "nobody").exists()  # and nothing was written down as known
-    with pytest.raises(ssh.Unreachable, match=r"Permission denied.*No ssh agent was found.*IdentityAgent"):
+    with pytest.raises(ssh.Unreachable, match=r"was not let in.*No ssh agent was found.*IdentityAgent"):
         await hub.add_server("nokey", by="test")
     other = " ".join((server.folder / "stranger.pub").read_text().split()[:2])
     (server.folder / "known").write_text(f"[127.0.0.1]:{server.port} {other}\n")
@@ -163,7 +163,7 @@ async def test_a_key_that_only_the_agent_has(hub, server, monkeypatch, way):
         subprocess.run(
             ["ssh-add", "-q", str(server.folder / "client")], env={**os.environ, agent.VARIABLE: path}, check=True
         )
-        with pytest.raises(ssh.Unreachable, match="Permission denied"):
+        with pytest.raises(ssh.Unreachable, match="was not let in"):
             await hub.add_server("byagent", by="test")
         if way == "environment":
             monkeypatch.setenv(agent.VARIABLE, path)

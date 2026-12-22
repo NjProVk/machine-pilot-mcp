@@ -79,7 +79,7 @@ class Asker:
                 "pair/answer", request=request["id"], yes=yes, by="terminal", name=self.name, labels=self.labels
             )
         except HubError as exc:
-            say(f"{who} was not added: {exc}.")
+            say(f"{who} was not added: {exc.whole}.")
             return False
         added = answered["machine"]
         if added is None:
@@ -188,7 +188,7 @@ async def list_machines(hub: HubClient, args: argparse.Namespace) -> int:
         say("  ".join(word.ljust(width) for word, width in zip(line, widths, strict=True)).rstrip())
     for row in rows:
         if row["problem"]:
-            say(f"\n{row['name']}: {row['problem']}")
+            say(f"\n{row['name']}: {row['problem']}" + (f": {row['words']}" if row["words"] else ""))
     return 0
 
 
@@ -488,7 +488,7 @@ def main(argv: list[str] | None = None, person: device.Person | None = None) -> 
     try:
         return asyncio.run(_work(args, person or device.Person()))
     except (HubError, Trouble) as exc:
-        note(f"{PROGRAM}: {exc}")
+        note(f"{PROGRAM}: {exc.whole if isinstance(exc, HubError) else exc}")
         return 1
     except KeyboardInterrupt:
         note("Stopped.")

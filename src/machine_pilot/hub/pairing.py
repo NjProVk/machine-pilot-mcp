@@ -17,7 +17,7 @@ import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
 from ..selection import check_labels, check_name, tidy_name
-from .links import LinkLost, Stream, WrongSecret
+from .links import LinkLost, Stream, Told, WrongSecret
 from .machines import Machines, check_protocol
 from .store import Identity, Machine, clean_info
 
@@ -34,7 +34,7 @@ MAX_ATTEMPTS = 20
 MAX_WAITING = 5
 
 
-class NoRequest(LookupError):
+class NoRequest(Told, LookupError):
     """There is nobody to answer. The text says why and what to do."""
 
 
@@ -311,10 +311,10 @@ class Pairing:
         self.changed("request")
         return request
 
-    def finish(self, request: Request, why: str, machine: Machine | None = None) -> None:
+    def finish(self, request: Request, why: str, machine: Machine | None = None, words: str = "") -> None:
         """A request waits no more. Whoever answered it hears how it ended."""
         self.waiting.pop(request.id, None)
-        self.ended[request.id] = why
+        self.ended[request.id] = f"{why}: {words}" if words else why  # only a person reads this
         for old in list(self.ended)[:-MAX_ATTEMPTS]:
             del self.ended[old]
         if machine is not None:
@@ -322,7 +322,7 @@ class Pairing:
         elif not request.answer.done():
             request.outcome.cancel()
         elif request.answer.result():
-            request.outcome.set_exception(NoRequest(f"the machine was not added: {why}"))
+            request.outcome.set_exception(NoRequest(f"the machine was not added: {why}", words))
         else:
             request.outcome.set_result(None)
         self.changed("request")

@@ -28,7 +28,7 @@ import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
 from .files import Ask, content_of, trouble
-from .links import NotConnected
+from .links import NotConnected, Told
 
 FIRST, LEAST, PIECE = 128 * 1024, 16 * 1024, device.MAX_READ  # bytes that are read and written at once
 QUICK, SLOW = 1.0, 5.0  # seconds for a piece: below the one the next is larger, above the other smaller
@@ -42,13 +42,12 @@ LOCAL = "local"
 Way = tuple[str, ...]  # the names that lead to a file from the top of what is copied; none for the top itself
 
 
-class CopyError(Exception):
-    """It cannot be copied. The text is the hub's; `names` are of files, as a machine told them."""
+class CopyError(Told):
+    """It cannot be copied. The words are names of files, as a machine told them, or what it said."""
 
     def __init__(self, text: str, names: Sequence[str] = ()):
-        super().__init__(text)
         more = [f"and {len(names) - SHOWN} more"] if len(names) > SHOWN else []
-        self.names = "\n".join([device.clean(name, 200) for name in names[:SHOWN]] + more)
+        super().__init__(text, "\n".join([device.clean(name, 200) for name in names[:SHOWN]] + more))
 
 
 @dataclass(frozen=True)
@@ -175,7 +174,7 @@ def _about(side: Side) -> Iterator[None]:
     try:
         yield
     except NotConnected as exc:
-        raise CopyError(f"{side.name}: {exc}") from None
+        raise CopyError(f"{side.name}: {exc}", [exc.words] if exc.words else []) from None
     except RpcError as exc:
         found = trouble(exc, "it could not be looked at")
         raise CopyError(f"{side.name}: {found.problem}", [found.words] if found.words else []) from None
@@ -428,6 +427,7 @@ class Transfer:
                 await target.side.ask(method, path=path, **params)
             except (NotConnected, CopyError) as exc:
                 target.over = str(exc)
+                target.troubles += [exc.words] if exc.words else []
                 return False
             except RpcError as exc:
                 target.refuse(path, exc)

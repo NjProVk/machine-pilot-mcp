@@ -25,7 +25,7 @@ SETTLING = 20.0  # machines call again at least every 15 s: for so long one that
 IDLE = 600.0  # a connection to a server is closed when nobody has needed it for this long
 RETRY_FIRST, RETRY_MAX = 5.0, 60.0  # between two attempts to reach a server that nobody is waiting for
 ATTEMPTS = 5  # to get the answer to one request over a connection that breaks each time
-BUSY_PAUSE = 2.0
+BUSY_PAUSE, BUSY_FOR = 2.0, 120.0
 
 
 @dataclass
@@ -33,8 +33,24 @@ class _Failure:
     """The last attempt to reach a server."""
 
     why: str
+    words: str
     count: int
     until: float  # of time.monotonic: when to try again
+
+
+@dataclass(frozen=True)
+class Away:
+    """A machine that cannot be reached."""
+
+    name: str
+    why: str
+    words: str
+
+
+def tell(away: Sequence[Away]) -> tuple[str, str]:
+    """All of them in a sentence, and what was said about them."""
+    said = [f"{one.name}: {one.words}" for one in away if one.words]
+    return "; ".join(f"{one.name}: {one.why}" for one in away), "\n".join(said)
 
 
 class Machines:
@@ -96,6 +112,7 @@ class Machines:
                 "online": self.online(row.id),
                 "expected": self.expected(row),
                 "problem": self._failures[row.id].why if row.id in self._failures else "",
+                "words": self._failures[row.id].words if row.id in self._failures else "",
             }
             for row in self.seen_by(only)
         ]
@@ -148,8 +165,10 @@ class Machines:
         clean: first remove what was left on it, or fail if that cannot be done."""
         row = self._row(machine_id)
         if clean:
-            link = await self.reach(row, time.monotonic(), patient=False)
-            await link.ask("clean", 60.0)
+            try:
+                await self.ask(row, "clean")
+            except RpcError as exc:
+                raise NotConnected("it refused to be cleaned", exc.message) from None
         self.rows.remove(row)
         self._removed.add(row.id)
         self._failures.pop(row.id, None)
@@ -235,19 +254,23 @@ class Machines:
                 continue
         return link
 
-    async def missing(self, rows: Sequence[Machine]) -> list[str]:
+    async def missing(self, rows: Sequence[Machine]) -> list[Away]:
         """Which of the machines cannot be reached, and why. Those that may be on their way back get their time."""
         found = await asyncio.gather(
             *(self.reach(row, self.back_by(row.id), patient=False) for row in rows), return_exceptions=True
         )
-        return [f"{row.name}: {one}" for row, one in zip(rows, found, strict=True) if isinstance(one, NotConnected)]
+        return [
+            Away(row.name, str(one), one.words)
+            for row, one in zip(rows, found, strict=True)
+            if isinstance(one, NotConnected)
+        ]
 
     async def ask(
         self, row: Machine, method: str, until: float = 0.0, patience: float = 60.0, **params: Any
     ) -> dict[str, Any]:
         """The answer to a request that may be repeated: when the connection breaks, the machine is asked again over
         the next one. A machine that is away may come back until then (of time.monotonic)."""
-        broken = 0
+        broken, began = 0, time.monotonic()
         while True:
             link = await self.reach(row, until or self.back_by(row.id), patient=bool(until))
             try:
@@ -261,6 +284,8 @@ class Machines:
             except RpcError as exc:
                 if exc.code != device.BUSY:
                     raise
+                if time.monotonic() - began > BUSY_FOR:
+                    raise NotConnected("it is busy with other requests") from None
                 await asyncio.sleep(BUSY_PAUSE)
 
     async def fetch(self, row: Machine | None) -> Link | None:
@@ -279,7 +304,7 @@ class Machines:
             if patient and failure is not None and failure.until > time.monotonic():
                 await asyncio.sleep(max(0.0, min(failure.until, until) - time.monotonic()))
                 if time.monotonic() >= until:
-                    raise NotConnected(failure.why)
+                    raise NotConnected(failure.why, failure.words)
                 continue
             dialling, earlier = self._dialling.get(row.id), joined
             joined = dialling is not None
@@ -301,7 +326,7 @@ class Machines:
         except NotConnected as exc:
             count = self._failures[row.id].count + 1 if row.id in self._failures else 1
             pause = min(RETRY_MAX, RETRY_FIRST * 2 ** (count - 1))
-            self._failures[row.id] = _Failure(str(exc), count, time.monotonic() + pause)
+            self._failures[row.id] = _Failure(str(exc), exc.words, count, time.monotonic() + pause)
             self.changed("machines")
             raise
         finally:

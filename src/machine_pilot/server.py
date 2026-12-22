@@ -82,7 +82,7 @@ class State:
         try:
             return await self.hub.call(method, on_progress=on_progress, **params)
         except HubError as exc:
-            raise ToolError(str(exc)) from None
+            raise ToolError(str(exc) + render.framed(exc.words)) from None
 
     async def stop_if_taken_back(self, request_id: str, token: str) -> None:
         if await self.taken_back.by_the_user(request_id):

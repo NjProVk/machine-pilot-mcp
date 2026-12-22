@@ -141,7 +141,7 @@ def test_the_list_of_machines():
     def row(name, **more):
         info = {"system": "Ubuntu 24.04", "shell": "bash", "user": "maria"}
         usual = {"kind": "device", "labels": [], "allows": ["run"], "seen": 0.0}
-        usual.update(online=True, expected=False, problem="")
+        usual.update(online=True, expected=False, problem="", words="")
         return {"name": name, "info": info, **usual, **more}
 
     text = render.machines([row("web1", labels=["web", "prod"]), row("db1", online=False, seen=0.0)], now=7300.0)
@@ -151,11 +151,15 @@ def test_the_list_of_machines():
         "db1 · Ubuntu 24.04 · bash · maria · not connected, last seen 2 hours ago",
     ]
     assert "connecting" in render.machines([row("db1", online=False, expected=True)], now=0.0)
-    servers = [row("web2", kind="ssh", online=False), row("web3", kind="ssh", online=False, problem="No route to host")]
-    assert render.machines(servers, now=0.0).splitlines() == [
+    away = {"problem": "ssh did not get there", "words": "No route to host"}
+    servers = [row("web2", kind="ssh", online=False), row("web3", kind="ssh", online=False, **away)]
+    assert render.machines(servers, now=0.0, mark="7f3a91").splitlines() == [
         "2 machines, 1 not connected",
         "web2 · Ubuntu 24.04 · bash · maria · by ssh, when it is needed",
-        "web3 · Ubuntu 24.04 · bash · maria · not reachable: No route to host",
+        "web3 · Ubuntu 24.04 · bash · maria · not reachable: ssh did not get there",
+        "[output 7f3a91]",
+        "web3: No route to host",
+        "[end 7f3a91]",
     ]
     assert "read only" in render.machines([row("db1", allows=["read"])], now=0.0)
     assert "machine_add" in render.machines([], now=0.0)

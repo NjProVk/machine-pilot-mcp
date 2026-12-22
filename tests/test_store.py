@@ -95,3 +95,10 @@ def test_what_a_machine_says_is_kept_short_and_plain():
     assert len(info["user"]) <= 64 and "\n" not in info["user"] and info["shell"] == "sh"
     assert info["encoding"] == "cp866" and info["system"] == "" and "x" not in info
     assert store.clean_info("nonsense")["encoding"] == "utf-8"
+
+
+def test_only_encodings_that_a_machine_can_have_are_taken():
+    for given in ("cp1251", "cp866", "utf-8"):
+        assert store.clean_info({"encoding": given})["encoding"] == given
+    for given in ("idna", "rot13", "undefined", "cp99999", "", None, 7):
+        assert store.clean_info({"file_encoding": given})["file_encoding"] == "utf-8"

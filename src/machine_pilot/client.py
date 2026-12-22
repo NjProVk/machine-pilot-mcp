@@ -19,15 +19,20 @@ from machine_pilot_device import RpcError
 
 from . import __version__
 from .hub import API
-from .hub.links import Link, LinkLost, NoAnswer, Progress, Stream
+from .hub.links import Link, LinkLost, NoAnswer, Progress, Refusal, Stream, Told
 
 TRIES = 5
 ANSWER = 180.0  # for an answer to come, beside the time that the request itself allows for something
 PATIENCE = {"pair/answer": 340.0}  # the person at the other machine has five minutes
 
 
-class HubError(Exception):
+class HubError(Told):
     """The hub refused, or there is no hub to ask. The text is for whoever asked."""
+
+    @property
+    def whole(self) -> str:
+        """For a person, who can tell the two voices apart."""
+        return f"{self}: {self.words}" if self.words else str(self)
 
 
 def is_newer(one: str, other: str) -> bool:
@@ -117,7 +122,7 @@ class HubClient:
                         ) from None
                     continue  # the next hub is asked the same
                 except RpcError as exc:
-                    raise HubError(exc.message) from None
+                    raise HubError(exc.message, exc.words if isinstance(exc, Refusal) else "") from None
         finally:
             self._progress.pop(key, None)
         raise HubError(f"the hub ended {TRIES} times while it was asked. What it wrote is in {self.folder / 'hub.log'}")

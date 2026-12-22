@@ -23,8 +23,8 @@ from machine_pilot_device import RpcError
 
 from . import copies
 from .copies import CopyError, Side, Target, Transfer
-from .links import LinkLost, NoAnswer, NotConnected, Progress
-from .machines import BUSY_PAUSE, Machines
+from .links import LinkLost, NoAnswer, NotConnected, Progress, Told
+from .machines import BUSY_PAUSE, Machines, tell
 from .output import BUDGET, HEAD, decode, head_of, plain, shares, tail_of
 from .store import Journal, Machine
 
@@ -37,7 +37,7 @@ FOREVER = float("inf")
 COMMAND_SHOWN = 2000
 
 
-class CallError(Exception):
+class CallError(Told):
     """The call cannot be done. The text is for whoever made it."""
 
 
@@ -76,12 +76,14 @@ class Part:
 
         def number(key: str) -> float:
             value = status.get(key)
-            return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else 0
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 1 << 53:
+                return value
+            return 0
 
         self.state = "ended" if status.get("state") == "ended" else "running"
         self.reason = device.clean(status.get("reason"), 16) if self.state == "ended" else ""
         code = status.get("exit_code")
-        self.exit_code = code if isinstance(code, int) and not isinstance(code, bool) else None
+        self.exit_code = code if isinstance(code, int) and abs(code) < 1 << 40 else None
         self.error = device.clean(status.get("error") or "", 500)
         self.size, self.seconds = int(number("size")), round(float(number("seconds")), 1)
         self.sha256 = device.clean(status.get("sha256") or "", 64)
@@ -239,7 +241,8 @@ class Calls:
             if cancelled.is_set():
                 raise CallError("the request was cancelled. Nothing was started")
             if reaching.result():
-                raise CallError(f"{'; '.join(reaching.result())}. Nothing was started on any machine")
+                text, words = tell(reaching.result())
+                raise CallError(f"{text}. Nothing was started on any machine", words)
         finally:
             self._preparing.remove((token, cancelled))
             giving_up.cancel()
@@ -407,7 +410,7 @@ class Calls:
         """Until the call is over or the time is up. The work goes on when the one who waits is gone."""
         while not call.over and time.monotonic() < until:
             work = self._work.get(call.number)
-            if work is None:
+            if work is None or work.done():
                 break
             pause = min(PROGRESS_EVERY, until - time.monotonic())
             await asyncio.wait({work}, timeout=pause)
@@ -507,7 +510,7 @@ class Calls:
         return side(rows[0]), targets + here
 
     async def _carry_copy(self, call: Call, origin: Side, path: str, targets: list[Target], overwrite: bool) -> None:
-        began, lost = time.monotonic(), ""
+        began, lost, said = time.monotonic(), "", ""
         try:
             try:
                 plan = await copies.survey(origin, path)
@@ -516,7 +519,7 @@ class Calls:
             except CopyError as exc:
                 for part in call.parts:
                     part.skip(f"{exc}. Nothing was copied")
-                    part.words = exc.names
+                    part.words = exc.words
                 return
             for part in call.parts:
                 part.state = "running"
@@ -524,9 +527,9 @@ class Calls:
             try:
                 await Transfer(plan, origin, targets, overwrite).run()
             except NotConnected as exc:
-                lost = f"{origin.name}, where it comes from: {exc}"
+                lost, said = f"{origin.name}, where it comes from: {exc}", exc.words
             for part, target in zip(call.parts, targets, strict=True):
-                part.error, part.words = target.over or lost, target.words
+                part.error, part.words = target.over or lost, target.words or said
                 part.state, part.reason, part.exit_code = "ended", "exit", int(bool(part.error or part.words))
         finally:
             for part in call.parts:

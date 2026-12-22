@@ -59,22 +59,33 @@ def decode(data: bytes, encoding: str) -> str:
     return text
 
 
-_SEQUENCES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)?", re.DOTALL)
+# Colours, and movements of the cursor. They hold numbers and no words, so nothing is lost with them. Other sequences
+# can hold a whole text that a terminal would not show: of those only the characters go that nobody sees.
+_SEQUENCES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_COLOURS = re.compile(r"\x1b\[[0-9;:]*m")
 # Control characters, and those that are not seen or turn the text around: a person would not notice them, and a
 # model would read what they hide. The two joiners stay: words of some languages and many emoji need them.
 _UNSEEN = re.compile(
-    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb"
-    "\U000e0000-\U000e007f]"
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f"
+    "\u2028-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\ufff9-\ufffb\U0001d173-\U0001d17a\U000e0000-\U000e007f]"
 )
+# One of these after a character says how to draw it, as with many emoji. A row of them can hold a message.
+_VARIATIONS = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]+")
+_DRAWN = ("\ufe0e", "\ufe0f")
+
+
+def _written(found: re.Match[str]) -> str:
+    return "".join("<CR>" if char == "\r" else f"<U+{ord(char):04X}>" for char in found[0])
 
 
 def visible(text: str) -> str:
     """The text of a file as it is, without colours, and with whatever else nobody would see written out."""
-    text = _SEQUENCES.sub("", text).replace("\r\n", "\n")
-    return _UNSEEN.sub(lambda found: "<CR>" if found[0] == "\r" else f"<U+{ord(found[0]):04X}>", text)
+    text = _UNSEEN.sub(_written, _COLOURS.sub("", text).replace("\r\n", "\n"))
+    return _VARIATIONS.sub(lambda found: found[0] if found[0] in _DRAWN else _written(found), text)
 
 
 def plain(text: str) -> str:
     """The text as it would look when the command was done: no colours, and of a progress bar only its last state."""
-    lines = _SEQUENCES.sub("", text).split("\n")
+    text = _VARIATIONS.sub(lambda found: found[0] if found[0] in _DRAWN else "", _SEQUENCES.sub("", text))
+    lines = text.replace("\u2800", " ").split("\n")
     return "\n".join(_UNSEEN.sub("", line.rstrip("\r").rpartition("\r")[2]) for line in lines)

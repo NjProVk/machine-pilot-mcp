@@ -249,7 +249,9 @@ def _ssh(found: dict[str, Any], servers: list[dict[str, Any]]) -> Iterator[Findi
 
 def _server(row: dict[str, Any], tried: dict[str, Any]) -> Finding:
     if tried["problem"]:
-        return Finding(PROBLEM, f"{row['name']}: {tried['problem']}")
+        return Finding(
+            PROBLEM, f"{row['name']}: {tried['problem']}" + (f": {tried['words']}" if tried["words"] else "")
+        )
     return Finding(OK, f"{row['name']} answers over ssh, after {render.duration(tried['seconds'])}")
 
 

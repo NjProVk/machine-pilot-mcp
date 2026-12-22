@@ -23,6 +23,23 @@ FLUSH = 2.0  # what was said last may still leave after a link was closed
 Progress = Callable[[int, int, str], None]  # how many are done, of how many, and what is being waited for
 
 
+class Told(Exception):
+    """An error whose text is this program's. `words` came from a machine or a server, or may have: whoever shows them
+    to a model shows them apart."""
+
+    def __init__(self, text: str, words: str = ""):
+        super().__init__(text)
+        self.words = "\n".join(device.clean(line, 300) for line in words.splitlines()[:20])
+
+
+class Refusal(RpcError):
+    """The same on its way to a program that uses the hub."""
+
+    def __init__(self, code: int, message: str, words: str = ""):
+        super().__init__(code, message)
+        self.words = words
+
+
 class LinkLost(ConnectionError):
     """The connection broke. Whether the last request arrived is not known; the text says what happened."""
 
@@ -31,7 +48,7 @@ class NoAnswer(LinkLost):
     """The machine is there and did not answer this request in its time. It may still be at work on it."""
 
 
-class NotConnected(ConnectionError):
+class NotConnected(Told, ConnectionError):
     """The machine is not here. The text says why, or since when."""
 
 
@@ -106,7 +123,10 @@ class Stream:
         await self.send({"jsonrpc": "2.0", "id": number, "result": result})
 
     async def refuse(self, number: Any, exc: RpcError) -> None:
-        await self.send({"jsonrpc": "2.0", "id": number, "error": {"code": exc.code, "message": exc.message}})
+        error: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        if isinstance(exc, Refusal) and exc.words:
+            error["data"] = {"words": exc.words}
+        await self.send({"jsonrpc": "2.0", "id": number, "error": error})
 
     def close(self) -> None:
         """What was written still leaves, but nobody waits for long for a side that does not take it."""
@@ -159,9 +179,10 @@ class Link:
             self._answers.pop(number, None)
         error, result = message.get("error"), message.get("result")
         if isinstance(error, dict):
-            code = error.get("code")
-            text = device.clean(error.get("message"), 500) or "it refused without a word"
-            raise RpcError(code if isinstance(code, int) else device.INTERNAL_ERROR, text)
+            code, data = error.get("code"), error.get("data")
+            text = device.clean(error.get("message"), 1000) or "it refused without a word"
+            words = str(data.get("words") or "") if isinstance(data, dict) else ""
+            raise Refusal(code if isinstance(code, int) else device.INTERNAL_ERROR, text, words)
         if not isinstance(result, dict):
             raise RpcError(device.INTERNAL_ERROR, "it answered with something that is not the protocol")
         return result

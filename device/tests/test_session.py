@@ -166,6 +166,13 @@ def test_a_wrong_request_is_answered_and_harms_nothing(hub, program, method, par
     assert caller.ask(2, "ping")["result"] == {}
 
 
+@pytest.mark.parametrize("value", [b"NaN", b"Infinity", b"-Infinity", b"1e400", b"-1e400"])
+def test_numbers_that_are_none_are_not_taken(value):
+    # Python would read them, and whoever counts with them would fail far from here.
+    with pytest.raises(ValueError):
+        device.decode(b'{"size": ' + value + b"}\n")
+
+
 @pytest.mark.parametrize(
     "garbage",
     [b"GET / HTTP/1.1\r\n\r\n", b"[1, 2]\n", b"\x00\xff\xfe\n", b'{"id": 1, "met', b"x" * (device.MAX_LINE + 2)],

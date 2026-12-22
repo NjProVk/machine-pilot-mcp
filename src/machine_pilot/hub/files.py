@@ -21,8 +21,8 @@ import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
 from .. import render
-from .links import NotConnected
-from .machines import Machines
+from .links import NotConnected, Told
+from .machines import Away, Machines, tell
 from .output import decode, head_of, shares, visible
 from .store import Journal, Machine
 
@@ -42,7 +42,7 @@ _PROBLEMS = {
 Ask = Callable[..., Awaitable[dict[str, Any]]]
 
 
-class FileError(Exception):
+class FileError(Told):
     """It cannot be done. The text is for whoever asked."""
 
 
@@ -73,14 +73,21 @@ class _Seen:
     encoding: str = "utf-8"
     sha256: str = ""
 
-    def show(self, room: int) -> dict[str, Any]:
+    def _cut(self, room: int) -> tuple[bytes, str]:
         data = head_of(self.data, room)
+        if len(data) < len(self.data) + self.after and b"\n" in data:
+            data = data[: data.rfind(b"\n") + 1]  # a line that is not here to its end begins the next answer
+        text = decode(data, self.encoding)
+        return data, visible(text.removeprefix("\ufeff") if self.first == 1 else text)
+
+    def show(self, room: int) -> dict[str, Any]:
+        data, text = self._cut(room)
+        while len(text) > 2 * room + 200 and room > 100:  # what nobody sees is long when it is written out
+            room //= 2
+            data, text = self._cut(room)
         more = len(data) < len(self.data) + self.after
-        if more and b"\n" in data:  # a line that is not here to its end begins the next answer
-            data = data[: data.rfind(b"\n") + 1]
         count = data.count(b"\n") + (bool(data) and not data.endswith(b"\n"))
         last = None if self.first is None else self.first + count - 1
-        text = decode(data, self.encoding)
         return {
             "kind": self.kind,
             "size": self.size,
@@ -90,7 +97,7 @@ class _Seen:
             "more": more,
             "cut": more and bool(data) and not data.endswith(b"\n"),  # in the middle of a very long line
             "sha256": self.sha256,
-            "text": visible(text.removeprefix("\ufeff") if self.first == 1 else text),
+            "text": text,
         }
 
 
@@ -103,8 +110,11 @@ def _first_lines(data: bytes, count: int) -> bytes:
     return data[: end + 1]
 
 
+_CONTROL = re.compile(rb"[\x00-\x08\x0e-\x1a\x1c-\x1f\x7f]")  # what no text has much of
+
+
 def _number(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1 << 53 else None
 
 
 def content_of(answer: dict[str, Any]) -> bytes:
@@ -123,7 +133,10 @@ def _entry(entry: Any) -> bytes:
         return f"{name}/\n".encode()
     if kind != "file":
         return f"{name} ({'link' if kind == 'link' else 'special'})\n".encode()
-    at = time.strftime("%Y-%m-%d %H:%M", time.localtime(modified)) if isinstance(modified, (int, float)) else ""
+    try:
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(modified))
+    except (OSError, OverflowError, TypeError, ValueError):  # such as a time before 1970, on Windows
+        at = ""
     return f"{name}  {render.size(_number(given.get('size')) or 0)}  {at}\n".encode()
 
 
@@ -232,11 +245,12 @@ class Files:
                 data = b"".join(_entry(entry) for entry in listed)
                 return _Seen("folder", size, data, offset + 1, size, after, "utf-8")
             data = content_of(answer)
-            if b"\0" in data:
+            if b"\0" in data or len(_CONTROL.findall(data)) > len(data) / 10:
                 told = await ask("file/read", path=path, limit=0, digest=True, patience=PATIENCE)
-                return _Seen("binary", size, sha256=device.clean(told.get("sha256") or "", 64))
+                digest = str(told.get("sha256"))
+                return _Seen("binary", size, sha256=digest if re.fullmatch("[0-9a-f]{64}", digest) else "")
         except NotConnected as exc:
-            return Trouble(str(exc))
+            return Trouble(str(exc), exc.words)
         except RpcError as exc:
             return trouble(exc, "it could not be read")
         number, lines = _number(answer.get("line")), _number(answer.get("lines"))
@@ -299,18 +313,24 @@ class Files:
             raise FileError(f"{', '.join(refused)}: {_PROBLEMS[device.NOT_ALLOWED]}. {nothing}")
         away = await self.machines.missing(rows)
         if away:
-            raise FileError(f"{'; '.join(away)}. {nothing}")
+            text, words = tell(away)
+            raise FileError(f"{text}. {nothing}", words)
 
     async def _edit(
         self, rows: Sequence[Machine], path: str, edits: Sequence[tuple[str, str]]
     ) -> list[tuple[bytes, str]]:
         found = await asyncio.gather(*(self._edited(row, path, edits) for row in rows))
-        wrong = [f"{row.name}: {one}" for row, one in zip(rows, found, strict=True) if isinstance(one, str)]
+        wrong = [
+            Away(row.name, one.problem, one.words)
+            for row, one in zip(rows, found, strict=True)
+            if isinstance(one, Trouble)
+        ]
         if wrong:
-            raise FileError(f"{'; '.join(wrong)}. Nothing was changed on any machine")
-        return [one for one in found if not isinstance(one, str)]
+            problems, words = tell(wrong)
+            raise FileError(f"{problems}. Nothing was changed on any machine", words)
+        return [one for one in found if not isinstance(one, Trouble)]
 
-    async def _edited(self, row: Machine, path: str, edits: Sequence[tuple[str, str]]) -> tuple[bytes, str] | str:
+    async def _edited(self, row: Machine, path: str, edits: Sequence[tuple[str, str]]) -> tuple[bytes, str] | Trouble:
         """The file with the changes made and the digest of what it was before, or why that is not possible."""
         try:
             before = await self._whole(row, path)
@@ -319,13 +339,15 @@ class Files:
             try:
                 return mark + after.encode(encoding), hashlib.sha256(before).hexdigest()
             except UnicodeEncodeError:
-                return f"the new text has characters that {encoding}, the encoding of this file, does not have"
+                return Trouble(f"the new text has characters that {encoding}, the encoding of this file, does not have")
         except UnicodeDecodeError:
-            return "it is not text"
-        except (NotConnected, FileError, ValueError) as exc:
-            return str(exc)
+            return Trouble("it is not text")
+        except (NotConnected, FileError) as exc:
+            return Trouble(str(exc), exc.words)
+        except ValueError as exc:
+            return Trouble(str(exc))
         except RpcError as exc:
-            return trouble(exc, "it could not be read").problem
+            return trouble(exc, "it could not be read")
 
     async def _whole(self, row: Machine, path: str) -> bytes:
         ask, data = self._asking(row), b""
@@ -344,7 +366,8 @@ class Files:
         try:
             answer = await send(ask, path, data, if_sha256=before)
         except NotConnected as exc:
-            return Trouble(f"{exc}. Whether the file was written is not known: read it when the machine is back")
+            text = f"{exc}. Whether the file was written is not known: read it when the machine is back"
+            return Trouble(text, exc.words)
         except RpcError as exc:
             return trouble(exc, "it could not be written")
         result = answer.get("result")

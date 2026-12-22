@@ -266,7 +266,7 @@ class Ssh:
                 self._sessions = {one for one in self._sessions if not one.over} | {session}
                 return session
             code, errors = await session.end()
-            failure = Unreachable(explain(target, code, errors, session.noise, found))
+            failure = Unreachable(*explain(target, code, errors, session.noise, found))
             if code in (255, NO_PYTHON, None) or session.start:
                 raise failure  # ssh itself failed, or the server said clearly what is missing
             if index == 0:
@@ -350,39 +350,36 @@ class Ssh:
         await asyncio.gather(*(session.end() for session in self._sessions), return_exceptions=True)
 
 
-def explain(target: Target, code: int | None, errors: str, noise: str, found: agent.Agent) -> str:
-    """Why a server was not reached, in words that help."""
+def explain(target: Target, code: int | None, errors: str, noise: str, found: agent.Agent) -> tuple[str, str]:
+    """Why a server was not reached, in words that help, and what ssh said last. That may be the server speaking: what
+    a server writes to its error output comes out here among the words of ssh itself."""
     lines = [line for line in (errors.strip() or noise.strip()).splitlines() if line.strip()]
-    last = device.clean(lines[-1], 300) if lines else ""
+    last = lines[-1] if lines else ""
     if "REMOTE HOST IDENTIFICATION HAS CHANGED" in errors:
         return (
             f"the key of {target.host} has changed since this computer saw it last. The server was set up anew, or "
             f"something stands between the two. Connect by hand and read what ssh says: {target.by_hand()}"
-        )
+        ), ""
     if "Host key verification failed" in errors:
         return (
             f"this computer does not know {target.host} yet. Connect to it once by hand, compare the fingerprint and "
             f"say yes: {target.by_hand()}"
-        )
+        ), ""
     if "Permission denied" in errors:
-        words = f"{last} It has to work without typing anything: {target.by_hand()}"
+        text = f"ssh was not let in. It has to work without typing anything: {target.by_hand()}"
         if found.where == "none":
-            words += (
+            text += (
                 f". No ssh agent was found: if the key has a passphrase, run `{device.HUB_PROGRAM} list` once in a "
                 "terminal, or write IdentityAgent into ~/.ssh/config"
             )
         if found.where == "windows":
-            words += ". A key with a passphrase has to be in the agent of Windows: the service ssh-agent, then ssh-add"
-        return words
+            text += ". A key with a passphrase has to be in the agent of Windows: the service ssh-agent, then ssh-add"
+        return text, last
     if code == NO_PYTHON:
         return (
             f"{target.host} has no Python 3.8 or newer. Install one there, such as: sudo apt install python3 (Debian, "
             "Ubuntu), sudo dnf install python3.12 (Red Hat, Fedora)"
-        )
+        ), ""
     if code == 255:
-        return last or "ssh could not connect and did not say why"
-    return (
-        f'the program could not be started there. The server said: "{last}"'
-        if last
-        else (f"the program could not be started there (code {code})")
-    )
+        return ("ssh did not get there" if last else "ssh did not get there and did not say why"), last
+    return "the program could not be started there" + ("" if last else f" (code {code})"), last

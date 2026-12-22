@@ -307,11 +307,19 @@ def encode(message: Dict[str, Any]) -> bytes:
     return (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "replace")
 
 
+def _number_of(text: str) -> float:
+    """Python would also read NaN, Infinity and 1e400. Whoever counts with those fails far from here."""
+    value = float(text)
+    if value - value != 0:
+        raise ValueError("%s is not a number" % text[:20])
+    return value
+
+
 def decode(line: bytes) -> Dict[str, Any]:
     if len(line) > MAX_LINE:
         raise ValueError("a message longer than %d bytes" % MAX_LINE)
     try:
-        value = json.loads(line.decode("utf-8"))
+        value = json.loads(line.decode("utf-8"), parse_constant=_number_of, parse_float=_number_of)
     except RecursionError:
         raise ValueError("a message nested too deeply") from None
     if not isinstance(value, dict):

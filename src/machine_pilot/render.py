@@ -96,8 +96,11 @@ def groups(call: dict[str, Any]) -> Iterator[Group]:
         )
 
 
-def framed(words: str, mark: str, about: str = "") -> str:
+def framed(words: str, mark: str = "", about: str = "") -> str:
     """The words of a machine between two marks. It cannot know the number in them, so it cannot end its part."""
+    if not words:
+        return ""
+    mark = mark or secrets.token_hex(3)
     return f"\n[output {mark}{about}]\n{words}{'' if words.endswith(chr(10)) else chr(10)}[end {mark}]"
 
 
@@ -211,7 +214,7 @@ def _copy(call: dict[str, Any], mark: str) -> str:
         together.setdefault((arrival(call, part), part["words"]), []).append(part)
     for (_, words), parts in together.items():
         how = arrival(call, parts[0], max(part["seconds"] for part in parts))
-        texts.append(f"{', '.join(part['name'] for part in parts)} · {how}" + (framed(words, mark) if words else ""))
+        texts.append(f"{', '.join(part['name'] for part in parts)} · {how}" + framed(words, mark))
     if call["left_out"]:
         texts.append(f"{_count(call['left_out'], 'link or special file was', 'links or special files were')} left out.")
     if any(part["state"] in ("waiting", "running") for part in call["parts"]):
@@ -232,10 +235,10 @@ def files(result: dict[str, Any], mark: str = "") -> str:
     for (shown, problem, words), names in together.items():
         header = f"{', '.join(names)} · {path} · "
         if shown is None:
-            texts.append(header + problem + (framed(words, mark) if words else ""))
+            texts.append(header + problem + framed(words, mark))
             continue
         seen = result["shown"][shown]
-        texts.append(header + _about(seen) + (framed(seen["text"], mark) if seen["text"] else "") + _further(seen))
+        texts.append(header + _about(seen) + framed(seen["text"], mark) + _further(seen))
     return "\n\n".join(texts)
 
 
@@ -282,7 +285,7 @@ def written(result: dict[str, Any], mark: str = "") -> str:
             how = "unchanged: it had this content already"
         together.setdefault((part["problem"] or how, part["words"]), []).append(part["name"])
     return "\n\n".join(
-        f"{', '.join(names)} · {result['path']} · {how}" + (framed(words, mark) if words else "")
+        f"{', '.join(names)} · {result['path']} · {how}" + framed(words, mark)
         for (how, words), names in together.items()
     )
 
@@ -306,7 +309,7 @@ def standing(row: dict[str, Any], now: float) -> tuple[str, bool]:
     return f"not connected, last seen {ago(now - row['seen'])}", True
 
 
-def machines(rows: list[dict[str, Any]], now: float, label: str = "") -> str:
+def machines(rows: list[dict[str, Any]], now: float, label: str = "", mark: str = "") -> str:
     if not rows:
         if label:
             return f"No machine has the label {label}."
@@ -321,4 +324,5 @@ def machines(rows: list[dict[str, Any]], now: float, label: str = "") -> str:
             words.append("read only: its owner allows no commands and no changes")
         words.append(standing(row, now)[0])
         lines.append(" · ".join(word for word in words if word))
-    return "\n".join(lines)
+    said = [f"{row['name']}: {row['words']}" for row in rows if row["words"] and not row["online"]]
+    return "\n".join(lines) + framed("\n".join(said), mark)

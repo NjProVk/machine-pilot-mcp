@@ -29,10 +29,9 @@ from ..selection import SelectionError
 from . import API
 from .calls import CallError
 from .files import BUDGET as FILES_BUDGET
-from .files import FileError
-from .links import LinkLost, NotConnected, Progress, Stream
+from .links import LinkLost, NotConnected, Progress, Refusal, Stream, Told
 from .output import BUDGET
-from .pairing import WINDOW_SECONDS, NoRequest
+from .pairing import WINDOW_SECONDS
 from .service import Hub, PortError
 from .ssh import Target
 from .store import Machine
@@ -286,11 +285,11 @@ class Control:
         number, name = message.get("id"), message.get("method")
         try:
             result = await self._method(client, name)(client, Params(message.get("params", {})))
-        except LinkLost:
-            return
         except RpcError as exc:
             refusal = exc
-        except (SelectionError, CallError, FileError, NoRequest, NotConnected, PortError, ValueError) as exc:
+        except Told as exc:
+            refusal = Refusal(REFUSED, str(exc), exc.words)
+        except (SelectionError, LinkLost, PortError, ValueError) as exc:  # LinkLost: the one to a machine
             refusal = RpcError(REFUSED, str(exc))
         except Exception:
             log.exception("%s failed", name)
@@ -351,12 +350,12 @@ class Control:
 
     async def _try(self, client: Client, params: Params) -> dict[str, Any]:
         """Reach a machine now, or say why that does not work."""
-        began, problem = time.monotonic(), ""
+        began, problem, words = time.monotonic(), "", ""
         try:
             await self.hub.machines.reach(self._one(client, params), began, patient=False)
         except NotConnected as exc:
-            problem = str(exc)
-        return {"problem": problem, "seconds": round(time.monotonic() - began, 2)}
+            problem, words = str(exc), exc.words
+        return {"problem": problem, "words": words, "seconds": round(time.monotonic() - began, 2)}
 
     async def _introduce(self, client: Client, params: Params) -> dict[str, Any]:
         client.name = device.clean(params.text("name"), 60)

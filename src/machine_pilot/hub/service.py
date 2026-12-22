@@ -231,7 +231,7 @@ class Hub:
         return request
 
     async def _add_when_agreed(self, request: Request) -> None:
-        machine, why = None, "nobody answered in time"
+        machine, why, words = None, "nobody answered in time", ""
         try:
             async with asyncio.timeout(REQUEST_SECONDS):
                 yes = await asyncio.shield(request.answer)
@@ -241,10 +241,12 @@ class Hub:
                 why = f"it was added as {machine.name}"
         except TimeoutError:
             pass
-        except (NotConnected, ValueError) as exc:
+        except NotConnected as exc:
+            why, words = str(exc), exc.words
+        except ValueError as exc:
             why = str(exc)
         finally:
-            self.pairing.finish(request, why, machine)
+            self.pairing.finish(request, why, machine, words)
 
     async def remove(self, machine_id: str, by: str = "", clean: bool = False) -> Machine:
         return await self.machines.remove(machine_id, by, clean)

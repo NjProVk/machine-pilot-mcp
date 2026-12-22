@@ -552,3 +552,16 @@ async def test_the_journal_tells_each_end_once_and_at_once(hub, programs):
         await hub.calls.read(job)
     await until(lambda: not hub.calls._work)  # whoever followed the commands has seen their end by now
     assert ends() == [("j1", "exit"), ("j2", "stopped")]
+
+
+# A machine that says impossible things ------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "lie", [{"size": 10**400}, {"seconds": 1e308}, {"size": -1}, {"exit_code": 10**400}, {"error": 5}]
+)
+async def test_one_machine_does_not_spoil_the_answer_of_the_others(hub, programs, monkeypatch, lie):
+    odd, _ = await paired(hub, programs, "odd")
+    await paired(hub, programs, "web1")
+    read = odd.device.machine.jobs.read
+    monkeypatch.setattr(odd.device.machine.jobs, "read", lambda *all, **more: {**read(*all, **more), **lie})
+    result = await hub.calls.run("echo hello", ["all"], wait=30)
+    assert states(result)["web1"] == ("ended", "exit", 0) and render.call(result) and render.jobs([result], 0.0)

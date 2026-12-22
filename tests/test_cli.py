@@ -167,7 +167,7 @@ async def test_the_list_tells_servers_apart(typed, hub, servers):
     assert await typed("run", "web1", "hostname").end() == 1
     command = typed("list")
     assert await command.end() == 0 and re.search(r"^web1 +not reachable ", command.out, re.MULTILINE)
-    assert "web1: ssh: connect to host web1 port 22: No route to host" in command.out
+    assert "web1: ssh did not get there: ssh: connect to host web1 port 22: No route to host" in command.out
 
 
 async def test_a_terminal_tells_the_hub_where_its_agent_is(typed, hub, monkeypatch):

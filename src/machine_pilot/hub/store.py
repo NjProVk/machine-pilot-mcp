@@ -130,8 +130,12 @@ def clean_info(given: Any) -> dict[str, str]:
         info["shell"] = "sh"
     for key in ("encoding", "file_encoding"):
         try:
+            if not re.fullmatch(
+                r"utf-8|cp[0-9]{3,5}", info[key]
+            ):  # Python knows others, which are no encodings of text
+                raise LookupError
             "".encode(info[key])
-        except (LookupError, ValueError):
+        except LookupError:
             info[key] = "utf-8"
     return info
 

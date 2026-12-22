@@ -6,6 +6,7 @@
     machine-pilot-device pair mp1:...     pair with the line that computer shows (over a VPN, on a server)
     machine-pilot-device code             show a code to pair by: type it there, or give the agent there
                                           a screenshot of it
+    machine-pilot-device autostart on     start this program with the machine from now on
     machine-pilot-device status           what this machine is paired with and what it allows
     machine-pilot-device forget           erase the pairing
 
@@ -49,10 +50,12 @@ import ipaddress
 import json
 import os
 import platform
+import plistlib
 import queue
 import random
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -66,6 +69,7 @@ import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Set, Tuple, TypeVar
+from xml.sax.saxutils import escape
 
 if sys.platform == "win32":
     import ctypes
@@ -86,6 +90,7 @@ HOME_VARIABLE = "MACHINE_PILOT_HOME"
 HOME_FOLDER = ".machine-pilot"
 
 CODE_FILE = "machine-pilot-code.txt"
+PROGRAM_FILE = "machine_pilot_device.py"
 RELEASE = "https://github.com/NjProVk/machine-pilot-mcp/releases/latest"
 
 DEFAULT_PORT = 47900
@@ -342,6 +347,9 @@ class RpcError(Exception):
 # ==========================================================================================================
 # Files
 # ==========================================================================================================
+LOG_SIZE = 1024 * 1024
+
+
 def state_folder() -> Path:
     """Not under AppData: programs started from a packaged (MSIX) client see a private copy of that."""
     return Path(os.environ.get(HOME_VARIABLE) or Path.home() / HOME_FOLDER).expanduser()
@@ -359,6 +367,18 @@ def write_private(path: Path, text: str) -> None:
     with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
         stream.write(text)
     os.replace(str(temporary), str(path))
+
+
+def append(path: Path, line: str) -> None:
+    """Add a line to a log. When it is long, it becomes the old one, and the old one goes."""
+    try:
+        if path.exists() and path.stat().st_size > LOG_SIZE:
+            os.replace(str(path), str(path) + ".1")
+        handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(handle, "a", encoding="utf-8", errors="replace", newline="\n") as stream:
+            stream.write(line + "\n")
+    except OSError:
+        pass  # a full disk must not stop the work
 
 
 def read_json(path: Path) -> Dict[str, Any]:
@@ -1571,16 +1591,8 @@ class Machine:
         self.say("%s  %-7s  %s" % (time.strftime("%H:%M:%S"), action, clean(detail, 300)))
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         line = json.dumps({"at": now, "action": action, "detail": detail}, ensure_ascii=False)
-        path = self.folder / "journal.log"
         with self._journal:
-            try:
-                if path.exists() and path.stat().st_size > 1024 * 1024:
-                    os.replace(str(path), str(path) + ".1")
-                handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(handle, "a", encoding="utf-8", errors="replace", newline="\n") as stream:
-                    stream.write(line + "\n")
-            except OSError:
-                pass
+            append(self.folder / "journal.log", line)
 
 
 # ==========================================================================================================
@@ -2175,6 +2187,22 @@ class Person:
         return typed[0].decode("utf-8", "replace").strip() if typed else ""
 
 
+class Log(Person):
+    """In the place of the person when the system has started the program: a file that somebody may read later."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+
+    def present(self) -> bool:
+        return False
+
+    def say(self, text: str = "") -> None:
+        super().say(text)
+        with self._lock:
+            append(self.path, "%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+
+
 # ==========================================================================================================
 # The device
 # ==========================================================================================================
@@ -2274,6 +2302,8 @@ class Device:
                 _user() or "this user",
             )
         )
+        if not is_ish():
+            self.person.say("To have this program start with the machine:  %s autostart on" % _how_started())
 
     def pair_by_digits(self) -> None:
         """Both people compare six digits, and both say yes. Without the question on this side any program on
@@ -2670,6 +2700,329 @@ class Device:
 
 
 # ==========================================================================================================
+# Starting with the machine
+# ==========================================================================================================
+SERVICE_WAIT = 5.0
+SERVICE_PAUSE = 60.0
+
+
+class AutostartError(Exception):
+    """It cannot be done here. The text says why, and what else to do."""
+
+
+def _call(*command: str) -> Tuple[int, str]:
+    """Ask a program of the system. Gives its exit code and its words."""
+    try:
+        done = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "%s" % exc
+    encoding = "utf-8"
+    if sys.platform == "win32":
+        encoding = "cp%d" % ctypes.windll.kernel32.GetOEMCP()
+    return done.returncode, done.stdout.decode(encoding, "replace").strip()
+
+
+def _need(*command: str) -> None:
+    code, words = _call(*command)
+    if code:
+        raise AutostartError("`%s` failed (code %d): %s" % (" ".join(command), code, clean(words, 300)))
+
+
+class Starter:
+    """The way in which a system starts a program for its user."""
+
+    called = ""  # what people know it as
+    when = "when you log in"
+    at_once = True  # it can start the program now
+    more = ""
+
+    def on(self, command: List[str]) -> None:
+        raise NotImplementedError
+
+    def off(self) -> None:
+        raise NotImplementedError
+
+    def is_on(self) -> bool:
+        raise NotImplementedError
+
+
+class Systemd(Starter):
+    called = "a user service of systemd"
+
+    def __init__(self) -> None:
+        config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        self.path = Path(config) / "systemd" / "user" / (PROGRAM + ".service")
+
+    @staticmethod
+    def unit(command: List[str]) -> str:
+        def quoted(word: str) -> str:
+            for char, instead in (("\\", "\\\\"), ('"', '\\"'), ("%", "%%"), ("$", "$$")):
+                word = word.replace(char, instead)
+            return '"%s"' % word
+
+        lines = [
+            "[Unit]",
+            "Description=Lets %s on another computer work on this machine" % HUB_PROGRAM,
+            "",
+            "[Service]",
+            "ExecStart=" + " ".join(quoted(word) for word in command),
+            "Restart=on-failure",
+            "RestartSec=10",
+            "# Commands that are running go on when this program is stopped or started anew.",
+            "KillMode=process",
+            "",
+            "[Install]",
+            "WantedBy=default.target",
+            "",
+        ]
+        return "\n".join(lines)
+
+    def on(self, command: List[str]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(self.unit(command), encoding="utf-8")
+        _need("systemctl", "--user", "daemon-reload")
+        _need("systemctl", "--user", "enable", PROGRAM)
+        _need("systemctl", "--user", "restart", PROGRAM)
+        if "Linger=no" in _call("loginctl", "show-user", _user(), "--property=Linger")[1]:
+            self.more = "To have it start with the machine, before anybody logs in, run once:  loginctl enable-linger"
+
+    def off(self) -> None:
+        _call("systemctl", "--user", "disable", "--now", PROGRAM)
+        _unlink(self.path)
+        _call("systemctl", "--user", "daemon-reload")
+
+    def is_on(self) -> bool:
+        return self.path.exists() and _call("systemctl", "--user", "is-enabled", PROGRAM)[0] == 0
+
+
+class Launchd(Starter):
+    called = "an agent of launchd"
+
+    def __init__(self) -> None:
+        self.path = Path(os.path.expanduser("~")) / "Library" / "LaunchAgents" / (PROGRAM + ".plist")
+        self.domain = "gui/%d" % getattr(os, "getuid", lambda: 0)()
+
+    def on(self, command: List[str]) -> None:
+        agent = {
+            "Label": PROGRAM,
+            "ProgramArguments": command,
+            "RunAtLoad": True,
+            "KeepAlive": {"SuccessfulExit": False},
+            "AbandonProcessGroup": True,  # commands that are running go on
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_bytes(plistlib.dumps(agent))
+        _call("launchctl", "bootout", "%s/%s" % (self.domain, PROGRAM))  # an older one, if there is one
+        _need("launchctl", "bootstrap", self.domain, str(self.path))
+
+    def off(self) -> None:
+        _call("launchctl", "bootout", "%s/%s" % (self.domain, PROGRAM))
+        _unlink(self.path)
+
+    def is_on(self) -> bool:
+        return self.path.exists()
+
+
+# For one user, without a limit of three days, and on batteries too: none of that is the default.
+_TASK = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>{about}</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><UserId>{account}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author">
+    <UserId>{account}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>
+  </Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{program}</Command><Arguments>{arguments}</Arguments></Exec></Actions>
+</Task>
+"""
+
+
+class TaskScheduler(Starter):
+    called = "a task of the Task Scheduler"
+
+    @staticmethod
+    def task(command: List[str], account: str) -> bytes:
+        about = "Lets %s on another computer work on this machine" % HUB_PROGRAM
+        values = {
+            "about": about,
+            "account": account,
+            "program": command[0],
+            "arguments": subprocess.list2cmdline(command[1:]),
+        }
+        return _TASK.format(**{name: escape(value) for name, value in values.items()}).encode("utf-16")
+
+    def on(self, command: List[str]) -> None:
+        silent = Path(command[0]).with_name(Path(command[0]).name.replace("python", "pythonw"))
+        if silent.exists():  # the one without a window
+            command = [str(silent), *command[1:]]
+        file = state_folder() / "device" / "task.xml"
+        file.write_bytes(self.task(command, _account()))
+        try:
+            _need("schtasks", "/Create", "/TN", PROGRAM, "/XML", str(file), "/F")
+        finally:
+            _unlink(file)
+        _need("schtasks", "/Run", "/TN", PROGRAM)
+
+    def off(self) -> None:
+        _call("schtasks", "/End", "/TN", PROGRAM)
+        _call("schtasks", "/Delete", "/TN", PROGRAM, "/F")
+
+    def is_on(self) -> bool:
+        return _call("schtasks", "/Query", "/TN", PROGRAM)[0] == 0
+
+
+class TermuxBoot(Starter):
+    called = "a script of Termux:Boot"
+    when = "with the phone"
+    at_once = False
+    more = (
+        "This needs the app Termux:Boot, from the same place as Termux itself. Open it once after installing it. Until "
+        "the next start of the phone, run this program by hand."
+    )
+
+    def __init__(self) -> None:
+        self.path = Path(os.path.expanduser("~")) / ".termux" / "boot" / PROGRAM
+
+    def on(self, command: List[str]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            "#!/data/data/com.termux/files/usr/bin/sh",
+            "termux-wake-lock  # else Android lets it sleep with the screen",
+            "exec " + " ".join(shlex.quote(word) for word in command),
+            "",
+        ]
+        self.path.write_text("\n".join(lines), encoding="utf-8")
+        self.path.chmod(0o700)
+
+    def off(self) -> None:
+        _unlink(self.path)
+
+    def is_on(self) -> bool:
+        return self.path.exists()
+
+
+def _account() -> str:
+    """The user as Windows names them, COMPUTER\\user: in a session of ssh the environment does not have it."""
+    if sys.platform == "win32":
+        size, name = wintypes.ULONG(256), ctypes.create_unicode_buffer(256)
+        if ctypes.WinDLL("secur32").GetUserNameExW(2, name, ctypes.byref(size)):  # NameSamCompatible
+            return name.value
+    return _user()
+
+
+def _starter() -> Optional[Starter]:
+    if sys.platform == "win32":
+        return TaskScheduler()
+    if sys.platform == "darwin":
+        return Launchd()
+    if _system()[0] == "Android":
+        return TermuxBoot()
+    if shutil.which("systemctl") and _call("systemctl", "--user", "show-environment")[0] == 0:
+        return Systemd()
+    return None
+
+
+def _lasting_python() -> str:
+    """The interpreter that will still be there tomorrow. uvx and pipx run this program in an environment that they may
+    remove at any time; what they made it from stays."""
+    if sys.prefix == sys.base_prefix:
+        return sys.executable
+    base = str(getattr(sys, "_base_executable", "") or "")
+    if os.path.exists(base) and Path(sys.prefix) not in Path(base).parents:
+        return base
+    return os.path.realpath(sys.executable)
+
+
+def autostart(action: str, folder: Path) -> str:
+    """`autostart on`, `off` or `status`. Gives what to tell the person."""
+    starter, running = _starter(), folder / "running.lock"
+    program, settings, log = folder / PROGRAM_FILE, folder / "service.json", folder / "service.log"
+    here = " ".join(shlex.quote(word) for word in _service_command(Path(os.path.abspath(__file__)), folder))
+    if starter is None and action != "status":
+        raise AutostartError("this program does not know what starts programs on this system. It is to run:  %s" % here)
+    if action == "status" or starter is None:
+        now = "It is running." if FileLock.held(running) else "It is not running."
+        if starter is None or not starter.is_on():
+            return "Autostart is off. %s" % now
+        return "Autostart is on: %s starts this program %s. %s Its log is %s" % (starter.called, starter.when, now, log)
+    if action == "off":
+        starter.off()
+        _unlink(program)
+        _unlink(settings)
+        return "Autostart is off."
+    if Pairing.load(folder / "pairing.json") is None:
+        raise AutostartError("this machine is not paired yet. Start this program without `autostart` and pair it first")
+    another = FileLock.held(running) and not starter.is_on()
+    try:
+        # A copy of its own: this file may lie in a downloads folder or in a cache.
+        write_private(program, Path(os.path.abspath(__file__)).read_text(encoding="utf-8"))
+        write_private(settings, json.dumps({"path": command_environment().get("PATH", "")}))
+        starter.on(_service_command(program, folder))
+    except (AutostartError, OSError) as exc:
+        starter.off()
+        _unlink(program)
+        _unlink(settings)
+        raise AutostartError("%s" % exc) from None
+    lines = ["From now on this program starts %s: %s, called %s." % (starter.when, starter.called, PROGRAM)]
+    if another:
+        lines.append("It runs already, from a terminal. To use the new one now, end it there and run this once more.")
+    elif starter.at_once:
+        deadline = time.monotonic() + SERVICE_WAIT
+        while not FileLock.held(running) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        lines.append("It is running now." if FileLock.held(running) else "It has not started yet: look into its log.")
+    lines += [starter.more] if starter.more else []
+    return "\n".join([*lines, "Its log is %s" % log])
+
+
+def _how_started() -> str:
+    """How the person here calls this program."""
+    name = os.path.basename(sys.argv[0])
+    if name.endswith(".py"):
+        return "%s %s" % ("python" if sys.platform == "win32" else "python3", name)
+    return ("uvx " if "archive-v0" in Path(sys.prefix).parts else "") + PROGRAM
+
+
+def _service_command(program: Path, folder: Path) -> List[str]:
+    return [_lasting_python(), "-I", str(program), "_service", str(folder.parent)]
+
+
+def _prepare_service(home: Path) -> None:
+    """Programs that the system starts have a bare PATH. Commands are to find what they find in the user's terminal."""
+    os.environ[HOME_VARIABLE] = str(home)
+    known = str(read_json(home / "device" / "service.json").get("path") or "").split(os.pathsep)
+    now = os.environ.get("PATH", "").split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys(place for place in known + now if place))
+
+
+def run_service(home: str) -> int:
+    """`_service HOME`: what the system starts. Gives 0 when it is not to be started again."""
+    _prepare_service(Path(home))
+    folder = make_private(state_folder() / "device")
+    log = Log(folder / "service.log")
+    while True:
+        device = Device(person=log)
+        if device.pairing is None:
+            log.say("This machine is not paired: there is nothing to connect to.")
+            return 0
+        try:
+            device.serve()
+            return 0
+        except Exception:
+            log.say(traceback.format_exc())
+            time.sleep(SERVICE_PAUSE)
+
+
+# ==========================================================================================================
 # The command line
 # ==========================================================================================================
 def _describe(device: Device) -> str:
@@ -2742,6 +3095,8 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     commands.add_parser("pair", help="pair with the line the other computer shows").add_argument("line")
     commands.add_parser("code", help="show a code to pair by")
+    starting = commands.add_parser("autostart", help="start this program with the machine: on, off or status")
+    starting.add_argument("switch", nargs="?", choices=["on", "off", "status"], default="status")
     commands.add_parser("status", help="what this machine is paired with and what it allows")
     commands.add_parser("forget", help="erase the pairing")
     return parser
@@ -2767,6 +3122,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return supervise(Path(arguments[1]))
     if arguments[:1] == ["_pipes"] and len(arguments) == 2:
         return serve_pipes(arguments[1])
+    if arguments[:1] == ["_service"] and len(arguments) == 2:
+        return run_service(arguments[1])
     args = _parser().parse_args(arguments)
     device = Device(hub=args.hub or "", name=args.name, bluetooth=args.bluetooth or "")
     if args.read_only is not None or args.max_timeout is not None:
@@ -2777,6 +3134,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         device.limits.save(device.folder / "limits.json")
     if args.command == "status":
         print(_describe(device))
+        return 0
+    if args.command == "autostart":
+        try:
+            print(autostart(args.switch, device.folder))
+        except AutostartError as exc:
+            print("Autostart is not changed: %s." % ("%s" % exc).rstrip("."))
+            return 1
         return 0
     if args.command == "forget":
         device.forget()

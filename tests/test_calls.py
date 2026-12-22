@@ -356,6 +356,23 @@ async def test_a_machine_that_is_away_cannot_be_stopped_now(hub, programs):
         await hub.calls.stop("j1")
 
 
+async def test_a_command_that_does_not_begin_can_be_given_up(hub, programs, monkeypatch):
+    # The disk of the machine hangs: it is connected, and does not get as far as starting anything.
+    program, _ = await paired(hub, programs, "web1")
+    monkeypatch.setattr(calls, "STOP_WAIT", 0.5)
+    start, go = program.device.machine.jobs.start, threading.Event()
+    monkeypatch.setattr(
+        program.device.machine.jobs, "start", lambda *all, **more: (go.wait(20), start(*all, **more))[1]
+    )
+    await hub.calls.run(SLEEP, ["web1"], wait=0.3)
+    try:
+        with pytest.raises(calls.CallError, match=r"web1.*does not answer"):
+            await hub.calls.stop("j1")
+    finally:
+        go.set()
+    await until(lambda: states(hub.calls.recent()[0])["web1"][1] == "stopped")  # as soon as it could be done
+
+
 # One after the other ------------------------------------------------------------------------------------
 async def test_one_by_one_stops_at_the_first_failure(hub, programs, tmp_path):
     for name in ("a1", "a2", "a3"):

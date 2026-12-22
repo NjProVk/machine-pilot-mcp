@@ -263,6 +263,20 @@ async def test_edits_are_not_sent_a_second_time(folder, monkeypatch):
     assert len(asked) == 6
 
 
+async def test_a_hub_that_takes_too_long_is_not_said_to_have_ended(served, folder, monkeypatch):
+    client = HubClient("a test", folder=folder)
+
+    async def never(*_):
+        await asyncio.sleep(60)
+
+    served._for_all["jobs"] = never
+    monkeypatch.setattr(control, "ANSWER", 0.5)
+    with pytest.raises(HubError, match="the hub is there, but it did not answer jobs"):
+        await client.call("jobs")
+    assert await client.call("status")  # over the same connection
+    await client.close()
+
+
 async def test_a_newer_client_replaces_an_older_hub(connect):
     older = connect("older")
     before = (await older.call("status"))["pid"]

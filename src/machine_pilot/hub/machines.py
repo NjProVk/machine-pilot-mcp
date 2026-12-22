@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import secrets
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,7 @@ from machine_pilot_device import RpcError
 
 from .. import selection
 from ..render import ago
-from .links import Link, LinkLost, NotConnected, Stream, WrongSecret
+from .links import FLUSH, Link, LinkLost, NoAnswer, NotConnected, Stream, WrongSecret
 from .ssh import Session, Ssh, Target
 from .store import Journal, Machine, clean_info, load_machines, save_machines
 
@@ -157,11 +157,7 @@ class Machines:
         self.journal.write("remove", machine=row.name, id=row.id, by=by, clean=clean)
         link_now = self.links.pop(row.id, None)
         if link_now is not None:
-            try:
-                await link_now.stream.tell("revoked")
-            except LinkLost:
-                pass
-            link_now.close("the machine was removed")
+            await _say_last(link_now, "revoked", "the machine was removed")
         return row
 
     def _row(self, machine_id: str) -> Machine:
@@ -191,10 +187,13 @@ class Machines:
         row.info, row.allows = clean_info(session.hello.get("machine")), _allowed(session.hello)
         row.start, row.seen = session.start, time.time()
         self._failures.pop(row.id, None)
-        task = asyncio.create_task(self.stay(row, link))
+        self._keep_task(self.stay(row, link))
+        return link
+
+    def _keep_task(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(work)
         self._stays.add(task)
         task.add_done_callback(self._stays.discard)
-        return link
 
     async def stay(self, row: Machine, link: Link, hello: Any = None) -> None:
         """Keep a machine until its connection ends. hello: the number of the hello that waits for its answer."""
@@ -204,7 +203,7 @@ class Machines:
             if hello is not None:
                 await link.stream.answer(hello, protocol=device.PROTOCOLS[-1])
             if old is not None and old is not link:
-                await _replace(old)
+                self._keep_task(_replace(old))  # which may take a while, when it is frozen
             self.save()
             self._arrivals.set()
             self._arrivals = asyncio.Event()
@@ -253,6 +252,8 @@ class Machines:
             link = await self.reach(row, until or self.back_by(row.id), patient=bool(until))
             try:
                 return await link.ask(method, patience, **params)
+            except NoAnswer as exc:  # to ask again would only make a second one wait there
+                raise NotConnected(f"it is connected, but {exc}") from None
             except LinkLost as exc:
                 broken += 1
                 if broken == ATTEMPTS:
@@ -324,12 +325,19 @@ class Machines:
         await asyncio.gather(*self._stays, *self._dialling.values(), return_exceptions=True)
 
 
-async def _replace(old: Link) -> None:
+async def _say_last(link: Link, word: str, why: str) -> None:
+    """End a link with a word to the machine, if it still takes one."""
     try:
-        await old.stream.tell("replaced")
-    except LinkLost:
-        pass  # usual: the machine came back before the hub noticed that it was gone
-    old.close("the machine connected again")
+        async with asyncio.timeout(FLUSH):
+            await link.stream.tell(word)
+    except (LinkLost, TimeoutError):
+        pass
+    link.close(why)
+
+
+async def _replace(old: Link) -> None:
+    # Usual: the machine came back before the hub noticed that it was gone.
+    await _say_last(old, "replaced", "the machine connected again")
 
 
 def _allowed(params: dict[str, Any]) -> list[str]:

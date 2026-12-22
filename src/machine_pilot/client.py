@@ -19,10 +19,11 @@ from machine_pilot_device import RpcError
 
 from . import __version__
 from .hub import API
-from .hub.links import Link, LinkLost, Progress, Stream
+from .hub.links import Link, LinkLost, NoAnswer, Progress, Stream
 
 TRIES = 5
-PATIENCE = {"pair/answer": 340.0}  # the person at the other machine has five minutes; other answers come sooner
+ANSWER = 180.0  # for an answer to come, beside the time that the request itself allows for something
+PATIENCE = {"pair/answer": 340.0}  # the person at the other machine has five minutes
 
 
 class HubError(Exception):
@@ -105,8 +106,10 @@ class HubClient:
                     params["wait"] = max(0.0, wait - (time.monotonic() - began))
                 link = await self._connected()
                 try:
-                    patience = params.get("wait", 0) + PATIENCE.get(method, 120.0)
+                    patience = params.get("wait", 0) + PATIENCE.get(method, ANSWER)
                     return await link.ask(method, patience=patience, **params)
+                except NoAnswer as exc:
+                    raise HubError(f"the hub is there, but {exc}") from None
                 except LinkLost:
                     if params.get("edits"):  # they fit only once: the next hub would find nothing to change
                         raise HubError(

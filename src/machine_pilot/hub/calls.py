@@ -23,13 +23,14 @@ from machine_pilot_device import RpcError
 
 from . import copies
 from .copies import CopyError, Side, Target, Transfer
-from .links import LinkLost, NotConnected, Progress
+from .links import LinkLost, NoAnswer, NotConnected, Progress
 from .machines import BUSY_PAUSE, Machines
 from .output import BUDGET, HEAD, decode, head_of, plain, shares, tail_of
 from .store import Journal, Machine
 
 FOLLOW = 50.0  # one question about a running job lasts this long
 PROGRESS_EVERY = 5.0
+STOP_WAIT = 15.0  # for a machine that has not answered the start yet
 COME_BACK = 300.0  # how long a rollout, or a copy, waits for a machine that went away in the middle of it
 KEEP_CALLS, KEEP_SECONDS = 200, 7 * 86400
 FOREVER = float("inf")
@@ -631,33 +632,37 @@ class Calls:
         for part in parts:
             if part.state == "waiting":
                 part.skip("stopped before it was started")
-        reached = await asyncio.gather(*(self._stop(part) for part in parts))
+        why = await asyncio.gather(*(self._stop(part) for part in parts))
         self._note(call, *parts)
-        away = [part.name for part, was in zip(parts, reached, strict=True) if not was]
+        away = [f"{part.name}: {one}" for part, one in zip(parts, why, strict=True) if one]
         if away:
-            raise CallError(
-                f"{', '.join(away)}: not connected, so the command goes on there. Try again when it is back"
-            )
+            raise CallError(f"{'; '.join(away)}. The command may go on there. Try again later")
         return await self.show(call, parts, BUDGET)
 
-    async def _stop(self, part: Part) -> bool:
-        """End a part. False when its machine is not there to be told."""
+    async def _stop(self, part: Part) -> str:
+        """End a part. Gives why that was not possible, if it was not."""
         starting = self._starting.get(part.job)
         if starting is not None:
-            await starting.wait()  # a machine can only end what it knows
+            try:
+                async with asyncio.timeout(STOP_WAIT):
+                    await starting.wait()  # a machine can only end what it knows. _start() does it when that comes
+            except TimeoutError:
+                return "it is connected, but does not answer"
         while part.state in ("running", "unknown") or part.left_running:
             link = await self.machines.fetch(self.machines.get(part.machine))
             if link is None:
-                return False
+                return "not connected"
             try:
                 part.take(await link.ask("job/stop", id=part.job))
                 break
+            except NoAnswer:
+                return "it is connected, but does not answer"
             except LinkLost:
                 continue
             except RpcError as exc:
                 self._refused(part, exc)
                 break
-        return True
+        return ""
 
     async def cancel(self, token: str, by: str = "") -> None:
         """The client took back a request that is still being answered."""

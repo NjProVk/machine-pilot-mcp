@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 
 import machine_pilot_device as device
 import pytest
@@ -170,6 +171,28 @@ async def test_a_break_while_a_file_is_written_does_no_harm(hub, web, monkeypatc
     assert results(result)["web1"] in ("created", "same") and (web["web1"] / "file").read_text() == LINES
     assert len(asked) > len(LINES) / 1000 + 1  # some pieces were sent twice
     assert [path.name for path in web["web1"].iterdir()] == ["file"]
+
+
+async def test_a_file_that_never_comes_holds_up_nothing_else(hub, web, monkeypatch):
+    # Such as one on a disk of the network that is gone. It is told once, and the connection stays.
+    monkeypatch.setattr(files, "PATIENCE", 0.5)
+    asked, answer, over = [], AtHome.answer, threading.Event()
+
+    def hanging(self, method, params):
+        if params["path"] == "gone":
+            asked.append(method)
+            over.wait(20)
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", hanging)
+    (web["web1"] / "here").write_bytes(b"x\n")
+    before = dict(hub.machines.links)
+    try:
+        assert "did not answer" in shown(await hub.files.read(["web1"], "gone"))["problem"]
+        assert shown(await hub.files.read(["web1"], "here"))["text"] == "x\n"
+        assert asked == ["file/read"] and hub.machines.links == before
+    finally:
+        over.set()
 
 
 # Small changes ------------------------------------------------------------------------------------------

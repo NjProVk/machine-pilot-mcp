@@ -27,7 +27,8 @@ from .output import decode, head_of, shares, visible
 from .store import Journal, Machine
 
 BUDGET = 40000  # bytes of files in one answer, for all machines together
-PIECE = device.MAX_READ
+PIECE = 256 * 1024
+PATIENCE = 45.0  # for one answer; a client of the MCP server may give up after a minute
 MOST_EDITED = 8 * 1024 * 1024  # a longer file is not one that a person or a model edits
 
 # What a machine refuses, in the hub's own words. Its own are shown only when these do not say it.
@@ -222,7 +223,7 @@ class Files:
     async def _read(self, row: Machine, path: str, first: int, count: int, budget: int) -> _Seen | Trouble:
         ask, encoding = self._asking(row), row.info.get("file_encoding", "utf-8")
         try:
-            answer = await ask("file/read", path=path, line=first, limit=budget, patience=120.0)
+            answer = await ask("file/read", path=path, line=first, limit=budget, patience=PATIENCE)
             size = _number(answer.get("size")) or 0
             if answer.get("kind") == "folder":
                 entries, offset = answer.get("entries"), _number(answer.get("offset")) or 0
@@ -232,7 +233,7 @@ class Files:
                 return _Seen("folder", size, data, offset + 1, size, after, "utf-8")
             data = content_of(answer)
             if b"\0" in data:
-                told = await ask("file/read", path=path, limit=0, digest=True, patience=120.0)
+                told = await ask("file/read", path=path, limit=0, digest=True, patience=PATIENCE)
                 return _Seen("binary", size, sha256=device.clean(told.get("sha256") or "", 64))
         except NotConnected as exc:
             return Trouble(str(exc))
@@ -329,7 +330,7 @@ class Files:
     async def _whole(self, row: Machine, path: str) -> bytes:
         ask, data = self._asking(row), b""
         while len(data) <= MOST_EDITED:
-            answer = await ask("file/read", path=path, offset=len(data), limit=PIECE)
+            answer = await ask("file/read", path=path, offset=len(data), limit=PIECE, patience=PATIENCE)
             if answer.get("kind") == "folder":
                 raise FileError("it is a folder")
             piece = content_of(answer)

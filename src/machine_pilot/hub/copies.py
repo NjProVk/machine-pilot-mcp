@@ -18,6 +18,7 @@ import posixpath
 import re
 import secrets
 import sys
+import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +30,8 @@ from machine_pilot_device import RpcError
 from .files import Ask, content_of, trouble
 from .links import NotConnected
 
-PIECE = device.MAX_READ
+FIRST, LEAST, PIECE = 128 * 1024, 16 * 1024, device.MAX_READ  # bytes that are read and written at once
+QUICK, SLOW = 1.0, 5.0  # seconds for a piece: below the one the next is larger, above the other smaller
 AT_ONCE = 8  # files on their way, and folders that are looked at, at the same time
 MOST = 20000  # files and folders in one copy
 MOST_REFUSED = 10  # after so many files that a machine did not take it is given up
@@ -336,6 +338,7 @@ class Transfer:
     def __init__(self, plan: Plan, source: Side, targets: Sequence[Target], overwrite: bool):
         self.plan, self.source, self.targets, self.overwrite = plan, source, targets, overwrite
         self._unfinished: dict[str, Way] = {}  # files of which some pieces were sent, by the id of the write
+        self._piece = min(FIRST, PIECE)
 
     async def run(self) -> None:
         """NotConnected when the machine that the files come from is gone."""
@@ -371,27 +374,31 @@ class Transfer:
         if not takers:
             return
         path, identifier = join(self.plan.path, way), f"copy-{secrets.token_hex(8)}"
-        digest, place = hashlib.sha256(), 0
+        digest, place, asked = hashlib.sha256(), 0, self._piece
         self._unfinished[identifier] = way
-        reading = asyncio.create_task(self._read(path, 0))
+        reading = asyncio.create_task(self._read(path, 0, asked))
         try:
             while takers:
+                began = time.monotonic()
                 answer = await reading
                 data = content_of(answer)
+                last = len(data) < asked
                 digest.update(data)
                 piece = {"id": identifier, "offset": place, "data": answer["data"], "overwrite": self.overwrite}
                 piece.update(mode=answer.get("mode"), patience=60.0)
                 place += len(data)
-                if len(data) < PIECE:
+                if last:
                     piece.update(last=True, sha256=digest.hexdigest(), patience=60.0 + place / SLOWEST)
                 else:
-                    reading = asyncio.create_task(self._read(path, place))
+                    asked = self._piece
+                    reading = asyncio.create_task(self._read(path, place, asked))
                 takers = await self._give(takers, way, "file/write", piece)
                 for target in takers:
                     target.tally.size += len(data)
-                    target.tally.files += len(data) < PIECE
-                if len(data) < PIECE:
+                    target.tally.files += last
+                if last:
                     break
+                self._pace(time.monotonic() - began)
             del self._unfinished[identifier]
         except RpcError as exc:  # of the machine it comes from
             if not place:
@@ -402,8 +409,15 @@ class Transfer:
             reading.cancel()
             await asyncio.gather(reading, return_exceptions=True)
 
-    async def _read(self, path: str, place: int) -> dict[str, Any]:
-        return await self.source.ask("file/read", path=path, offset=place, limit=PIECE)
+    def _pace(self, seconds: float) -> None:
+        """Large pieces are fast on a fast line, and on a slow one they hold up everything else that goes over it."""
+        if seconds < QUICK:
+            self._piece = min(self._piece * 2, PIECE)
+        elif seconds > SLOW:
+            self._piece = max(self._piece // 2, min(LEAST, PIECE))
+
+    async def _read(self, path: str, place: int, limit: int) -> dict[str, Any]:
+        return await self.source.ask("file/read", path=path, offset=place, limit=limit)
 
     async def _give(self, takers: Sequence[Target], way: Way, method: str, params: dict[str, Any]) -> list[Target]:
         """Ask all of them for the same. Gives those that did it."""

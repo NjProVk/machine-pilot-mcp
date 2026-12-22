@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+import threading
+import time
 
 import machine_pilot_device as device
 import pytest
@@ -122,6 +124,30 @@ async def test_the_machine_itself_is_no_target(hub, web):
         await copy(hub, "site", "site/copy", to=["web1"])
     result = await copy(hub, "conf", "conf.old", to=["web1"])
     assert tree(web["web1"]) == {"conf": b"x", "conf.old": b"x"}
+
+
+async def test_pieces_are_as_large_as_the_line_takes_in_a_moment(hub, web, monkeypatch):
+    monkeypatch.setattr(copies, "FIRST", 1000)
+    monkeypatch.setattr(copies, "PIECE", 8000)
+    monkeypatch.setattr(copies, "LEAST", 500)
+    grow(web["web1"], big=os.urandom(60000))
+    sizes, answer, slow = [], AtHome.answer, threading.Event()
+
+    def noting(self, method, params):
+        if method == "file/write":
+            sizes.append(len(params["data"]) * 3 // 4)
+            if len(sizes) == 6:
+                slow.set()
+            if slow.is_set() and len(sizes) < 10:
+                time.sleep(0.3)
+        return answer(self, method, params)
+
+    monkeypatch.setattr(AtHome, "answer", noting)
+    monkeypatch.setattr(copies, "QUICK", 0.2)
+    monkeypatch.setattr(copies, "SLOW", 0.25)
+    assert (await copy(hub, "big", "big"))["parts"][0]["exit_code"] == 0
+    assert sizes[0] < 1010 and max(sizes) > 7000 and min(sizes[7:12]) < 4100
+    assert (web["web2"] / "big").read_bytes() == (web["web1"] / "big").read_bytes()
 
 
 # What stands in the way ---------------------------------------------------------------------------------

@@ -12,9 +12,12 @@ import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
 PING_EVERY = 20.0
-SILENCE = 60.0
+SILENCE = 60.0  # after so long without a sign of life a machine is gone
 UNASKED = 1000  # messages that answer nothing, between two pings: whoever sends more of them is cut off
 LONG_REQUESTS = 32  # of the 64 requests a machine takes at once, those that wait for the end of a command
+LARGE = 16 * 1024  # messages from this size on leave one after the other, and small ones pass between them
+STILL_COMING = 4096  # so many bytes in the time that an answer has are part of a long one; a ping has fewer
+FLUSH = 2.0  # what was said last may still leave after a link was closed
 
 
 Progress = Callable[[int, int, str], None]  # how many are done, of how many, and what is being waited for
@@ -22,6 +25,10 @@ Progress = Callable[[int, int, str], None]  # how many are done, of how many, an
 
 class LinkLost(ConnectionError):
     """The connection broke. Whether the last request arrived is not known; the text says what happened."""
+
+
+class NoAnswer(LinkLost):
+    """The machine is there and did not answer this request in its time. It may still be at work on it."""
 
 
 class NotConnected(ConnectionError):
@@ -38,7 +45,9 @@ class Stream:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, address: str, via: str = "network"):
         self._reader, self._writer = reader, writer
         self._buffer = bytearray()
+        self._large = asyncio.Lock()
         self.address, self.via = address, via
+        self.received = self.written = 0  # bytes
 
     async def _line(self, most: int) -> bytes:
         searched = 0
@@ -50,6 +59,7 @@ class Stream:
             if not data:
                 raise LinkLost("the connection was closed")
             self._buffer += data
+            self.received += len(data)
         line = bytes(self._buffer[: end + 1])
         del self._buffer[: end + 1]
         return line
@@ -65,12 +75,29 @@ class Stream:
         except OSError as exc:
             raise LinkLost(str(exc)) from None
 
+    @property
+    def unsent(self) -> int:
+        """Bytes that wait here because the other side, or the line to it, does not take them."""
+        return self._writer.transport.get_write_buffer_size()
+
     async def send(self, message: dict[str, Any]) -> None:
+        """Returns when the message is on its way. It waits before writing, too: whoever does not read must not fill
+        the memory here."""
+        data = device.encode(message)
         try:
-            self._writer.write(device.encode(message))
+            if len(data) >= LARGE:
+                async with self._large:
+                    await self._write(data)
+            else:
+                await self._write(data)
             await self._writer.drain()
         except (OSError, RuntimeError) as exc:
             raise LinkLost(str(exc)) from None
+
+    async def _write(self, data: bytes) -> None:
+        await self._writer.drain()
+        self._writer.write(data)  # in one piece: another message must never come into the middle of it
+        self.written += len(data)
 
     async def tell(self, method: str, **params: Any) -> None:
         await self.send({"jsonrpc": "2.0", "method": method, "params": params})
@@ -82,8 +109,11 @@ class Stream:
         await self.send({"jsonrpc": "2.0", "id": number, "error": {"code": exc.code, "message": exc.message}})
 
     def close(self) -> None:
+        """What was written still leaves, but nobody waits for long for a side that does not take it."""
         try:
             self._writer.close()
+            if self.unsent:
+                asyncio.get_running_loop().call_later(FLUSH, self._writer.transport.abort)
         except (OSError, RuntimeError):
             pass
 
@@ -108,7 +138,8 @@ class Link:
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
 
     async def ask(self, method: str, patience: float = 30.0, **params: Any) -> dict[str, Any]:
-        """The result of a request. RpcError when the machine refuses it, LinkLost when no answer will come."""
+        """The result of a request. RpcError when the machine refuses it, LinkLost when no answer will come, and
+        NoAnswer when none came in time. The time begins when the request has left."""
         if self.why:
             raise LinkLost(self.why)
         number = next(self._numbers)
@@ -118,15 +149,11 @@ class Link:
             self._used = time.monotonic()
         try:
             await self.stream.send({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
-            async with asyncio.timeout(patience):
-                message = await answer
-        except LinkLost as exc:
-            del self._answers[number]  # nobody waits for it now
-            self.close(str(exc))  # at once: whoever asks again must not get this link again
+            message = await self._answered(answer, method, patience)
+        except NoAnswer:
             raise
-        except TimeoutError:
-            # A machine that is there answers in time. Starting over is safe: every request can be repeated.
-            self.close(f"it did not answer {method} in {patience:.0f} s")
+        except LinkLost as exc:
+            self.close(str(exc))  # at once: whoever asks again must not get this link again
             raise LinkLost(self.why) from None
         finally:
             self._answers.pop(number, None)
@@ -138,6 +165,17 @@ class Link:
         if not isinstance(result, dict):
             raise RpcError(device.INTERNAL_ERROR, "it answered with something that is not the protocol")
         return result
+
+    async def _answered(self, answer: asyncio.Future[dict[str, Any]], method: str, patience: float) -> dict[str, Any]:
+        """The time begins anew while the machine is sending: a long answer takes long on a slow line."""
+        for _ in range(20):
+            heard = self.stream.received
+            await asyncio.wait({answer}, timeout=patience)
+            if answer.done():
+                return answer.result()
+            if self.stream.received - heard < STILL_COMING:
+                break
+        raise NoAnswer(f"it did not answer {method} within {patience:.0f} s")
 
     async def serve(self) -> None:
         """Hand out the answers until the connection ends."""
@@ -163,15 +201,36 @@ class Link:
             self.close("the connection was closed")
 
     async def _keep(self) -> None:
+        """Ask now and then whether the machine is there. It is gone when for a while nothing came from it and nothing
+        that waits here could leave. How long an answer takes says nothing: before it, much may be on its way."""
+        moved = pinged = time.monotonic()
+        heard = left = 0
+        ping: asyncio.Task[None] | None = None
         try:
             while True:
-                await asyncio.sleep(PING_EVERY)
-                if self._idle and not self._answers and time.monotonic() - self._used > self._idle:
+                await asyncio.sleep(PING_EVERY / 4)
+                now, waiting = time.monotonic(), ping is not None and not ping.done()
+                if self.stream.received > heard or self.stream.written - self.stream.unsent > left:
+                    moved = now
+                heard, left = self.stream.received, self.stream.written - self.stream.unsent
+                if now - moved > SILENCE:
+                    raise LinkLost(f"it was silent for {SILENCE:.0f} s")
+                if self._idle and len(self._answers) == waiting and now - self._used > self._idle:
                     raise LinkLost("nobody needed the connection")
-                await self.ask("ping", SILENCE - PING_EVERY)
-                self._unasked = 0
-        except (LinkLost, RpcError) as exc:
+                if now - pinged >= PING_EVERY and not waiting:
+                    pinged, ping = now, asyncio.create_task(self._ping())
+        except LinkLost as exc:
             self.close(str(exc))
+        finally:
+            if ping is not None:
+                ping.cancel()
+
+    async def _ping(self) -> None:
+        try:
+            await self.ask("ping", SILENCE)
+            self._unasked = 0
+        except (LinkLost, RpcError):
+            pass  # _keep() judges by what moves
 
     def close(self, why: str) -> None:
         if self.why:
@@ -181,3 +240,4 @@ class Link:
         for answer in self._answers.values():
             if not answer.done():
                 answer.set_exception(LinkLost(why))
+                answer.exception()  # whoever asked may have gone already

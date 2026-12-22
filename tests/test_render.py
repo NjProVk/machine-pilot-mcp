@@ -9,7 +9,8 @@ from machine_pilot import render
 
 def part(name, state="ended", reason="exit", exit_code=0, output=0, **more):
     fields = {"error": "", "size": 6, "seconds": 0.42, "left_running": False, "connected": True, "starting": False}
-    return {"name": name, "state": state, "reason": reason, "exit_code": exit_code, "output": output, **fields, **more}
+    how = {"state": state, "reason": reason, "exit_code": exit_code, "output": output, "no_output": ""}
+    return {"name": name, **how, **fields, **more}
 
 
 def output(*texts, size=None):

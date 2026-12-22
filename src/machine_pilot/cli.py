@@ -254,7 +254,7 @@ async def run(hub: HubClient, args: argparse.Namespace) -> int:
         await hub.call("job/cancel", token=token)
         raise
     for group in render.groups(call):
-        say(f"{', '.join(group.names)} · {group.outcome}")
+        say(group.header)
         text = "\n".join(piece["text"].rstrip("\n") for piece in group.output["pieces"]) if group.output else ""
         for words in (group.error, text):
             if words:
@@ -277,6 +277,8 @@ async def _show_as_it_comes(hub: HubClient, call: dict[str, Any]) -> int:
             sys.stdout.flush()
             place = shown["next"]
         if part["state"] in ("ended", "skipped") and place >= size:
+            if part["no_output"]:
+                note(f"[{part['name']}: {part['no_output']}]")
             break
         if part["connected"] != connected:
             connected = part["connected"]

@@ -383,7 +383,9 @@ class Calls:
 
     @staticmethod
     def _refused(part: Part, exc: RpcError) -> None:
-        if exc.code != device.NO_SUCH_JOB:
+        if part.over:
+            part.left_running = False  # how it ended is known, and stays so
+        elif exc.code != device.NO_SUCH_JOB:
             part.fail("lost", exc.message)
         elif part.state == "unknown":
             part.skip("it was never started: the connection broke before the request arrived")
@@ -690,7 +692,7 @@ class Calls:
     async def show(self, call: Call, parts: Sequence[Part], budget: int, offset: int | None = None) -> dict[str, Any]:
         """The call with what its commands wrote, as much as fits. Machines that wrote exactly the same share one
         entry of `outputs`; each text was read from every one of them, so no machine speaks for another."""
-        read: Sequence[_Output | None] = [None] * len(parts)
+        read: Sequence[_Output | str] = [""] * len(parts)
         if call.kind == "run":
             read = await asyncio.gather(*(self._read(part, budget, offset) for part in parts))
         if any(part.over and part.job not in self._told for part in parts):
@@ -699,8 +701,8 @@ class Calls:
         outputs: list[_Output] = []
         described = self._describe(call, parts)
         for part, row, found in zip(parts, described["parts"], read, strict=True):
-            if found is None:
-                row["output"] = None
+            row["output"], row["no_output"] = None, found if isinstance(found, str) else ""
+            if isinstance(found, str):
                 continue
             key = (
                 (part.state, part.reason, part.exit_code, part.error, part.left_running, found)
@@ -715,14 +717,16 @@ class Calls:
         described["outputs"] = [output.show(share) for output, share in zip(outputs, room, strict=True)]
         return described
 
-    async def _read(self, part: Part, budget: int, offset: int | None) -> _Output | None:
-        """As much of a part's output as one answer can hold: its beginning and its end."""
-        if part.state not in ("running", "ended") or part.machine == copies.LOCAL:
-            return None
+    async def _read(self, part: Part, budget: int, offset: int | None) -> _Output | str:
+        """As much of a part's output as one answer can hold: its beginning and its end. When there is none to show,
+        why, unless how the part stands says that already."""
+        if part.state not in ("running", "ended") or part.reason == "failed" or part.machine == copies.LOCAL:
+            return ""
+        away = "its output is on the machine, which is not connected" if part.over else ""
         row = self.machines.get(part.machine)
         link = await self.machines.fetch(row)
         if link is None:
-            return None
+            return away
         encoding = row.info.get("encoding", "utf-8") if row else "utf-8"
         try:
             status = await link.ask("job/read", id=part.job, offset=offset or 0, limit=budget)
@@ -733,11 +737,14 @@ class Calls:
                 rest = part.size - pieces[0].next
                 pieces.append(_piece(await link.ask("job/read", id=part.job, offset=-min(budget, rest), limit=budget)))
         except LinkLost:
-            return None
+            return away
         except RpcError as exc:
-            if exc.code != device.BUSY:
-                self._refused(part, exc)
-            return None
+            if exc.code == device.BUSY:
+                return "the machine is too busy to give its output now"
+            known = part.over
+            self._refused(part, exc)
+            gone = exc.code == device.NO_SUCH_JOB
+            return ("the machine no longer has its output" if gone else "its output could not be read") if known else ""
         return _Output(part.size, part.sha256, encoding, offset is not None, tuple(pieces))
 
 

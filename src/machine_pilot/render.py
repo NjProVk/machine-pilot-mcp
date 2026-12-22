@@ -79,13 +79,18 @@ class Group:
     running: bool
     error: str  # the machines' words
     output: dict[str, Any] | None
+    no_output: str  # why there is none, where that has to be said
+
+    @property
+    def header(self) -> str:
+        return " · ".join([", ".join(self.names), self.outcome] + ([self.no_output] if self.no_output else []))
 
 
 def groups(call: dict[str, Any]) -> Iterator[Group]:
     together: dict[Any, list[dict[str, Any]]] = {}
     for part in call["parts"]:
-        together.setdefault((outcome(part), part["error"], part["output"]), []).append(part)
-    for (_, error, output), parts in together.items():
+        together.setdefault((outcome(part), part["error"], part["output"], part["no_output"]), []).append(part)
+    for (_, error, output, no_output), parts in together.items():
         part = parts[0]
         yield Group(
             [one["name"] for one in parts],
@@ -93,6 +98,7 @@ def groups(call: dict[str, Any]) -> Iterator[Group]:
             part["state"] in ("running", "unknown", "waiting"),
             "" if part["state"] == "skipped" else error,
             None if output is None else call["outputs"][output],
+            no_output,
         )
 
 
@@ -113,9 +119,7 @@ def call(call: dict[str, Any], mark: str = "", offset: int | None = None) -> str
     title = f"{call['job']} on {len(call['parts'])} machines"
     texts = [] if len(found) == 1 else [title]
     for group in found:
-        header = f"{', '.join(group.names)} · {group.outcome}"
-        if len(found) == 1:
-            header = f"{call['job']} · {header}"
+        header = f"{call['job']} · {group.header}" if len(found) == 1 else group.header
         texts.append(header + _between(group, mark, f"{call['job']}/{group.names[0]}", offset))
     running = [name for group in found if group.running for name in group.names]
     if running:

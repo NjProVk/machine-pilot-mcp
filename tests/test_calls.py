@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import shutil
 import threading
 import time
 
 import machine_pilot_device as device
 import pytest
-from bench import paired, until
+from bench import in_thread, paired, until
 from helpers import eventually, python
 
 from machine_pilot import render
@@ -142,6 +143,35 @@ async def test_a_long_command_gives_its_number_and_goes_on(hub, programs, tmp_pa
     ended = await hub.calls.read("j1", wait=30)
     assert states(ended)["web1"] == ("ended", "exit", 0) and text_of(ended) == "early\nlate\n"
     assert (await hub.calls.read("J1/WEB1"))["parts"][0]["name"] == "web1"
+
+
+async def test_a_machine_that_refuses_to_start_says_why(hub, programs):
+    # Its owner has changed the limits a moment ago, or its disk is full: the hub could not know that before.
+    program, _ = await paired(hub, programs, "web1")
+    device.write_private(program.device.folder / "limits.json", '{"read_only": true}')
+    result = await hub.calls.run("echo hi", ["web1"], wait=20)
+    part = result["parts"][0]
+    assert (part["state"], part["reason"]) == ("ended", "failed") and "--read-only" in part["error"]
+    assert "it could not start" in render.call(result) and "--read-only" in render.call(result)
+
+
+async def test_what_is_known_of_an_end_stays(hub, programs):
+    # After seven days the machine no longer has the job. How it ended was written down here.
+    program, _ = await paired(hub, programs, "web1")
+    await hub.calls.run("echo hi", ["web1"], wait=20)
+    shutil.rmtree(program.device.folder / "jobs")
+    result = await hub.calls.read("j1")
+    assert states(result)["web1"] == ("ended", "exit", 0)
+    assert "exit 0" in render.call(result) and "no longer has its output" in render.call(result)
+
+
+async def test_an_output_on_a_machine_that_is_away(hub, programs):
+    program, _ = await paired(hub, programs, "web1")
+    await hub.calls.run("echo hi", ["web1"], wait=20)
+    await in_thread(program.close)
+    await until(lambda: not hub.machines.links)
+    said = render.call(await hub.calls.read("j1"))
+    assert "exit 0" in said and "not connected" in said and "[output" not in said
 
 
 async def test_progress_is_told_while_waiting(hub, programs, monkeypatch):

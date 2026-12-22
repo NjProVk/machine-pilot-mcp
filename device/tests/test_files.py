@@ -1,5 +1,6 @@
 """Files of a machine: read from any place, listed, and written whole or not at all."""
 
+import errno
 import hashlib
 import os
 import stat
@@ -341,6 +342,36 @@ def test_a_file_with_two_names_stays_one_file(files, tmp_path):
     assert (tmp_path / "two").read_bytes() == b"new" and len(list(tmp_path.iterdir())) == 2
 
 
+def test_a_disk_that_fills_up_while_a_file_is_written_over(files, tmp_path, monkeypatch):
+    target = tmp_path / "file"
+    target.write_bytes(b"old")
+    os.link(str(target), str(tmp_path / "other name"))  # so it is written over and not replaced
+
+    def full(*_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(device, "_reserve", full)  # there is no room for it: that is known before anything is lost
+    with pytest.raises(device.RpcError, match="No space left"):
+        write(files, target, LINES, identifier="write-0001")
+    assert target.read_bytes() == b"old" and not left(files)
+    monkeypatch.undo()
+    monkeypatch.setattr(device.shutil, "copyfileobj", full)  # it is gone in the middle of the work all the same
+    with pytest.raises(device.RpcError, match=r"damaged now.*whole in") as refused:
+        write(files, target, LINES, identifier="write-0002")
+    device.Files(files.folder)
+    kept = str(refused.value).rpartition(" whole in ")[2]
+    with open(kept, "rb") as stream:
+        assert stream.read() == LINES
+
+
+def test_room_for_a_longer_file_is_taken_before_it_is_written(tmp_path):
+    with open(str(tmp_path / "file"), "w+b") as stream:
+        stream.write(b"old")
+        device._reserve(stream, 3, 100000)
+        stream.seek(0)
+        assert stream.read(3) == b"old" and os.fstat(stream.fileno()).st_size == 100000
+
+
 @pytest.mark.skipif(os.name == "nt" or not hasattr(os, "getuid") or os.getuid() == 0, reason="needs a common user")
 def test_a_file_in_a_folder_where_nothing_can_be_created(files, tmp_path):
     folder = tmp_path / "etc"
@@ -392,7 +423,7 @@ def test_a_file_that_another_program_holds(files, tmp_path):
     assert (tmp_path / "file").read_bytes() == b"new" and len(list(tmp_path.iterdir())) == 1
 
 
-def test_forgotten_pieces_are_cleared_away(files, tmp_path):
+def test_forgotten_pieces_are_cleared_away(files, tmp_path, monkeypatch):
     one, two, old = tmp_path / "one", tmp_path / "two", time.time() - 2 * 86400
     for folder in (one, two):
         files.write(str(folder / "file"), "write-" + folder.name + "-1", 0, b"abc", False)
@@ -401,10 +432,28 @@ def test_forgotten_pieces_are_cleared_away(files, tmp_path):
     device.Files(files.folder)  # when the program starts, and wherever the file was to go
     assert not forgotten.exists() and fresh.exists() and len(left(files)) == 1
     os.utime(str(fresh), (old, old))
-    files.write(str(one / "file"), "write-three-1", 0, b"abc", False)  # a program may run for months
+    monkeypatch.setattr(device, "SWEEP_EVERY", 0)  # a program may run for months
+    files.write(str(one / "file"), "write-three-1", 0, b"abc", False)
     assert not fresh.exists() and len(left(files)) == 1
     files.drop(str(one / "file"), "write-three-1")  # the hub gave up
     assert not list(one.iterdir()) and not left(files)
+
+
+@pytest.mark.parametrize("identifier", ["write-one-1", "write-long-1"])
+def test_nothing_stays_of_a_file_whose_writing_was_killed(files, tmp_path, monkeypatch, identifier):
+    # Such as by a power cut, however small the file is.
+    def killed(*_):
+        raise KeyboardInterrupt
+
+    if "long" in identifier:
+        files.write(str(tmp_path / "file"), identifier, 0, b"", False)
+    monkeypatch.setattr(files, "_put", killed)
+    with pytest.raises(KeyboardInterrupt):
+        files.write(str(tmp_path / "file"), identifier, 0, b"abc", True, sha256=sha(b"abc"))
+    piece, old = next(tmp_path.iterdir()), time.time() - 2 * 86400
+    os.utime(str(piece), (old, old))
+    device.Files(files.folder)
+    assert not list(tmp_path.iterdir()) and not left(files)
 
 
 def test_a_damaged_note_removes_nothing_but_itself(files, tmp_path):

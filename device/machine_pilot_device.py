@@ -44,6 +44,7 @@ if __name__ == "__main__" and sys.path:
 import argparse
 import base64
 import contextlib
+import errno
 import functools
 import getpass
 import hashlib
@@ -108,6 +109,7 @@ ANSWER_SECONDS = 30.0
 IDLE = 75.0  # the hub pings every 20 s: after this long without a word the connection is dead
 WATCH_EVERY = 3.0  # for what the owner does in another terminal
 ASLEEP = 20.0  # when a look comes so much too late, the machine was asleep
+FORGET_WAIT = 20.0  # for the program that is running to end
 RETRY_FIRST, RETRY_MAX = 1.0, 15.0  # a hub that has just started waits 20 s for the machines it knows
 ASK_EVERY = 2.0
 SEEK_SECONDS = 2.0
@@ -552,8 +554,8 @@ def command_environment() -> Dict[str, str]:
 
 
 class Unbroken:
-    """Work that is worse half done than not done at all: to start a job, to write over a file. Before the program ends
-    it waits for such work, and begins no more of it."""
+    """Work that is worse half done than not done at all: to start a job, to write a file. Before the program ends it
+    waits for such work, and begins no more of it."""
 
     def __init__(self) -> None:
         self._changed, self._running, self._over = threading.Condition(), 0, False
@@ -569,16 +571,23 @@ class Unbroken:
             self._running -= 1
             self._changed.notify_all()
 
-    def finish(self, wait: float = 120.0) -> None:
-        with self._changed:
-            self._over = True
-            self._changed.wait_for(lambda: not self._running, wait)
+    def finish(self, wait: float = 600.0) -> None:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                with self._changed:
+                    self._over = True
+                    self._changed.wait_for(lambda: not self._running, max(0.0, deadline - time.monotonic()))
+                return
+            except (KeyboardInterrupt, SystemExit):
+                continue  # the program is ending already, and this is what it waits for
 
 
 class JobStore:
     """The jobs of this machine, each a folder:
 
         job.json        the command and when it was asked for; written once, by whoever claimed the folder
+        begun           made once: by the supervisor when it starts the command, or by whoever gives it up before
         started.json    the process numbers; written once, by the supervisor
         output.N        the output from byte N on
         stop            asks the supervisor to end the command
@@ -588,8 +597,8 @@ class JobStore:
     The supervisor is this same program in a process of its own, so a job does not notice when the connection
     breaks or the program that started it ends."""
 
-    def __init__(self, folder: Path, unbroken: Optional[Unbroken] = None):
-        self.folder, self._unbroken = folder, unbroken or Unbroken()
+    def __init__(self, folder: Path):
+        self.folder = folder
         self._children: List["subprocess.Popen[bytes]"] = []
         self._file = Path(os.path.abspath(__file__))
         self._source = self._file.read_bytes()
@@ -607,10 +616,17 @@ class JobStore:
         return folder
 
     def start(
-        self, job_id: Any, command: Any, cwd: str = "", stop_after: float = STOP_AFTER, most: float = 0.0
+        self,
+        job_id: Any,
+        command: Any,
+        cwd: str = "",
+        stop_after: float = STOP_AFTER,
+        most: float = 0.0,
+        announce: Callable[[], None] = lambda: None,
     ) -> Dict[str, Any]:
         """Start a command under an id. An id that is known already starts nothing: whoever lost the answer
-        to a start can ask again and learns what became of it. most: the longest its owner lets it run, 0 for ever."""
+        to a start can ask again and learns what became of it. most: the longest its owner lets it run, 0 for ever.
+        announce: called before a command that is new here can run."""
         folder = self._place(job_id)
         if not isinstance(command, str) or not command.strip():
             raise RpcError(INVALID_PARAMS, "the command is empty")
@@ -618,22 +634,29 @@ class JobStore:
             raise RpcError(
                 INVALID_PARAMS, "the command is longer than %d bytes: put it into a file and run that" % MAX_COMMAND
             )
-        make_private(self.folder)
         limits = [seconds for seconds in (stop_after, most) if seconds > 0]
         job = {"command": command, "cwd": cwd, "stop_after": min(limits) if limits else 0, "created": time.time()}
-        with self._unbroken:
+        while True:
+            make_private(self.folder)
             try:
                 folder.mkdir(mode=0o700)  # the claim: of all who ask, one gets past this line, once
+                break
             except FileExistsError:
                 return dict(self.status(job_id), new=False)
-            write_private(folder / "job.json", json.dumps(job))
-            child = self._supervisor(folder)
+            except FileNotFoundError:
+                continue  # another hub has cleaned up here at this very moment
+        announce()
+        write_private(folder / "job.json", json.dumps(job))
+        child = self._supervisor(folder)
         self._prune()
         self._children = [other for other in self._children if other.poll() is None] + [child]
-        deadline = time.monotonic() + START_WAIT
+        deadline, again = time.monotonic() + START_WAIT, True
         while not (folder / "started.json").exists() and not (folder / "ended.json").exists():
-            if child.poll() is not None or time.monotonic() > deadline:
-                if not (folder / "ended.json").exists():
+            if child.poll() is not None and again and not self._file.exists():
+                again = False  # the same, but it took the program away before that process had read it
+                child = self._supervisor(folder)
+            elif child.poll() is not None or time.monotonic() > deadline:
+                if _is_first(folder / "begun"):  # else it has come up just now, and tells the rest itself
                     _write_end(folder, "failed", None, "the supervising process did not start (code %s)" % child.poll())
                 break
             time.sleep(0.01)
@@ -734,22 +757,19 @@ class JobStore:
                 state = self.status(job_id)
         return state
 
-    def stop_all(self) -> None:
+    def stop_all(self, beginning: str = "") -> None:
+        """End the jobs whose ids begin like this."""
         for job in self.list():
-            if job["state"] == "running" or job["left_running"]:
+            if job["id"].startswith(beginning) and (job["state"] == "running" or job["left_running"]):
                 (self.folder / job["id"] / "stop").touch()
 
-    def remove(self, beginning: str) -> bool:
-        """End the jobs whose ids begin like this, and remove what they left. Gives whether there are others."""
-        ids = [folder.name for _, folder in self._folders()]
+    def remove(self, beginning: str) -> None:
+        """End the jobs whose ids begin like this, and remove what they left."""
+        ids = [folder.name for _, folder in self._folders() if folder.name.startswith(beginning)]
+        self.stop_all(beginning)
         for job_id in ids:
-            if job_id.startswith(beginning):
-                (self.folder / job_id / "stop").touch()
-        for job_id in ids:
-            if job_id.startswith(beginning):
-                self.stop(job_id)
+            if self.stop(job_id)["state"] == "ended":  # else it could never be ended again
                 shutil.rmtree(str(self.folder / job_id), ignore_errors=True)
-        return any(not job_id.startswith(beginning) for job_id in ids)
 
     def _folders(self) -> List[Tuple[float, Path]]:
         """The newest first."""
@@ -772,14 +792,36 @@ class JobStore:
         return result
 
     def _prune(self) -> None:
-        finished = [
-            (created, folder)
-            for created, folder in self._folders()
-            if (folder / "ended.json").exists() or time.time() - created > KEEP_SECONDS
-        ]
-        for index, (created, folder) in enumerate(finished):
-            if (index >= KEEP_JOBS or time.time() - created > KEEP_SECONDS) and not FileLock.held(folder / "lock"):
+        """Those that ended last are kept: a long one has begun before many others, and may have ended just now."""
+        over = []
+        for created, folder in self._folders():
+            ended = _modified(folder / "ended.json")
+            if ended or time.time() - created > KEEP_SECONDS:
+                over.append((ended or created, folder))
+        over.sort(key=lambda one: one[0], reverse=True)
+        for index, (at, folder) in enumerate(over):
+            if (index >= KEEP_JOBS or time.time() - at > KEEP_SECONDS) and not FileLock.held(folder / "lock"):
                 shutil.rmtree(str(folder), ignore_errors=True)
+
+
+def _is_first(path: Path) -> bool:
+    """Whether nobody has made this file before."""
+    try:
+        os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        return False
+    return True
+
+
+def _rmdir(folder: Path) -> bool:
+    """Remove a folder if nothing is in it. Gives whether it is gone."""
+    try:
+        folder.rmdir()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _modified(path: Path) -> float:
@@ -1027,6 +1069,8 @@ def _supervise(folder: Path) -> None:
     try:
         if not os.path.isdir(cwd):
             raise OSError("there is no folder %s" % cwd)
+        if not _is_first(folder / "begun"):
+            return  # whoever asked for this has given it up, and said so
         process = subprocess.Popen(
             command_line(str(job["command"]), folder),
             stdin=subprocess.DEVNULL,
@@ -1087,7 +1131,7 @@ def _supervise(folder: Path) -> None:
 MAX_ENTRIES = 2000  # of a folder, in one answer
 WHOLE = 64 * 1024 * 1024  # of a longer file the lines are not counted and no digest is made
 BLOCK = 1024 * 1024
-KEEP_PIECES = 86400
+KEEP_PIECES, SWEEP_EVERY = 86400, 3600
 
 
 def _blocks(stream: BinaryIO) -> Iterator[bytes]:
@@ -1209,9 +1253,9 @@ class Files:
     last of them is there and the digest fits. Each request may come twice, as it does when a connection broke and
     nobody knows what had arrived."""
 
-    def __init__(self, folder: Path, unbroken: Optional[Unbroken] = None):
+    def __init__(self, folder: Path):
         self.folder = folder  # for the pieces of a file that lies where nothing new can be made
-        self._guard, self._unbroken = threading.Lock(), unbroken or Unbroken()
+        self._guard, self._swept = threading.Lock(), 0.0
         self._writes: Dict[str, threading.Lock] = {}
         self.sweep()
 
@@ -1336,6 +1380,9 @@ class Files:
                         raise RpcError(CHANGED, "%s was changed meanwhile" % target)
                     self._put(part, target, old, mode, overwrite)
                 self._forget(identifier)
+            except _Damaged:
+                self._forget(identifier)
+                raise
             except (RpcError, OSError):
                 self._drop(target, identifier)
                 # Over ssh, the program of a connection that broke may have finished this very file meanwhile.
@@ -1399,9 +1446,7 @@ class Files:
         if part is None:
             if offset:
                 raise RpcError(INVALID_PARAMS, "there is a gap before byte %d: what came first is not here" % offset)
-            part = self._begin(target.parent / name, old, mode)
-            if not last:
-                self._remember(identifier, part)
+            part = self._begin(identifier, target.parent / name, old, mode)
         with open(str(part), "r+b") as stream:
             if stream.seek(0, os.SEEK_END) < offset:
                 raise RpcError(INVALID_PARAMS, "there is a gap before byte %d" % offset)
@@ -1414,10 +1459,11 @@ class Files:
                 os.fsync(stream.fileno())
         return part
 
-    def _begin(self, part: Path, old: Optional[os.stat_result], mode: Optional[int]) -> Path:
+    def _begin(self, identifier: str, part: Path, old: Optional[os.stat_result], mode: Optional[int]) -> Path:
         """An empty file for the pieces, seen by nobody who will not see the whole."""
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         rights = 0o600 | (0 if old is not None else 0o666 if mode is None else mode & 0o777)
+        self._remember(identifier, part)
         try:
             if old is None:
                 part.parent.mkdir(parents=True, exist_ok=True)
@@ -1427,19 +1473,23 @@ class Files:
                 raise
             # The user may change this file, but may not make another one beside it.
             part = make_private(self.folder) / part.name
+            self._remember(identifier, part)
             os.close(os.open(str(part), flags, 0o600))
         return part
 
     def _remember(self, identifier: str, part: Path) -> None:
         """A note among this program's own files. When nobody finishes the file, the pieces are found by it."""
-        self.sweep()
-        write_private(make_private(self.folder) / (identifier + ".at"), str(part))
+        if time.monotonic() - self._swept > SWEEP_EVERY:
+            self.sweep()
+        with open(str(make_private(self.folder) / (identifier + ".at")), "w", encoding="utf-8") as stream:
+            stream.write(str(part))
 
     def _forget(self, identifier: str) -> None:
         _unlink(self.folder / (identifier + ".at"))
 
     def sweep(self) -> None:
         """Remove the pieces of files that nobody has gone on with for a day."""
+        self._swept = time.monotonic()
         for note in list(self.folder.glob("*.at")):
             part = self._noted(note)
             if time.time() - (_modified(part) or _modified(note)) > KEEP_PIECES:
@@ -1467,7 +1517,7 @@ class Files:
             elif not self._take_a_free_name(part, target):
                 raise RpcError(EXISTS, "%s is there already" % target)
         elif not self._replace(part, target, old):
-            self._write_into(part, target)
+            _write_into(part, target)
 
     @staticmethod
     def _take_a_free_name(part: Path, target: Path) -> bool:
@@ -1509,15 +1559,6 @@ class Files:
             return False
         return True
 
-    def _write_into(self, part: Path, target: Path) -> None:
-        with self._unbroken, open(str(part), "rb") as source, open(str(target), "r+b") as out:
-            try:
-                shutil.copyfileobj(source, out, BLOCK)
-                out.truncate()
-            except OSError as exc:
-                raise RpcError(FILE_FAILED, "%s is damaged now: writing it broke off, %s" % (target, exc)) from None
-        _unlink(part)
-
     def _drop(self, target: Path, identifier: str) -> None:
         for folder in (target.parent, self.folder):
             _unlink(folder / self._part_name(identifier))
@@ -1528,6 +1569,13 @@ class Files:
         for note in list(self.folder.glob("*%s*.at" % middle)):
             _unlink(self._noted(note))
             _unlink(note)
+
+    def leave(self) -> bool:
+        """Remove the folder when nobody else has something on its way. Gives whether it is gone."""
+        if not list(self.folder.glob("*.at")):
+            for lock in list(self.folder.glob("*.lock")):
+                _unlink(lock)
+        return _rmdir(self.folder)
 
     def drop(self, path: Any, identifier: Any) -> None:
         """Forget the pieces of a file that will not be finished."""
@@ -1548,6 +1596,48 @@ class Files:
                 wrong = next(one for one in (place, *place.parents) if os.path.lexists(str(one)))
                 raise RpcError(EXISTS, "%s is there already and is not a folder" % wrong) from None
             return {"path": str(place), "created": True}
+
+
+class _Damaged(RpcError):
+    """A file was lost in the middle of its writing. The pieces are all that is left, so they stay."""
+
+
+def _reserve(stream: BinaryIO, size: int, wanted: int) -> None:
+    """Take the room for a longer file before a byte of the old one is lost. OSError when there is none."""
+    if wanted <= size:
+        return
+    try:
+        if hasattr(os, "posix_fallocate"):
+            os.posix_fallocate(stream.fileno(), size, wanted - size)
+        elif sys.platform == "win32":
+            stream.truncate(wanted)  # here this takes the room, too
+        else:
+            stream.seek(size)
+            for place in range(size, wanted, BLOCK):
+                stream.write(bytes(min(BLOCK, wanted - place)))
+            stream.flush()
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+            return  # this disk cannot say it beforehand
+        stream.truncate(size)
+        raise
+    finally:
+        stream.seek(0)
+
+
+def _write_into(part: Path, target: Path) -> None:
+    """The content of one file into another that has to stay the same file."""
+    with open(str(part), "rb") as source, open(str(target), "r+b") as out:
+        _reserve(out, os.fstat(out.fileno()).st_size, os.fstat(source.fileno()).st_size)
+        try:
+            shutil.copyfileobj(source, out, BLOCK)
+            out.truncate()
+            out.flush()
+            os.fsync(out.fileno())
+        except OSError as exc:
+            words = "%s is damaged now: writing it broke off, %s. What it was to hold is whole in %s"
+            raise _Damaged(FILE_FAILED, words % (target, exc.strerror or exc, part)) from None
+    _unlink(part)
 
 
 def _unlink(path: Path) -> None:
@@ -1650,8 +1740,7 @@ class Machine:
         self.folder, self.name, self.say = folder, name, say
         self.guest = guest  # started over ssh by the hub's own user, and by nobody on this machine
         self.unbroken = Unbroken()
-        self.jobs = JobStore(folder / "jobs", self.unbroken)
-        self.files = Files(folder / "pieces", self.unbroken)
+        self.jobs, self.files = JobStore(folder / "jobs"), Files(folder / "pieces")
         self._journal = threading.Lock()
         self._read: Dict[str, float] = {}  # when a file was read last
 
@@ -1673,8 +1762,9 @@ class Machine:
     def answer(self, method: str, params: Dict[str, Any], gone: threading.Event) -> Dict[str, Any]:
         if method == "ping":
             return {}
-        if method == "job/start":
-            return self._start(params)
+        if method in ("job/start", "file/write", "file/drop", "folder/make", "clean"):
+            with self.unbroken:
+                return self._change(method, params)
         if method == "job/read":
             until = params.get("until", "output")
             if until not in ("output", "end"):
@@ -1689,11 +1779,22 @@ class Machine:
             return self.jobs.stop(params.get("id"))
         if method == "job/list":
             return {"jobs": self.jobs.list()}
-        if method in ("file/read", "file/write", "file/drop", "folder/make"):
-            return self._file(method, params)
+        if method == "file/read":
+            self._note_reading(str(params.get("path")), params)
+            return self.files.answer(method, params)
+        raise RpcError(METHOD_NOT_FOUND, "this program does not know %s" % method)
+
+    def _change(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Whatever changes something here. Its line in the journal belongs to it."""
+        if method == "job/start":
+            return self._start(params)
         if method == "clean":
             return self._clean(params.get("hub"))
-        raise RpcError(METHOD_NOT_FOUND, "this program does not know %s" % method)
+        self._need_more_than_reading("%s %s" % (method, params.get("path")))
+        result = self.files.answer(method, params)
+        if result.get("created") or result.get("result") in ("created", "replaced"):
+            self.log("write", str(result["path"]))
+        return result
 
     def _start(self, params: Dict[str, Any]) -> Dict[str, Any]:
         command, cwd = params.get("command"), params.get("cwd", "")
@@ -1701,26 +1802,13 @@ class Machine:
         if not isinstance(cwd, str):
             raise RpcError(INVALID_PARAMS, "cwd is the path of a folder")
         stop_after = _number(params, "stop_after", float(STOP_AFTER), 0, 1e9)
-        result = self.jobs.start(params.get("id"), command, cwd, stop_after, self.limits.max_timeout)
-        if result["new"]:
-            self.log("run", "%s  %s" % (params["id"], command))
-        return result
+        said = functools.partial(self.log, "run", "%s  %s" % (params.get("id"), command))
+        return self.jobs.start(params.get("id"), command, cwd, stop_after, self.limits.max_timeout, said)
 
     def _need_more_than_reading(self, what: str) -> None:
         if self.limits.read_only:
             self.log("refused", what)
             raise RpcError(NOT_ALLOWED, "the owner of this machine lets others only read its files (--read-only)")
-
-    def _file(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        path = str(params.get("path"))
-        if method != "file/read":
-            self._need_more_than_reading("%s %s" % (method, path))
-        else:
-            self._note_reading(path, params)
-        result = self.files.answer(method, params)
-        if result.get("created") or result.get("result") in ("created", "replaced"):
-            self.log("write", str(result["path"]))
-        return result
 
     def _note_reading(self, path: str, params: Dict[str, Any]) -> None:
         """A long file is read in many pieces, and one line of the journal tells of them. Whatever does not go on with
@@ -1739,21 +1827,21 @@ class Machine:
         if not isinstance(hub, str) or not re.fullmatch("[a-z0-9]{4,32}", hub):
             raise RpcError(INVALID_PARAMS, "hub is the mark in the ids of its jobs: job-MARK-...")
         self._need_more_than_reading("clean")
-        others = self.jobs.remove("job-%s-" % hub)
-        self.files.remove("-%s-" % hub)
         self.log("clean", "outputs of the other computer")
-        if self.guest and not others:
+        self.jobs.remove("job-%s-" % hub)
+        self.files.remove("-%s-" % hub)
+        if not self.guest:
+            return {"others": any(not job["id"].startswith("job-%s-" % hub) for job in self.jobs.list())}
+        # Nothing that another hub has begun in this very moment is taken away: a folder goes only when it is empty.
+        no_jobs, no_pieces = _rmdir(self.jobs.folder), self.files.leave()
+        if no_jobs and no_pieces:
             with self._journal:
-                for name in ("jobs", "programs", "pieces"):
-                    shutil.rmtree(str(self.folder / name), ignore_errors=True)
+                shutil.rmtree(str(self.folder / "programs"), ignore_errors=True)
                 for name in ("journal.log", "journal.log.1"):
                     _unlink(self.folder / name)
-                for folder in (self.folder, self.folder.parent):
-                    try:
-                        folder.rmdir()
-                    except OSError:
-                        break  # something else is in it
-        return {"others": others}
+                if _rmdir(self.folder):
+                    _rmdir(self.folder.parent)
+        return {"others": not (no_jobs and no_pieces)}
 
     def log(self, action: str, detail: str) -> None:
         self.say("%s  %-7s  %s" % (time.strftime("%H:%M:%S"), action, clean(detail, 300)))
@@ -2348,14 +2436,43 @@ def forget_typed() -> None:
 
 
 class Person:
+    """Whoever sits at this machine, if there is somebody."""
+
+    def __init__(self) -> None:
+        self._lines: "queue.Queue[str]" = queue.Queue(1000)
+        self._telling: Optional[threading.Thread] = None
+
     def present(self) -> bool:
         return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
 
     def say(self, text: str = "") -> None:
+        until = time.monotonic() + 1.0
+        while self._lines.unfinished_tasks and time.monotonic() < until:
+            time.sleep(0.01)
+        self._print(text)
+
+    @staticmethod
+    def _print(text: str) -> None:
         try:
             print(text, flush=True)
         except (OSError, ValueError):
             pass  # no output (a service), or a console that cannot show the text
+
+    def tell(self, text: str) -> None:
+        """The same without waiting for it. A console in which somebody marks text with the mouse takes nothing until
+        they are done, and the work must not wait for that."""
+        if self._telling is None:
+            self._telling = threading.Thread(target=self._tell, daemon=True)
+            self._telling.start()
+        try:
+            self._lines.put_nowait(text)
+        except queue.Full:
+            pass  # the journal has all of it
+
+    def _tell(self) -> None:
+        while True:
+            self._print(self._lines.get())
+            self._lines.task_done()
 
     def ask(self, question: str, interrupted: Callable[[], str]) -> str:
         """The line typed as an answer. Asks interrupted() meanwhile whether the question still stands."""
@@ -2379,11 +2496,15 @@ class Log(Person):
     """In the place of the person when the system has started the program: a file that somebody may read later."""
 
     def __init__(self, path: Path):
+        super().__init__()
         self.path = path
         self._lock = threading.Lock()
 
     def present(self) -> bool:
         return False
+
+    def tell(self, text: str) -> None:
+        self.say(text)
 
     def say(self, text: str = "") -> None:
         super().say(text)
@@ -2410,6 +2531,11 @@ class Pairing:
     secret: str
     hub_name: str = ""
     bluetooth: str = ""
+
+    @property
+    def jobs(self) -> str:
+        """How the ids of all jobs begin that this hub has started here, also over ssh."""
+        return "job-%s-" % self.fingerprint.hex()[:8]
 
     @classmethod
     def load(cls, path: Path) -> Optional["Pairing"]:
@@ -2455,7 +2581,7 @@ class Device:
         self.hub, self.name, self.bluetooth = hub, name, bluetooth
         self.folder = make_private(state_folder() / "device")
         self.pairing = Pairing.load(self.folder / "pairing.json")
-        self.machine = Machine(self.folder, name, self.person.say)
+        self.machine = Machine(self.folder, name, self.person.tell)
         self.stopping, self._again = threading.Event(), threading.Event()  # the second: there is no need to wait
         self._link: Optional[Connection] = None
         self._told: Optional[Dict[str, Any]] = None  # what the hub at the other end believes to be permitted
@@ -2835,9 +2961,11 @@ class Device:
             return 1
         over = threading.Event()
         threading.Thread(target=self._watch, args=(over,), daemon=True).start()
+        self.machine.unbroken = Unbroken()
         try:
             return self._serve(self.pairing)
         finally:
+            self.machine.unbroken.finish()
             over.set()
             alone.release()
 
@@ -2898,7 +3026,7 @@ class Device:
             )
 
     def _forgotten(self, pairing: Pairing) -> int:
-        self.machine.jobs.stop_all()
+        self.machine.jobs.stop_all(pairing.jobs)
         self.pairing = None
         self.person.say("The pairing with %s was ended on this machine." % pairing.name)
         return 3
@@ -2918,7 +3046,7 @@ class Device:
 
     def _ended(self, pairing: Pairing, why: str) -> Optional[int]:
         """The hub has ended the pairing. That says nothing about a new one that was made meanwhile."""
-        self.machine.jobs.stop_all()
+        self.machine.jobs.stop_all(pairing.jobs)
         if not self._still_paired(pairing):
             self._again.set()
             return None
@@ -3017,6 +3145,8 @@ class Systemd(Starter):
             "RestartSec=10",
             "# Commands that are running go on when this program is stopped or started anew.",
             "KillMode=process",
+            "# A file that is being written over is finished first.",
+            "TimeoutStopSec=600",
             "",
             "[Install]",
             "WantedBy=default.target",
@@ -3061,6 +3191,7 @@ class Launchd(Starter):
             "RunAtLoad": True,
             "KeepAlive": {"SuccessfulExit": False},
             "AbandonProcessGroup": True,  # commands that are running go on
+            "ExitTimeOut": 600,  # a file that is being written over is finished first
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_bytes(plistlib.dumps(agent))
@@ -3294,8 +3425,6 @@ def run_service(home: str) -> int:
         except Exception:
             log.say(traceback.format_exc())
             time.sleep(SERVICE_PAUSE)
-        finally:
-            device.machine.unbroken.finish()
 
 
 # ==========================================================================================================
@@ -3428,9 +3557,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         return 0
     if args.command == "forget":
-        device.machine.jobs.stop_all()
+        if device.pairing is not None:
+            device.machine.jobs.stop_all(device.pairing.jobs)
         device.forget()
-        was_running, deadline = FileLock.held(running), time.monotonic() + 5 * WATCH_EVERY
+        was_running, deadline = FileLock.held(running), time.monotonic() + FORGET_WAIT
         while FileLock.held(running) and time.monotonic() < deadline:
             time.sleep(0.1)
         print("This machine is not paired any more. The other computer still lists it: remove it there too.")
@@ -3451,8 +3581,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             worker.join(0.2)
     except (KeyboardInterrupt, SystemExit):
         device.stop()
-        worker.join(2.0)
         device.machine.unbroken.finish()
+        worker.join(2.0)
         device.person.say("\nStopped. A job that was running goes on.")
         return 0
     return outcome[0] if outcome else 1

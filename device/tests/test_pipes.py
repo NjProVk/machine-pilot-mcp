@@ -175,7 +175,7 @@ def test_a_job_that_was_claimed_is_started_though_the_session_ends(tmp_path, pau
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows ends programs without a word")
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "the connection breaks, then SIGTERM"])
 def test_a_file_that_is_being_written_over_is_finished_first(session, tmp_path, name):
     target, size = tmp_path / "file", 300 << 20
     with open(str(target), "wb") as stream:
@@ -196,8 +196,11 @@ def test_a_file_that_is_being_written_over_is_finished_first(session, tmp_path, 
             return stream.read(1) == b"n"
 
     assert eventually(begins, 30)
+    if "breaks" in name:  # as when a server is shut down
+        session.process.stdin.close()
+        time.sleep(0.02)
     for _ in range(3):  # the system may say it more than once
-        session.process.send_signal(getattr(signal, name))
+        session.process.send_signal(getattr(signal, name.split()[-1]))
         time.sleep(0.02)
     session.process.wait(60)
     with open(str(target), "rb") as stream:

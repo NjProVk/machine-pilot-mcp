@@ -252,15 +252,57 @@ def test_the_hub_is_found_at_its_new_place(hub):
 
 
 # The end of a pairing -----------------------------------------------------------------------------------
+@pytest.mark.parametrize("word", ["revoked", "replaced", "forget"])
+def test_the_end_waits_for_a_file_that_is_being_written_over(hub, program, tmp_path, monkeypatch, watchful, word):
+    target, new = tmp_path / "file", b"n" * 100000
+    target.write_bytes(b"o" * 100000)
+    os.link(str(target), str(tmp_path / "other name"))
+    copy, begun = device.shutil.copyfileobj, threading.Event()
+
+    def slowly(source, out, size):
+        begun.set()
+        time.sleep(1.0)
+        copy(source, out, size)
+
+    monkeypatch.setattr(device.shutil, "copyfileobj", slowly)
+    serving = Running(program.serve)
+    caller, _ = welcome(hub)
+    data = base64.b64encode(new).decode()
+    more = {"last": True, "sha256": hashlib.sha256(new).hexdigest()}
+    ask = dict(more, id="write-aaaa-1", path=str(target), offset=0, data=data)
+    caller.write({"jsonrpc": "2.0", "id": 1, "method": "file/write", "params": ask})
+    assert begun.wait(10)
+    if word == "forget":
+        (program.folder / "pairing.json").unlink()
+    else:
+        caller.write({"jsonrpc": "2.0", "method": word})
+    serving.end()
+    assert target.read_bytes() == new
+
+
+def test_only_the_jobs_of_the_hub_that_leaves_are_ended(hub, program):
+    # Another computer works in this account over ssh.
+    serving = Running(program.serve)
+    caller, _ = welcome(hub)
+    names = [hub.job(), "job-bbbb2222-1"]
+    for number, name in enumerate(names):
+        caller.ask(number, "job/start", id=name, command=python("import time; time.sleep(60)"))
+    caller.write({"jsonrpc": "2.0", "method": "revoked"})
+    assert serving.end().value == 3
+    jobs = program.machine.jobs
+    assert eventually(lambda: jobs.status(names[0])["reason"] == "stopped")
+    assert jobs.status(names[1])["state"] == "running"
+
+
 def test_a_revoked_machine_forgets_the_hub_and_ends_its_jobs(hub, program):
     device.Limits(max_timeout=90).save(program.folder / "limits.json")
     serving = Running(program.serve)
     caller, _ = welcome(hub)
-    caller.ask(1, "job/start", id="job-00000001", command=python("import time; time.sleep(60)"))
+    caller.ask(1, "job/start", id=hub.job(), command=python("import time; time.sleep(60)"))
     caller.write({"jsonrpc": "2.0", "method": "revoked"})
     assert serving.end().value == 3
     assert not (program.folder / "pairing.json").exists() and (program.folder / "limits.json").exists()
-    assert eventually(lambda: program.machine.jobs.status("job-00000001")["reason"] == "stopped")
+    assert eventually(lambda: program.machine.jobs.status(hub.job())["reason"] == "stopped")
 
 
 @pytest.mark.parametrize("code", [device.UNKNOWN_DEVICE, device.REVOKED])
@@ -318,11 +360,11 @@ def watchful(monkeypatch):
 def test_forgetting_ends_the_program_that_is_running(hub, program, watchful, capsys):
     serving = Running(program.serve)
     caller, _ = welcome(hub)
-    caller.ask(1, "job/start", id="job-aaaa-1", command=python("import time; time.sleep(60)"))
+    caller.ask(1, "job/start", id=hub.job(), command=python("import time; time.sleep(60)"))
     assert device.main(["forget"]) == 0
     assert serving.end().value == 3 and "ended on this machine" in program.person.text
     assert not (program.folder / "pairing.json").exists() and hub.quiet(1.0)
-    assert eventually(lambda: program.machine.jobs.status("job-aaaa-1")["reason"] == "stopped")
+    assert eventually(lambda: program.machine.jobs.status(hub.job())["reason"] == "stopped")
     assert "has ended" in capsys.readouterr().out
 
 

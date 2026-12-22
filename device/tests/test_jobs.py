@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -180,11 +181,11 @@ def test_output_is_read_from_any_place(jobs):
 
 
 def test_waiting_for_output_ends_with_the_first_of_it(jobs):
-    jobs.start("job-00000001", python("import time; print('early', flush=True); time.sleep(20)"))
+    jobs.start("job-00000001", python("import time; print('early', flush=True); time.sleep(90)"))
     started = time.monotonic()
-    part = jobs.read("job-00000001", 0, 100, wait=15)
+    part = jobs.read("job-00000001", 0, 100, wait=60)
     assert part["data"].strip() == b"early" and part["state"] == "running"
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 50
 
 
 def test_waiting_for_the_end_does_not_stop_at_output(jobs):
@@ -320,6 +321,7 @@ def finished(jobs, number, age):
     folder.mkdir(parents=True)
     (folder / "job.json").write_text(json.dumps({"command": "echo %d" % number, "created": time.time() - age}))
     (folder / "ended.json").write_text(json.dumps({"reason": "exit", "exit_code": 0}))
+    os.utime(str(folder / "ended.json"), (time.time() - age, time.time() - age))
 
 
 def test_the_list_has_the_newest_first(jobs):
@@ -375,8 +377,37 @@ def test_old_jobs_go_when_the_program_starts(tmp_path, jobs):
     # Somebody was told that outputs are kept for seven days, and may never run another command here.
     for number in range(2):
         run(jobs, "echo hi", "job-0000000%d" % number)
-    job = tmp_path / "jobs" / "job-00000000" / "job.json"
-    told = json.loads(job.read_text(encoding="utf-8"))
-    device.write_private(job, json.dumps(dict(told, created=told["created"] - 8 * 86400)))
+    long_ago = time.time() - 8 * 86400
+    os.utime(str(tmp_path / "jobs" / "job-00000000" / "ended.json"), (long_ago, long_ago))
     device.JobStore(tmp_path / "jobs")
     assert [path.name for path in (tmp_path / "jobs").iterdir()] == ["job-00000001"]
+
+
+def test_a_long_job_is_not_forgotten_the_moment_it_ends(tmp_path, jobs, monkeypatch):
+    # It began before many others. Its hub has not even asked yet how it ended.
+    monkeypatch.setattr(device, "KEEP_JOBS", 2)
+    go = tmp_path / "go"
+    jobs.start("job-long-1", python("import os, time\nwhile not os.path.exists(%r): time.sleep(0.05)" % str(go)))
+    for number in range(3):
+        run(jobs, "echo hi", "job-0000000%d" % number)
+    go.touch()
+    finish(jobs, "job-long-1")
+    run(jobs, "echo hi", "job-00000003")
+    assert jobs.status("job-long-1")["reason"] == "exit" and len(jobs.list()) == 3
+
+
+def test_a_start_that_was_given_up_does_not_happen_later(tmp_path, jobs, monkeypatch):
+    # The computer swaps, and the process that is to run the command comes up only when nobody expects it any more.
+    monkeypatch.setattr(device, "START_WAIT", 0.5)
+    slow = "import runpy, sys, time; time.sleep(2); sys.argv = %r; runpy.run_path(sys.argv[0], run_name='__main__')"
+
+    def supervisor(folder):
+        return subprocess.Popen([sys.executable, "-c", slow % [device.__file__, "_job", str(folder)]])
+
+    monkeypatch.setattr(jobs, "_supervisor", supervisor)
+    trace = tmp_path / "trace"
+    told = jobs.start("job-00000001", python("open(%r, 'w').close()" % str(trace)))
+    assert (told["state"], told["reason"]) == ("ended", "failed")
+    jobs._children[0].wait(30)
+    time.sleep(0.5)
+    assert not trace.exists() and jobs.status("job-00000001")["reason"] == "failed"

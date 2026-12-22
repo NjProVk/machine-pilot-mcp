@@ -106,6 +106,10 @@ class StandInHub:
         except OSError:
             raw.close()
 
+    def job(self, number=1):
+        """The id of a job as a hub gives it. The machine knows by it whose job it is."""
+        return "job-%s-%d" % (self.fingerprint.hex()[:8], number)
+
     def caller(self, wait=15):
         return self.callers.get(timeout=wait)
 

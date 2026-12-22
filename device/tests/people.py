@@ -18,6 +18,8 @@ class Someone(device.Person):
     def say(self, text=""):
         self.lines.append(text)
 
+    tell = say
+
     def ask(self, question, interrupted):
         self.questions.append(question)
         answer = self.answers.pop(0)

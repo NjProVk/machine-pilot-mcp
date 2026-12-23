@@ -4,17 +4,21 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import signal
+import site
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import machine_pilot_device as device
 import pytest
 from bench import in_thread, until
 from helpers import alive, eventually, python
 
+import machine_pilot
 from machine_pilot import client as control
 from machine_pilot.client import HubClient, HubError
 from machine_pilot.hub import process
@@ -214,6 +218,18 @@ async def test_mistakes_are_answered_in_words(served, folder):
         await client.close()
 
 
+async def test_the_name_of_a_reason_reaches_the_program_that_asked(served, hub, folder, servers):
+    servers.add("web1", error="maria@web1: Permission denied (publickey).")
+    client = HubClient("an app", folder=folder)
+    with pytest.raises(HubError) as told:
+        await client.call("server/add", target="maria@web1")
+    assert told.value.reason == "not_let_in" and "Permission denied" in told.value.words
+    with pytest.raises(HubError) as told:
+        await client.call("machine/rename", machine="nobody", name="x")
+    assert told.value.reason == ""  # most have none
+    await client.close()
+
+
 async def test_a_long_journal_is_given_as_far_as_it_fits(served, hub, folder):
     for number in range(80):
         hub.journal.write("run", number=number, command="x" * 100_000)
@@ -343,6 +359,20 @@ async def test_a_second_hub_goes_at_once(folder):
     await client.call("stop")
     assert await asyncio.wait_for(first, 10) == 0
     await client.close()
+
+
+def test_a_hub_starts_from_a_copy_that_another_program_brings_along(folder, tmp_path):
+    # Nothing is installed there: the modules lie in folders that only that program knows.
+    parts = tmp_path / "brought"
+    shutil.copytree(Path(machine_pilot.__file__).parent, parts / "machine_pilot")
+    shutil.copy(device.__file__, parts)
+    (parts / "machine_pilot" / "__init__.py").write_text('__version__ = "0.0.7"\n')
+    started = control.launch_hub(folder, [parts, *map(Path, site.getsitepackages())])
+    try:
+        assert eventually(lambda: device.read_json(folder / "hub.json").get("version")) == "0.0.7"
+    finally:
+        started.kill()
+        started.wait(10)
 
 
 def test_the_hub_process_leaves_no_window_and_no_open_streams(folder):

@@ -313,7 +313,9 @@ class Pairing:
         self.changed("request")
         return request
 
-    def finish(self, request: Request, why: str, machine: Machine | None = None, words: str = "") -> None:
+    def finish(
+        self, request: Request, why: str, machine: Machine | None = None, words: str = "", reason: str = ""
+    ) -> None:
         """A request waits no more. Whoever answered it hears how it ended."""
         self.waiting.pop(request.id, None)
         self.ended[request.id] = why, words
@@ -324,7 +326,7 @@ class Pairing:
         elif not request.answer.done():
             request.outcome.cancel()
         elif request.answer.result():
-            request.outcome.set_exception(NoRequest(f"the machine was not added: {why}", words))
+            request.outcome.set_exception(NoRequest(f"the machine was not added: {why}", words, reason))
         else:
             request.outcome.set_result(None)
         self.changed("request")
@@ -333,23 +335,23 @@ class Pairing:
         """Wait for two yeses, in any order: a person's here, and `pair/confirm` from the machine, which is sent
         after a yes there. The machine gets its credentials after both and nothing before."""
         who, machine = request.machine["name"] or request.address, None
-        why = f"nobody on {self.hub_name()} answered in time"
+        why, reason = f"nobody on {self.hub_name()} answered in time", "late"
         word = asyncio.create_task(stream.read(None, NEXT_MESSAGE))
         try:
             while True:
                 if word.done():
                     if word.exception() is not None:
-                        why = f"{who} closed the connection"
+                        why, reason = f"{who} closed the connection", "left"
                         break
                     message = word.result()
                     if message.get("method") != "pair/confirm" or confirm is not None:
-                        why = f"the answer on {who} was no"
+                        why, reason = f"the answer on {who} was no", "refused_there"
                         break
                     confirm = message.get("id")
                     word = asyncio.create_task(stream.read(None, NEXT_MESSAGE))
                 if request.answer.done():
                     if not request.answer.result():
-                        why = f"the answer on {self.hub_name()} was no"
+                        why, reason = f"the answer on {self.hub_name()} was no", "refused_here"
                         break
                     if confirm is not None:
                         machine = await self._admit(stream, confirm, request, params)
@@ -363,11 +365,11 @@ class Pairing:
             await self._turn_away(stream, confirm, why)
             return False
         except LinkLost:
-            why = f"{who} left before it had its credentials"
+            why, reason = f"{who} left before it had its credentials", "left"
             return False
         finally:
             word.cancel()
-            self.finish(request, why, machine)
+            self.finish(request, why, machine, reason=reason)
 
     @staticmethod
     async def _turn_away(stream: Stream, confirm: Any, why: str) -> None:

@@ -10,7 +10,7 @@ import secrets
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -43,8 +43,9 @@ def is_newer(one: str, other: str) -> bool:
     return numbers(one) > numbers(other)
 
 
-def launch_hub(folder: Path) -> subprocess.Popen[bytes]:
-    """Start a hub that outlives this program. Two at once do no harm: the second finds the lock and leaves."""
+def launch_hub(folder: Path, modules: Sequence[Path] = ()) -> subprocess.Popen[bytes]:
+    """Start a hub that outlives this program. Two at once do no harm: the second finds the lock and leaves. modules:
+    the folders with this package and all that it needs, where a program has brought them along without installing."""
     device.make_private(folder)
     log = folder / "hub.log"
     if log.exists() and log.stat().st_size > 1024 * 1024:
@@ -52,6 +53,8 @@ def launch_hub(folder: Path) -> subprocess.Popen[bytes]:
     # -P: a folder called machine_pilot where the client happens to stand must not be taken for the package.
     argv = [sys.executable, "-P", "-m", "machine_pilot", "_hub"]
     environment = dict(os.environ, **{device.HOME_VARIABLE: str(folder.parent)})
+    if modules:
+        environment.update(PYTHONPATH=os.pathsep.join(map(str, modules)), PYTHONNOUSERSITE="1")
     with log.open("ab") as stream:
         options: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
@@ -122,7 +125,8 @@ class HubClient:
                         ) from None
                     continue  # the next hub is asked the same
                 except RpcError as exc:
-                    raise HubError(exc.message, exc.words if isinstance(exc, Refusal) else "") from None
+                    said = (exc.words, exc.reason) if isinstance(exc, Refusal) else ()
+                    raise HubError(exc.message, *said) from None
         finally:
             self._progress.pop(key, None)
         raise HubError(f"the hub ended {TRIES} times while it was asked. What it wrote is in {self.folder / 'hub.log'}")

@@ -15,7 +15,7 @@ from bench import paired, until
 from helpers import python
 
 from machine_pilot.hub import agent, calls, ssh
-from machine_pilot.hub.links import LinkLost
+from machine_pilot.hub.links import LinkLost, NotConnected
 from machine_pilot.hub.pairing import NoRequest
 from machine_pilot.hub.service import Hub
 from machine_pilot.selection import SelectionError
@@ -149,6 +149,35 @@ async def test_an_error_of_ssh_comes_with_what_to_do(hub, servers, error, advice
 
 
 # Working ------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("how", "reason"),
+    [
+        ({"error": "Host key verification failed."}, "unknown_host"),
+        (
+            {"error": "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed."},
+            "other_host",
+        ),
+        ({"error": "maria@bad: Permission denied (publickey)."}, "not_let_in"),
+        ({"error": "ssh: connect to host bad port 22: Connection refused"}, "no_way"),
+    ],
+)
+async def test_a_reason_has_a_name_that_a_program_can_go_by(hub, servers, how, reason):
+    servers.add("web1")
+    row = await hub.add_server("maria@web1")
+    servers.add("web1", **how)
+    hub.machines.links[row.id].close("the test")
+    await until(lambda: not hub.machines.online(row.id))
+    with pytest.raises(NotConnected) as told:
+        await hub.machines.reach(row, 0.0, patient=False)
+    assert told.value.reason == reason
+    (listed,) = hub.machines.public()
+    assert listed["reason"] == reason and listed["problem"] == str(told.value)
+    servers.add("web2", **how)
+    with pytest.raises(NotConnected) as told:
+        await hub.add_server("maria@web2")
+    assert told.value.reason == reason
+
+
 async def test_a_server_and_a_paired_machine_in_one_call(hub, servers, programs):
     await hub.add_server("web1", by="test")
     await paired(hub, programs, "laptop")

@@ -111,6 +111,15 @@ async def test_a_no_at_the_hub_reaches_the_machine(hub, programs):
         await hub.pairing.answer(request.id, True, by="test")  # one answer for each request
 
 
+async def test_why_a_machine_was_not_added_has_a_name(hub, programs):
+    program = programs("laptop", lambda _: (device.time.sleep(1.0), "n")[-1], hub=hub)
+    request = await asking(hub, program)
+    with pytest.raises(pairing.NoRequest) as told:
+        await hub.pairing.answer(request.id, True, by="test")
+    assert told.value.reason == "refused_there"
+    program.pairing.end()
+
+
 async def test_a_no_at_the_machine_takes_the_question_away_here(hub, programs):
     program = programs("laptop", lambda _: (device.time.sleep(1), "n")[-1], hub=hub)
     request = await asking(hub, program)

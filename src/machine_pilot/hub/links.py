@@ -29,19 +29,21 @@ Progress = Callable[[int, int, str], None]  # how many are done, of how many, an
 
 class Told(Exception):
     """An error whose text is this program's. `words` came from a machine or a server, or may have: whoever shows them
-    to a model shows them apart."""
+    to a model shows them apart. `reason` is a short name of what is wrong, for a program that says it in its own
+    words, such as in another language."""
 
-    def __init__(self, text: str, words: str = ""):
+    def __init__(self, text: str, words: str = "", reason: str = ""):
         super().__init__(text)
         self.words = "\n".join(device.clean(line, 300) for line in words.splitlines()[:20])
+        self.reason = reason
 
 
 class Refusal(RpcError):
     """The same on its way to a program that uses the hub."""
 
-    def __init__(self, code: int, message: str, words: str = ""):
+    def __init__(self, code: int, message: str, words: str = "", reason: str = ""):
         super().__init__(code, message)
-        self.words = words
+        self.words, self.reason = words, reason
 
 
 class LinkLost(ConnectionError):
@@ -128,8 +130,8 @@ class Stream:
 
     async def refuse(self, number: Any, exc: RpcError) -> None:
         error: dict[str, Any] = {"code": exc.code, "message": exc.message}
-        if isinstance(exc, Refusal) and exc.words:
-            error["data"] = {"words": exc.words}
+        if isinstance(exc, Refusal) and (exc.words or exc.reason):
+            error["data"] = {"words": exc.words, "reason": exc.reason}
         await self.send({"jsonrpc": "2.0", "id": number, "error": error})
 
     def close(self) -> None:
@@ -192,8 +194,8 @@ class Link:
         if isinstance(error, dict):
             code, data = error.get("code"), error.get("data")
             text = device.clean(error.get("message"), 1000) or "it refused without a word"
-            words = str(data.get("words") or "") if isinstance(data, dict) else ""
-            raise Refusal(code if isinstance(code, int) else device.INTERNAL_ERROR, text, words)
+            words, reason = (str(data.get(key) or "") if isinstance(data, dict) else "" for key in ("words", "reason"))
+            raise Refusal(code if isinstance(code, int) else device.INTERNAL_ERROR, text, words, reason)
         if not isinstance(result, dict):
             raise RpcError(device.INTERNAL_ERROR, "it answered with something that is not the protocol")
         return result

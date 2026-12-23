@@ -34,6 +34,7 @@ class _Failure:
 
     why: str
     words: str
+    reason: str
     count: int
     until: float  # of time.monotonic: when to try again
 
@@ -114,6 +115,7 @@ class Machines:
                 "expected": self.expected(row),
                 "problem": self._failures[row.id].why if row.id in self._failures else "",
                 "words": self._failures[row.id].words if row.id in self._failures else "",
+                "reason": self._failures[row.id].reason if row.id in self._failures else "",
             }
             for row in self.seen_by(only)
         ]
@@ -247,7 +249,9 @@ class Machines:
             left = until - time.monotonic()
             if left <= 0:
                 hint = ". It comes over Bluetooth: is it in range, and awake?" if row.via == "bluetooth" else ""
-                raise NotConnected(f"it is not connected (last seen {ago(time.time() - row.seen)}){hint}")
+                raise NotConnected(
+                    f"it is not connected (last seen {ago(time.time() - row.seen)}){hint}", reason="away"
+                )
             try:
                 async with asyncio.timeout(left):
                     await self._arrivals.wait()
@@ -277,7 +281,7 @@ class Machines:
             try:
                 return await link.ask(method, patience, **params)
             except NoAnswer as exc:  # to ask again would only make a second one wait there
-                raise NotConnected(f"it is connected, but {exc}") from None
+                raise NotConnected(f"it is connected, but {exc}", reason="silent") from None
             except LinkLost as exc:
                 broken += 1
                 if broken == ATTEMPTS:
@@ -305,7 +309,7 @@ class Machines:
             if patient and failure is not None and failure.until > time.monotonic():
                 await asyncio.sleep(max(0.0, min(failure.until, until) - time.monotonic()))
                 if time.monotonic() >= until:
-                    raise NotConnected(failure.why, failure.words)
+                    raise NotConnected(failure.why, failure.words, failure.reason)
                 continue
             dialling, earlier = self._dialling.get(row.id), joined
             joined = dialling is not None
@@ -327,7 +331,7 @@ class Machines:
         except NotConnected as exc:
             count = self._failures[row.id].count + 1 if row.id in self._failures else 1
             pause = min(RETRY_MAX, RETRY_FIRST * 2 ** (count - 1))
-            self._failures[row.id] = _Failure(str(exc), exc.words, count, time.monotonic() + pause)
+            self._failures[row.id] = _Failure(str(exc), exc.words, exc.reason, count, time.monotonic() + pause)
             self.changed("machines")
             raise
         finally:

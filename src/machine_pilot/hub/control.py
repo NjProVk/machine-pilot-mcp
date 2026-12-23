@@ -288,7 +288,7 @@ class Control:
         except RpcError as exc:
             refusal = exc
         except Told as exc:
-            refusal = Refusal(REFUSED, str(exc), exc.words)
+            refusal = Refusal(REFUSED, str(exc), exc.words, exc.reason)
         except (SelectionError, LinkLost, PortError, ValueError) as exc:  # LinkLost: the one to a machine
             refusal = RpcError(REFUSED, str(exc))
         except Exception:
@@ -353,12 +353,13 @@ class Control:
 
     async def _try(self, client: Client, params: Params) -> dict[str, Any]:
         """Reach a machine now, or say why that does not work."""
-        began, problem, words = time.monotonic(), "", ""
+        began, problem, words, reason = time.monotonic(), "", "", ""
         try:
             await self.hub.machines.reach(self._one(client, params), began, patient=False)
         except NotConnected as exc:
-            problem, words = str(exc), exc.words
-        return {"problem": problem, "words": words, "seconds": round(time.monotonic() - began, 2)}
+            problem, words, reason = str(exc), exc.words, exc.reason
+        seconds = round(time.monotonic() - began, 2)
+        return {"problem": problem, "words": words, "reason": reason, "seconds": seconds}
 
     async def _introduce(self, client: Client, params: Params) -> dict[str, Any]:
         client.name = device.clean(params.text("name"), 60)

@@ -351,21 +351,23 @@ class Ssh:
         await asyncio.gather(*(session.end() for session in self._sessions), return_exceptions=True)
 
 
-def explain(target: Target, code: int | None, errors: str, noise: str, found: agent.Agent) -> tuple[str, str]:
-    """Why a server was not reached, in words that help, and what ssh said last. That may be the server speaking: what
-    a server writes to its error output comes out here among the words of ssh itself."""
+def explain(target: Target, code: int | None, errors: str, noise: str, found: agent.Agent) -> tuple[str, str, str]:
+    """Why a server was not reached, in words that help, what ssh said last, and a name for it. What ssh said may be the
+    server speaking: what a server writes to its error output comes out here among the words of ssh itself."""
     lines = [line for line in (errors.strip() or noise.strip()).splitlines() if line.strip()]
     last = lines[-1] if lines else ""
     if "REMOTE HOST IDENTIFICATION HAS CHANGED" in errors:
-        return (
+        text = (
             f"the key of {target.host} has changed since this computer saw it last. The server was set up anew, or "
             f"something stands between the two. Connect by hand and read what ssh says: {target.by_hand()}"
-        ), ""
+        )
+        return text, "", "other_host"
     if "Host key verification failed" in errors:
-        return (
+        text = (
             f"this computer does not know {target.host} yet. Connect to it once by hand, compare the fingerprint and "
             f"say yes: {target.by_hand()}"
-        ), ""
+        )
+        return text, "", "unknown_host"
     if "Permission denied" in errors:
         text = f"ssh was not let in. It has to work without typing anything: {target.by_hand()}"
         if found.where == "none":
@@ -375,12 +377,13 @@ def explain(target: Target, code: int | None, errors: str, noise: str, found: ag
             )
         if found.where == "windows":
             text += ". A key with a passphrase has to be in the agent of Windows: the service ssh-agent, then ssh-add"
-        return text, last
+        return text, last, "not_let_in"
     if code == NO_PYTHON:
-        return (
+        text = (
             f"{target.host} has no Python 3.8 or newer. Install one there, such as: sudo apt install python3 (Debian, "
             "Ubuntu), sudo dnf install python3.12 (Red Hat, Fedora)"
-        ), ""
+        )
+        return text, "", "no_python"
     if code == 255:
-        return ("ssh did not get there" if last else "ssh did not get there and did not say why"), last
-    return "the program could not be started there" + ("" if last else f" (code {code})"), last
+        return ("ssh did not get there" if last else "ssh did not get there and did not say why"), last, "no_way"
+    return "the program could not be started there" + ("" if last else f" (code {code})"), last, "no_start"

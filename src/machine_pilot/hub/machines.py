@@ -61,7 +61,7 @@ class Machines:
         self.rows = load_machines(path)
         self.links: dict[str, Link] = {}
         self.began = time.monotonic()
-        self._lost: dict[str, float] = {}  # when a connection ended
+        self._lost: dict[str, float] = {}  # since when a machine has no connection: it ended, or none came yet
         self._dialling: dict[str, asyncio.Task[Link]] = {}  # to servers; one attempt for all who wait
         self._failures: dict[str, _Failure] = {}
         self._stays: set[asyncio.Task[None]] = set()
@@ -90,8 +90,8 @@ class Machines:
         return self.link(machine_id) is not None
 
     def back_by(self, machine_id: str) -> float:
-        """Until then (of time.monotonic) a machine that is away may just be on its way: the hub has only started,
-        or the network blinked."""
+        """Until then (of time.monotonic) a machine that is away may just be on its way: the hub has only started, the
+        network blinked, or the machine was added a moment ago."""
         return max(self.began, self._lost.get(machine_id, self.began)) + SETTLING
 
     def expected(self, row: Machine) -> bool:
@@ -142,6 +142,7 @@ class Machines:
 
     def add(self, machine: Machine, by: str) -> None:
         self.rows.append(machine)
+        self._lost[machine.id] = time.monotonic()
         self.save()
         self.journal.write("add", machine=machine.name, id=machine.id, how=machine.how, address=machine.address, by=by)
 

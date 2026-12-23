@@ -96,6 +96,18 @@ async def test_a_hub_that_has_just_started_waits_for_the_machines_it_knows(hub, 
         await again.close()
 
 
+async def test_a_machine_just_added_is_on_its_way(hub, programs, monkeypatch):
+    """Whoever adds a machine gives it its first command at once, and it takes a moment to call."""
+    monkeypatch.setattr("machine_pilot.hub.machines.SETTLING", 20.0)
+    hub.machines.began -= 1000  # this hub has been running for long
+    program = programs("web1")
+    await asyncio.to_thread(program.pair, (await hub.new_line())["line"])
+    assert hub.machines.public()[0]["expected"]
+    threading.Timer(1.0, program.serve).start()
+    result = await hub.calls.run("echo hi", ["web1"], wait=30)
+    assert states(result)["web1"] == ("ended", "exit", 0)
+
+
 async def test_a_machine_whose_owner_refuses_commands_is_named(hub, programs):
     program = programs("safe")
     device.Limits(read_only=True).save(program.device.folder / "limits.json")

@@ -249,7 +249,7 @@ async def test_a_watching_client_hears_of_changes(served, hub, folder):
             heard.append(what)
 
     listening = asyncio.create_task(listen())
-    await until(lambda: hub.watchers)
+    await until(lambda: heard == ["all"])  # from here on nothing is missed: now is the time to look at everything
     await hub.open_window(30)
     await until(lambda: "window" in heard)
     listening.cancel()

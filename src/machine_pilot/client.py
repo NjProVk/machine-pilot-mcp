@@ -144,15 +144,15 @@ class HubClient:
             return (self._link is not None and not self._link.why) or await self._enter() is not None
 
     async def watch(self) -> AsyncIterator[str]:
-        """What changes at the hub: machines, request, window, job, config. After a break, "all"."""
+        """What changes at the hub: machines, request, window, job, config. First, and after each break, "all"."""
         events: asyncio.Queue[str] = asyncio.Queue()
         self._events.add(events)
         try:
             while True:
                 await self.call("watch")
+                yield "all"
                 while (what := await events.get()) != "gone":
                     yield what
-                yield "all"
         finally:
             self._events.discard(events)
 

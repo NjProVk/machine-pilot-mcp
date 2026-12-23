@@ -1,6 +1,7 @@
 """The MCP server: the tools through which a model works on the user's machines. The hub does the work."""
 
 import asyncio
+import contextlib
 import logging
 import secrets
 import time
@@ -54,6 +55,9 @@ class TakenBack:
             self._reasons[str(ctx.params.get("requestId"))] = str(ctx.params.get("reason") or "")
             for old in list(self._reasons)[:-50]:
                 del self._reasons[old]
+        client = ctx.session.client_params
+        if client is not None:
+            ctx.lifespan_context.introduce(client.client_info.name)
         return await call_next(ctx)
 
     async def by_the_user(self, request_id: str) -> bool:
@@ -78,6 +82,16 @@ class State:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    def introduce(self, name: str) -> None:
+        """The hub is told who uses it as soon as the client has said it, with its first message."""
+
+        async def tell() -> None:
+            with contextlib.suppress(HubError):
+                await self.hub.introduce(name)
+
+        if name and name != self.hub.name:
+            self.spawn(tell())
+
     async def ask(self, method: str, on_progress: Progress | None = None, **params: Any) -> dict[str, Any]:
         try:
             return await self.hub.call(method, on_progress=on_progress, **params)
@@ -96,7 +110,7 @@ async def _state(ctx: Here) -> State:
     state = ctx.request_context.lifespan_context
     client = ctx.session.client_params
     if client is not None:
-        await state.hub.introduce(client.client_info.name)  # for the journal
+        await state.hub.introduce(client.client_info.name)  # before the call: it is written down with it
     return state
 
 

@@ -226,6 +226,8 @@ class HubClient:
                 raise ValueError("not our hub")
             proof = device.proof(key, "client", theirs, mine).hex()
             await link.ask("enter", 10, proof=proof, only=self.only, local_files=self.local_files, agent=self.agent)
+            if self.name != about["name"]:  # told meanwhile
+                await link.ask("introduce", 10, name=self.name)
         except (LinkLost, RpcError, KeyError, TypeError, ValueError):
             link.close("this is not the hub")
             return None

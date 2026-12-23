@@ -59,6 +59,14 @@ async def test_the_tools(client):
     assert tools["machine_run"].input_schema["required"] == ["command", "on"]
 
 
+@pytest.mark.parametrize("era", ERAS)
+async def test_the_hub_knows_its_client_by_name_before_the_first_call(served, hub, programs, era):
+    await paired(hub, programs, "web1")  # with a machine in the list the server connects as soon as it starts
+    async with connected(era) as client:
+        await client.list_tools()
+        await until(lambda: [one.name for one in served.clients] == ["a-client"])
+
+
 async def test_the_descriptions_stay_small(client):
     # They go to the model with every request. Here 4.2 characters make a token, so this is less than 1500 tokens.
     tools = [tool.model_dump(by_alias=True, exclude_none=True) for tool in (await client.list_tools()).tools]

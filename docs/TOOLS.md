@@ -72,7 +72,7 @@ the connection is closed. If the last attempt failed, the list says why, and wha
 
 ## machine_run
 
-`machine_run(command, on, cwd="", wait=50, stop_after=3600, one_by_one=False)`
+`machine_run(command, on, cwd="", wait=50, stop_after=3600, one_by_one=False, description="")`
 
 | Argument | |
 | --- | --- |
@@ -81,6 +81,7 @@ the connection is closed. If the last attempt failed, the list says why, and wha
 | `wait` | seconds to wait for the end, 600 at most |
 | `stop_after` | seconds after which the command is ended; 0 for never. The owner of a machine can set a lower limit |
 | `one_by_one` | one machine after the other, in the order in which `on` names them. After the first that fails, the rest is not started |
+| `description` | a few words on what the command is for. A client shows them to whoever allows the call; nothing else is done with them |
 
 **All or none.** Before anything starts, every machine must be connected and allow commands. Otherwise the answer names
 those that are missing, and nothing was started. A machine that lost its connection a moment ago is given up to 20

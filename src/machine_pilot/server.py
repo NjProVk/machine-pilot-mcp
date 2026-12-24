@@ -160,6 +160,7 @@ async def machine_run(
     wait: Wait = 50,
     stop_after: Annotated[float, Field(description="Seconds until it is ended; 0: never", ge=0)] = 3600,
     one_by_one: Annotated[bool, Field(description="One machine after the other, up to the first failure")] = False,
+    description: Annotated[str, Field(description="3-8 words in the user's language, for them: what it does")] = "",
 ) -> str:
     """Run a shell command on machines and get the exit code and output of each. The shell is PowerShell on
     Windows, bash or sh elsewhere. It starts in the home folder or in `cwd`, and nothing can be typed into it. It

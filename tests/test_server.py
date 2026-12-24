@@ -95,7 +95,8 @@ async def test_a_command_from_the_question_to_the_answer(client, hub, programs):
     await paired(hub, programs, "web2")
     listed = (await told(client, "machine_list")).splitlines()
     assert listed[0] == "2 machines" and listed[2].startswith("web1 · ")
-    text = await told(client, "machine_run", command="echo hello", on=["web1", "web2"])
+    text = await told(client, "machine_run", command="echo hello", on=["web1", "web2"], description="Says hello")
+    assert "Says hello" not in text  # it is for the person who allows the call, and the model knows it
     assert re.fullmatch(r"j1 · web1, web2 · exit 0 · [\d.]+ s\n\[output (\w{6})\]\nhello\n\[end \1\]", text)
     assert "j1 · echo hello · web1, web2 exit 0" in await told(client, "machine_job")
     assert hub.journal.tail(1)[0]["client"] == "a-client"

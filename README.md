@@ -173,6 +173,7 @@ Written after `machine-pilot-mcp` in the configuration of the client:
 | --- | --- |
 | `add`, `pair`, `approve` | add machines |
 | `list`, `rename`, `label`, `remove` | the list. `remove --clean` also ends your commands on the machine and removes what they left |
+| `off NAME`, `on NAME` | a machine that is off stays in the list, and nothing is done on it, whoever asks |
 | `run web1,web2 uptime` | run a command yourself; with one machine you see the output as it comes |
 | `log` | what was done on the machines, and by which program |
 | `doctor` | checks the port, the firewall, ssh and its keys, and every machine, and says what to do |

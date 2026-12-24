@@ -75,14 +75,17 @@ async def examine(hub: HubClient) -> list[Finding]:
     findings = [Finding(OK, f"{PROGRAM} {__version__}, Python {platform.python_version()}, {device._system()[1]}")]
     state = await hub.call("status")
     rows, found = await asyncio.gather(hub.call("machines", wait=20), hub.call("examine"))
-    paired = [row for row in rows["machines"] if row["kind"] == "device"]
-    servers = [row for row in rows["machines"] if row["kind"] == "ssh"]
+    off = [row["name"] for row in rows["machines"] if row.get("off")]
+    paired = [row for row in rows["machines"] if row["kind"] == "device" and not row.get("off")]
+    servers = [row for row in rows["machines"] if row["kind"] == "ssh" and not row.get("off")]
     findings += _hub(state, found)
     findings += await asyncio.to_thread(lambda: list(_port(state, paired, found["image"])))
     findings += _ssh(found["ssh"], servers)
     findings += _paired(paired)
     tried = await asyncio.gather(*(hub.call("machine/try", machine=row["id"]) for row in servers))
     findings += [_server(row, one) for row, one in zip(servers, tried, strict=True)]
+    if off:
+        findings.append(Finding(NOTE, f"Switched off, so not tried: {', '.join(off)}", f"{PROGRAM} on {off[0]}"))
     if not rows["machines"]:
         findings.append(Finding(NOTE, "There are no machines yet", f"{PROGRAM} add user@host\n{PROGRAM} pair"))
     return findings

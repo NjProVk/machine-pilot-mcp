@@ -26,6 +26,8 @@ class Named(Protocol):
     def name(self) -> str: ...
     @property
     def labels(self) -> list[str]: ...
+    @property
+    def off(self) -> bool: ...
 
 
 Machine = TypeVar("Machine", bound=Named)
@@ -78,18 +80,22 @@ def _listed(words: Iterable[str]) -> str:
     return ", ".join(known[:_SHOWN]) + more if known else "none"
 
 
-def select(machines: Sequence[Machine], on: Sequence[str]) -> list[Machine]:
+def select(machines: Sequence[Machine], on: Sequence[str], off: bool = False) -> list[Machine]:
     """The machines that a call names: by name or id, by "label:web" or "label:web+prod" (both), or "all".
 
     They add up, in the order in which they are named: whoever goes one by one says who is first. One name that fits
     nothing is an error for the whole call: running a command on half of the machines somebody meant is worse than on
     none.
+
+    A machine that the user has switched off is left out of a label and of "all". Named by itself it is an error, unless
+    the call only changes the list (off).
     """
     if not machines:
         how = "with the tool machine_add, or with `machine-pilot-mcp pair` in a terminal"
         raise SelectionError(f"there are no machines yet. One is added {how}")
     chosen: dict[str, Machine] = {}
     unknown: list[str] = []
+    resting: list[str] = []
     wanted = [item.strip() for item in on if item.strip()]
     for item in wanted:
         if item.casefold() == "all":
@@ -99,10 +105,19 @@ def select(machines: Sequence[Machine], on: Sequence[str]) -> list[Machine]:
             found = [machine for machine in machines if labels <= set(machine.labels)]
         else:
             found = [machine for machine in machines if item.casefold() in (machine.id, machine.name.casefold())]
-        for machine in found:
+        there = [machine for machine in found if off or not machine.off]
+        for machine in there:
             chosen.setdefault(machine.id, machine)
         if not found:
             unknown.append(item)
+        elif not there:
+            resting += [machine.name for machine in found]
+    if resting:
+        names = _listed(resting)
+        raise SelectionError(
+            f"{names} {'is' if len(set(resting)) == 1 else 'are'} switched off by the user, so nothing was done. "
+            "Only the user switches a machine on again"
+        )
     if unknown or not wanted:
         problem = f"no machine fits {_listed(unknown)}" if unknown else "name the machines"
         names = _listed(machine.name for machine in machines)

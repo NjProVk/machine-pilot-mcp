@@ -165,6 +165,7 @@ class Control:
         }
         self._for_whole: dict[str, Method] = {
             "machine/rename": self._rename,
+            "machine/switch": self._switch,
             "machine/label": self._label,
             "machine/remove": self._remove,
             "server/add": self._add_server,
@@ -416,7 +417,7 @@ class Control:
         return {"machines": self.hub.machines.public(client.only)}
 
     def _one(self, client: Client, params: Params) -> Machine:
-        found = self.hub.machines.select([params.text("machine")], client.only)
+        found = self.hub.machines.select([params.text("machine")], client.only, off=True)
         if len(found) != 1:
             raise SelectionError("name one machine")
         return found[0]
@@ -426,8 +427,13 @@ class Control:
         return {"machine": row.public()}
 
     async def _label(self, client: Client, params: Params) -> dict[str, Any]:
-        rows = self.hub.machines.select(params.texts("on"), client.only)
+        rows = self.hub.machines.select(params.texts("on"), client.only, off=True)
         self.hub.machines.relabel(rows, params.texts("add", []), params.texts("remove", []), by=client.name)
+        return {"machines": [row.public() for row in rows]}
+
+    async def _switch(self, client: Client, params: Params) -> dict[str, Any]:
+        rows = self.hub.machines.select(params.texts("on"), client.only, off=True)
+        self.hub.machines.switch(rows, off=params.flag("off"), by=client.name)
         return {"machines": [row.public() for row in rows]}
 
     async def _remove(self, client: Client, params: Params) -> dict[str, Any]:

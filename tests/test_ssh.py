@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import sys
+import time
 from multiprocessing.connection import Listener
 from pathlib import Path
 
@@ -337,6 +338,54 @@ async def test_a_hub_that_starts_again_finds_the_servers(hub, servers, folder):
 
 
 # Leaving ------------------------------------------------------------------------------------------------
+async def test_a_server_that_is_switched_off_is_not_called(hub, servers):
+    row = await hub.add_server("web1", by="test")
+    before = len(servers.calls)
+    hub.machines.switch([row], off=True, by="test")
+    await until(lambda: not hub.machines.online(row.id))
+    with pytest.raises(SelectionError, match="web1 is switched off by the user"):
+        await hub.calls.run("echo hello", ["web1"], wait=30)
+    with pytest.raises(NotConnected, match="it is switched off") as told:
+        await hub.machines.reach(row, 0.0, patient=False)
+    assert told.value.reason == "off" and len(servers.calls) == before
+    hub.machines.switch([row], off=False, by="test")
+    assert (
+        text_of(await hub.calls.run("echo hello", ["web1"], wait=30)) == "hello\n" and len(servers.calls) == before + 1
+    )
+
+
+async def test_a_command_goes_on_while_its_server_is_switched_off(hub, servers):
+    """Switching off is no stop: what runs there runs, and its end is heard of once the server is on again."""
+    row = await hub.add_server("web1", by="test")
+    slow = python("import time; print('began', flush=True); time.sleep(3); print('done')")
+    result = await hub.calls.run(slow, ["web1"], wait=1)
+    hub.machines.switch([row], off=True, by="test")
+    began, before = time.process_time(), len(servers.calls)
+    read = await hub.calls.read(result["job"], wait=4)
+    assert read["parts"][0]["state"] == "running" and not read["parts"][0]["connected"]
+    assert time.process_time() - began < 1.5 and len(servers.calls) == before  # nobody asks in a circle meanwhile
+    hub.machines.switch([row], off=False, by="test")
+    read = await hub.calls.read(result["job"], wait=20)
+    assert read["parts"][0]["state"] == "ended" and text_of(read) == "began\ndone\n"
+
+
+async def test_a_paired_machine_is_there_at_once_when_it_is_on_again(hub, programs):
+    _program, row = await paired(hub, programs, "laptop")
+    link = hub.machines.links[row.id]
+    hub.machines.switch([row], off=True, by="test")
+    with pytest.raises(SelectionError, match="laptop is switched off by the user"):
+        await hub.files.read(["laptop"], "~")
+    hub.machines.switch([row], off=False, by="test")
+    assert (
+        text_of(await hub.calls.run("echo hello", ["laptop"], wait=30), "laptop") == "hello\n"
+        and hub.machines.links[row.id] is link
+    )
+    assert [(entry["action"], entry["by"]) for entry in hub.journal.tail(20) if entry["action"] in ("off", "on")] == [
+        ("off", "test"),
+        ("on", "test"),
+    ]
+
+
 async def test_removing_a_server_leaves_it_as_it_is_or_clean(hub, servers, tmp_path):
     row = await hub.add_server("web1", by="test")
     await hub.calls.run("echo hello", ["web1"], wait=30)

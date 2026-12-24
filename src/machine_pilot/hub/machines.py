@@ -79,8 +79,9 @@ class Machines:
         """The machines a client may know of: all, or those with the label it was started for."""
         return [row for row in self.rows if not only or only in row.labels]
 
-    def select(self, on: Sequence[str], only: str = "") -> list[Machine]:
-        return selection.select(self.seen_by(only), on)
+    def select(self, on: Sequence[str], only: str = "", off: bool = False) -> list[Machine]:
+        """off: also those that are switched off, for a change of the list."""
+        return selection.select(self.seen_by(only), on, off)
 
     def link(self, machine_id: str) -> Link | None:
         link = self.links.get(machine_id)
@@ -164,6 +165,19 @@ class Machines:
             self.journal.write("label", machine=row.name, id=row.id, labels=labels, by=by)
         self.save()
 
+    def switch(self, rows: Sequence[Machine], off: bool, by: str) -> None:
+        """Off: nothing is done on a machine, and a server is not called. A paired one stays connected, to be there at
+        once when it is on again. What runs there goes on."""
+        for row in rows:
+            if row.off is not off:
+                row.off = off
+                self.journal.write("off" if off else "on", machine=row.name, id=row.id, by=by)
+                if off and row.kind == "ssh" and (link := self.link(row.id)) is not None:
+                    link.close("it was switched off")
+        self.save()
+        self._arrivals.set()  # whoever waits for one looks again
+        self._arrivals = asyncio.Event()
+
     async def remove(self, machine_id: str, by: str, clean: bool = False) -> Machine:
         """Take a machine off the list. A paired one is told so now, or when it calls next, and erases its half.
         clean: first remove what was left on it, or fail if that cannot be done."""
@@ -241,7 +255,16 @@ class Machines:
 
     async def reach(self, row: Machine, until: float, patient: bool = True) -> Link:
         """The connection to a machine. A paired one calls by itself, and may come back until this time (of
-        time.monotonic). A server is called: again and again until then when patient, else once and at once."""
+        time.monotonic). A server is called: again and again until then when patient, else once and at once. One that is
+        switched off is as good as away."""
+        while row.off:
+            if (left := until - time.monotonic()) <= 0:
+                raise NotConnected("it is switched off", reason="off")
+            try:
+                async with asyncio.timeout(left):
+                    await self._arrivals.wait()
+            except TimeoutError:
+                continue
         if row.kind == "ssh":
             return await self._call(row, until, patient)
         while (link := self.link(row.id)) is None:
@@ -337,9 +360,9 @@ class Machines:
             raise
         finally:
             del self._dialling[row.id]
-        if self.get(row.id) is None:
+        if self.get(row.id) is None or row.off:
             session.close()
-            raise NotConnected("it was removed from the list")
+            raise NotConnected("it was removed from the list" if not row.off else "it is switched off")
         return self.take(row, session)
 
     def drop(self, via: str, why: str) -> None:

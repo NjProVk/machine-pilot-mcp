@@ -197,6 +197,8 @@ async def list_machines(hub: HubClient, args: argparse.Namespace) -> int:
 
 
 def _state(row: dict[str, Any]) -> str:
+    if row.get("off"):
+        return "switched off"
     if row["online"]:
         return "connected"
     if row["kind"] == "ssh":
@@ -214,6 +216,13 @@ async def label(hub: HubClient, args: argparse.Namespace) -> int:
     machines = (await hub.call("machine/label", on=args.machine, add=args.add, remove=args.remove))["machines"]
     for machine in machines:
         say(f"{machine['name']}: {', '.join(machine['labels']) or 'no labels'}")
+    return 0
+
+
+async def switch(hub: HubClient, args: argparse.Namespace) -> int:
+    off = args.command == "off"
+    for machine in (await hub.call("machine/switch", on=args.machine, off=off))["machines"]:
+        say(f"{machine['name']} is switched {'off: nothing is done there' if off else 'on'}.")
     return 0
 
 
@@ -448,6 +457,9 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("machine", nargs="+", help='names, "label:NAME" or "all"')
     one.add_argument("--add", action="append", default=[], metavar="LABEL")
     one.add_argument("--remove", action="append", default=[], metavar="LABEL")
+    for word, what in (("off", "keep machines in the list, and let nothing be done on them"), ("on", "the opposite")):
+        one = command(word, switch, what)
+        one.add_argument("machine", nargs="+", help='names, "label:NAME" or "all"')
     one = command("remove", remove, "take a machine off the list")
     one.add_argument("machine")
     one.add_argument("--clean", action="store_true", help="also remove from it the outputs of commands and the like")

@@ -155,6 +155,7 @@ class Machine:
     via: str = "network"  # or bluetooth, ssh
     added: float = 0.0
     seen: float = 0.0
+    off: bool = False  # switched off by the user: it stays in the list, and nothing is done on it
     secret_hash: str = ""
 
     def public(self) -> dict[str, Any]:

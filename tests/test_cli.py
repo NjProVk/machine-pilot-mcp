@@ -220,6 +220,17 @@ async def test_the_list_and_its_changes(typed, hub, programs):
     command = typed("list", "--json")
     await command.end()
     assert [row["name"] for row in json.loads(command.out)] == ["front", "db1"] and "secret" not in command.out
+    # Switched off: it stays in the list, and everything but work goes on with it.
+    command = typed("off", "db1", "front")
+    assert await command.end() == 0 and command.out.splitlines()[0] == "db1 is switched off: nothing is done there."
+    command = typed("list")
+    assert await command.end() == 0 and [
+        re.search(r"switched off", line) is not None for line in command.out.splitlines()[1:]
+    ] == [True, True]
+    command = typed("run", "db1", "hostname")
+    assert await command.end() == 1 and "db1 is switched off by the user" in command.err
+    assert await typed("label", "db1", "--add", "spare").end() == 0 and await typed("on", "all").end() == 0
+    assert [row.off for row in hub.machines.rows] == [False, False]
     assert await typed("remove", "front").end() == 0
     assert [row.name for row in hub.machines.rows] == ["db1"]
     command = typed("remove", "front")

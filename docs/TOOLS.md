@@ -35,6 +35,9 @@ labels, or "all"
 
 With `--only LABEL` a server knows only the machines with that label, and `all` means those.
 
+A machine that you have switched off (`machine-pilot-mcp off NAME`) is left out of labels and of `all`. A call that names
+it is an error. No tool switches it on again.
+
 ## The marks around a machine's words
 
 ```

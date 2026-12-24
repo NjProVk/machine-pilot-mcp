@@ -12,6 +12,7 @@ class Row:
     id: str
     name: str
     labels: list[str] = field(default_factory=list)
+    off: bool = False
 
 
 ROWS = [Row("m-1", "web1", ["web", "prod"]), Row("m-2", "web2", ["web"]), Row("m-3", "db1", ["prod"]), Row("m-4", "ПК")]
@@ -82,3 +83,20 @@ def test_labels_are_plain_words():
     for wrong in (["two words"], ["a+b"], [""], ["x" * 33], [str(number) for number in range(17)]):
         with pytest.raises(ValueError):
             selection.check_labels(wrong)
+
+
+def test_a_machine_that_is_switched_off_is_left_out_and_never_meant():
+    rows = [*ROWS[:2], Row("m-5", "web3", ["web", "spare"], off=True), Row("m-6", "web4", ["spare"], off=True)]
+    assert [row.name for row in selection.select(rows, ["label:web"])] == ["web1", "web2"]
+    assert [row.name for row in selection.select(rows, ["all"])] == ["web1", "web2"]
+    for on, named in (
+        (["web3"], "web3 is"),
+        (["web1", "m-5"], "web3 is"),
+        (["label:spare"], "web3, web4 are"),
+        (["web1", "web9", "web4"], "web4 is"),
+    ):
+        with pytest.raises(selection.SelectionError, match=f"{named} switched off by the user, so nothing was done"):
+            selection.select(rows, on)
+    with pytest.raises(selection.SelectionError, match="web3, web4 are switched off"):
+        selection.select(rows[2:], ["all"])
+    assert [row.name for row in selection.select(rows, ["web3", "label:spare"], off=True)] == ["web3", "web4"]

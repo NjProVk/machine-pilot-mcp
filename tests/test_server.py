@@ -207,6 +207,20 @@ async def test_mistakes_with_files_are_told_to_the_model(client, hub, web):
     assert not (await told(client, "machine_read", on=["all"], path="conf")).startswith("ERROR")
 
 
+async def test_the_model_is_told_which_machines_the_user_has_switched_off(client, hub, programs):
+    await paired(hub, programs, "web1")
+    _program, second = await paired(hub, programs, "web2")
+    hub.machines.relabel(hub.machines.rows, ["web"], [], by="test")
+    hub.machines.switch([second], off=True, by="test")
+    listed = await told(client, "machine_list")
+    assert re.search(
+        r"^web2 · .*switched off by the user: nothing is done there until they switch it on$", listed, re.MULTILINE
+    )
+    assert "web2" not in await told(client, "machine_run", command="echo hi", on=["label:web"])
+    refused = await told(client, "machine_run", command="echo hi", on=["web2"])
+    assert refused.startswith("ERROR") and "web2 is switched off by the user, so nothing was done" in refused
+
+
 async def test_a_folder_of_this_computer_can_be_opened(served, hub, web, tmp_path):
     (tmp_path / "mine").mkdir()
     (tmp_path / "mine" / "note").write_text("x")

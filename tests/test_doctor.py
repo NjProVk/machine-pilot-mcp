@@ -85,6 +85,17 @@ async def test_machines_that_are_here_and_those_that_are_not(served, hub, progra
     assert about(found, "Only this computer").state == doctor.NOTE
 
 
+async def test_what_is_switched_off_is_not_tried(served, hub, folder, servers):
+    servers.add("gone", error="ssh: connect to host gone port 22: Connection refused")
+    row = await hub.add_server("web1", by="test")
+    row.name, row.ssh = "gone", "gone"
+    hub.machines.switch([row], off=True, by="test")
+    before = len(servers.calls)
+    told = about(await findings(folder), "Switched off")
+    assert told.text == "Switched off, so not tried: gone" and told.advice.endswith("on gone")
+    assert not [call for call in servers.calls[before:] if call["host"] == "gone"]
+
+
 async def test_servers_are_tried(served, hub, folder, servers):
     servers.add("web2", error="ssh: connect to host web2 port 22: Connection refused")
     for name in ("web1", "web3"):

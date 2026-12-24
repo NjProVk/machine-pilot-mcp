@@ -304,6 +304,8 @@ def machine(info: dict[str, str]) -> str:
 
 def standing(row: dict[str, Any], now: float) -> tuple[str, bool]:
     """How the connection to a machine stands, if that has to be said, and whether the machine is away."""
+    if row.get("off"):
+        return "switched off by the user: nothing is done there until they switch it on", False
     if row["online"]:
         return "", False
     if row["problem"]:

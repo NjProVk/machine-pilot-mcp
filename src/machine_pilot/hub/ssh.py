@@ -10,11 +10,13 @@ Keys, agent, jump hosts and known hosts are the user's. The hub keeps none of th
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import ipaddress
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -64,10 +66,55 @@ STARTS = {
         'if $p -I -c "import sys;sys.exit(sys.version_info<(3,8))" </dev/null >/dev/null 2>&1; '
         f"then exec $p {_RUN}; fi; done; exit {NO_PYTHON}'"
     ),
-    # A Windows server has cmd or PowerShell there.
+    # A Windows server has cmd or PowerShell there. It is asked where its Python is first (_SEARCH).
     "python": f"python {_RUN}",
     "py": f"py -3 {_RUN}",
 }
+
+# On Windows a Python is often installed and in no PATH: its installer leaves PATH as it was, and some versions of the
+# SSH server lose the user's part of it. So the server is asked for one. The question goes over standard input as plain
+# text: nothing in it is for one shell or another, and it does not look like what a protection against viruses stops. It
+# looks only where no other user of that computer can put a program: neither in the root of a disk nor in ProgramData.
+# The install manager of Python would download one when it is asked for what is not there.
+_SEARCH_WITH = "powershell -NoProfile -NonInteractive -Command -"
+_SEARCH_MARK = "machine-pilot-python "
+_SEARCH = r"""
+$ErrorActionPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue';
+$env:PYTHON_MANAGER_AUTOMATIC_INSTALL = 'false';
+$places = @(Get-Command python, python3, py -CommandType Application -All | ForEach-Object { $_.Path });
+$places += foreach ($folder in "$env:LOCALAPPDATA\Programs\Python", "$env:LOCALAPPDATA\Python",
+    $env:ProgramFiles) {
+    Get-ChildItem "$folder\Python*\python.exe" |
+    Sort-Object { [int]('0' + ($_.Directory.Name -replace '\D')) } -Descending | ForEach-Object { $_.FullName } };
+$places += foreach ($key in Get-ItemProperty 'HKCU:\Software\Python\*\*\InstallPath',
+    'HKLM:\Software\Python\*\*\InstallPath', 'HKLM:\Software\WOW6432Node\Python\*\*\InstallPath') {
+    if ($key.ExecutablePath) { $key.ExecutablePath }
+    elseif ($key.'(default)') { Join-Path $key.'(default)' python.exe } };
+$places += foreach ($name in 'miniconda3', 'anaconda3', 'miniforge3') { "$env:USERPROFILE\$name\python.exe" };
+$places += Get-ChildItem "$env:USERPROFILE\.local\bin\python3*.exe" | ForEach-Object { $_.FullName };
+$places += "$env:USERPROFILE\scoop\apps\python\current\python.exe";
+$python = ''; foreach ($place in $places) { if (-not $python -and (Test-Path -LiteralPath $place -PathType Leaf)) {
+    $null | & $place -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' *> $null;
+    if ($LASTEXITCODE -eq 0) { $python = $place } } };
+$shell = (Get-ItemProperty 'HKLM:\SOFTWARE\OpenSSH').DefaultShell;
+'machine-pilot-python ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$shell|$python"))
+"""
+
+
+def _question() -> bytes:
+    """The search in one line: PowerShell takes what comes over standard input line by line."""
+    return " ".join(_SEARCH.split()).encode("ascii") + b"\n\n"
+
+
+def _starts(shell: str, python: str) -> list[str]:
+    """The words that start this Python on a Windows server, for the shell that it uses first. No name of a shell means
+    cmd with the server of Microsoft; another server may still have PowerShell there."""
+    ways = [f'"{python}" {_RUN}', "& '{}' {}".format(python.replace("'", "''"), _RUN)]
+    name = re.split(r"[\\/]", shell)[-1].casefold()
+    if "powershell" in name or "pwsh" in name:
+        return ways[::-1]
+    return [f"{shlex.quote(python)} {_RUN}"] if name.removesuffix(".exe") in ("bash", "sh", "zsh") else ways
+
 
 _LOADER = """
 import importlib.util, os, sys, zlib
@@ -258,21 +305,58 @@ class Ssh:
             device.write_private(self._file, path + "\n")
 
     async def open(self, target: Target, start: str = "") -> Session:
-        """Connect to a server and start the program there. start: the way that worked before."""
+        """Connect to a server and start the program there. start: the way that worked before, one of STARTS or the very
+        words that a search has given."""
         found = await asyncio.to_thread(agent.find, self.agent_told)
-        problem = Unreachable("there is no way to start a program there")
-        for index, name in enumerate(sorted(STARTS, key=lambda one: one != start)):
-            session = await self._begin(target, name, found)
+        problem: Unreachable | None = None
+        ways = list(dict.fromkeys([start or "sh", "sh", _SEARCH_WITH, "python", "py"]))
+        while ways:
+            way = ways.pop(0)
+            if way == _SEARCH_WITH:
+                there = await self._search(target, found)
+                if not there and problem and problem.reason == "no_python":
+                    break  # no Windows server, and it has said clearly what is missing
+                ways = there + ways
+                continue
+            session = await self._begin(target, way, found)
             if session.hello:
                 self._sessions = {one for one in self._sessions if not one.over} | {session}
                 return session
             code, errors = await session.end()
             failure = Unreachable(*explain(target, code, errors, session.noise, found))
-            if code in (255, NO_PYTHON, None) or session.start:
-                raise failure  # ssh itself failed, or the server said clearly what is missing
-            if index == 0:
-                problem = failure
-        raise problem
+            if code in (255, None) or session.start:
+                raise failure  # ssh itself failed, or the program there did not come to speak
+            problem = problem or failure
+        raise problem or Unreachable("there is no way to start a program there")
+
+    async def _search(self, target: Target, found: agent.Agent) -> list[str]:
+        """Ask a Windows server where its Python is. Gives the words that start it there, or none if nobody answered."""
+        process = await self._call(target, _SEARCH_WITH, found)
+        try:
+            async with asyncio.timeout(PATIENCE):
+                said, errors = await process.communicate(_question())
+        except TimeoutError:
+            return []
+        finally:
+            if process.returncode is None:
+                process.kill()
+        lines = said.decode("utf-8", "replace").splitlines()
+        answer = next((line[len(_SEARCH_MARK) :] for line in lines if line.startswith(_SEARCH_MARK)), None)
+        if answer is None:
+            if process.returncode == 255:
+                raise Unreachable(*explain(target, 255, errors.decode("utf-8", "replace"), "", found))
+            return []
+        try:
+            shell, _, python = base64.b64decode(answer).decode("utf-8").partition("|")
+        except ValueError:
+            return []
+        if not python:
+            raise Unreachable(
+                f"{target.host} has no Python 3.8 or newer. Install one there: winget install Python.Python.3.13",
+                "",
+                "no_python_windows",
+            )
+        return _starts(shell, python) if re.fullmatch(r'[^"\r\n]{1,1000}', python) else []
 
     async def look(self, targets: dict[str, Target]) -> dict[str, Any]:
         """For `doctor`: which ssh this is, where its agent was found, and for which of the servers ~/.ssh/config names
@@ -312,17 +396,17 @@ class Ssh:
         command = program(self.config.ssh)
         return await asyncio.to_thread(look)
 
-    async def _begin(self, target: Target, name: str, found: agent.Agent) -> Session:
+    async def _call(self, target: Target, command: str, found: agent.Agent) -> asyncio.subprocess.Process:
         environment = {key: value for key, value in os.environ.items() if key != agent.VARIABLE}
         if found.path:
             environment[agent.VARIABLE] = found.path
         options = [word for key, value in OPTIONS.items() for word in ("-o", f"{key}={value}")]
         try:
-            process = await asyncio.create_subprocess_exec(
+            return await asyncio.create_subprocess_exec(
                 *program(self.config.ssh),
                 *options,
                 *target.arguments(),
-                STARTS[name],
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -333,13 +417,15 @@ class Ssh:
             raise Unreachable(
                 f"the program ssh cannot be started ({exc.strerror or exc}). Is OpenSSH installed?"
             ) from None
-        session = Session(process, target)
+
+    async def _begin(self, target: Target, way: str, found: agent.Agent) -> Session:
+        session = Session(await self._call(target, STARTS.get(way, way), found), target)
         try:
             async with asyncio.timeout(PATIENCE):
                 await session.begin(f"machine-pilot {secrets.token_hex(8)}")
-            session.start = name
+            session.start = way
         except TimeoutError:
-            session.noise, session.start = f"nothing came for {PATIENCE:.0f} s", name
+            session.noise, session.start = f"nothing came for {PATIENCE:.0f} s", way
         except LinkLost:
             pass
         except BaseException:

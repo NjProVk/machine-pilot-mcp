@@ -114,6 +114,59 @@ async def test_a_windows_server(hub, servers, shell):
     assert len(servers.calls) == before + 1  # what worked the first time is tried first
 
 
+@pytest.fixture
+def account(tmp_path, monkeypatch):
+    """The settings of a Windows account whose Python is where its installer puts it, and in no PATH."""
+    import _winapi
+
+    home = tmp_path / "Мария O'Neil"
+    programs = home / "Programs" / "Python"
+    programs.mkdir(parents=True)
+
+    def install(folder="Python313"):
+        _winapi.CreateJunction(sys.base_prefix, str(programs / folder))
+        return programs / folder / "python.exe"
+
+    # What this computer itself has installed is not there.
+    monkeypatch.setattr(ssh, "_SEARCH", ssh._SEARCH.replace(r"Software\Python", r"Software\Nothing here"))
+    system = Path(os.environ["SYSTEMROOT"], "System32")
+    path = f"{system};{system / 'WindowsPowerShell/v1.0'}"
+    install.environment = {"ProgramFiles": "", "USERPROFILE": str(tmp_path), "LOCALAPPDATA": str(home), "PATH": path}
+    yield install
+    for folder in programs.iterdir():
+        os.rmdir(folder)  # the junction, not what it leads to
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the shells of a Windows server")
+@pytest.mark.parametrize("shell", ["cmd", "powershell"])
+async def test_a_python_that_windows_does_not_name_is_found(hub, servers, account, shell):
+    """Its installer leaves PATH as it was, and some versions of the SSH server there lose the user's part of it."""
+    there = account()
+    servers.add("win", shell=shell, env=account.environment)
+    row = await hub.add_server("win", by="test")
+    assert str(there).replace("'", "''" if shell == "powershell" else "'") in row.start
+    assert text_of(await hub.calls.run("echo hello", ["win"], wait=30), "win") == "hello\n"
+    before = len(servers.calls)
+    hub.machines.links[row.id].close("the test")
+    await hub.calls.run("echo hello", ["win"], wait=30)
+    assert len(servers.calls) == before + 1  # and goes straight to it the next time
+    os.rmdir(there.parent)
+    newer = account("Python314")
+    hub.machines.links[row.id].close("the test")
+    await hub.calls.run("echo hello", ["win"], wait=30)
+    assert "Python314" in row.start and newer.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the shells of a Windows server")
+@pytest.mark.parametrize("shell", ["cmd", "powershell"])
+async def test_a_windows_server_without_python_is_told_apart(hub, servers, account, shell):
+    servers.add("win", shell=shell, env=account.environment)
+    with pytest.raises(ssh.Unreachable, match=r"Python 3\.8 or newer.*winget install") as told:
+        await hub.add_server("win", by="test")
+    assert told.value.reason == "no_python_windows" and not told.value.words
+    assert [call["command"].split()[0] for call in servers.calls] == ["sh", "powershell"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a POSIX server")
 async def test_a_server_without_a_usable_python_is_told_apart(hub, servers, tmp_path):
     tools = tmp_path / "tools"

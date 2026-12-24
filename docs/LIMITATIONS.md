@@ -15,6 +15,8 @@ And by hand, without any stand-in:
 
 - the `ssh` of Windows (OpenSSH 9.5) and that of Git (9.9) to an OpenSSH server 9.6 on Ubuntu: commands, files and
   folders both ways;
+- the same `ssh` of Windows to a laptop with Windows 11 and Microsoft's OpenSSH server 10.4, over Wi-Fi: commands, files,
+  and a command that went on to its end while the connection was cut;
 - a paired machine behind a line slowed down to 0.5 Mbit/s: 24 MB came in nine minutes, without a break;
 - the questions in real terminals of Windows and Linux, with Ctrl+C at each of them;
 - autostart as a user service of systemd: switched on, killed and back by itself with a command still running, switched
@@ -29,8 +31,8 @@ And by hand, without any stand-in:
 - **Android in Termux, iPhone and iPad in iSH.** The program uses only what Python 3.8 has there, and the special cases
   of both are tested with stand-ins.
 - **Bluetooth through the air.** The protocol was tested over a pair of sockets.
-- **A Windows computer as an SSH server.** Its shells were tested with a stand-in for `ssh`. If its `sshd` ends what a
-  session has started, a command ends with the connection.
+- **A Windows computer with an SSH server other than Microsoft's.** If that server ends what a session has started, a
+  command ends with the connection.
 - **The task of the Windows Task Scheduler.** Windows has checked its syntax; it was not run after a restart of the
   computer.
 

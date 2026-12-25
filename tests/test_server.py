@@ -460,7 +460,14 @@ async def test_a_server_nobody_uses_yet_starts_no_hub(folder):
         assert not (folder / "hub.json").exists()
         assert "machine_add" in (await client.call_tool("machine_list", {})).content[0].text
     stopped = HubClient("a test", folder=folder)
-    assert device.FileLock.held(folder / "lock")
-    assert await cli.stop(stopped, argparse.Namespace()) == 0
-    assert not device.FileLock.held(folder / "lock")  # its files are free when it says that it has ended
+    await stopped.call("stop")
     await stopped.close()
+
+
+async def test_when_the_hub_is_said_to_have_ended_its_files_are_free(folder):
+    client = HubClient("a test", folder=folder)
+    await client.call("status")
+    assert device.FileLock.held(folder / "lock")
+    assert await cli.stop(client, argparse.Namespace()) == 0
+    assert not device.FileLock.held(folder / "lock")
+    await client.close()

@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import queue
+import random
 import socket
 import ssl
 import threading
@@ -14,13 +15,14 @@ DATA = Path(__file__).resolve().parent / "data"
 
 
 def free_port():
-    """A port number free on 127.0.0.1 for TCP and for UDP: (tcp socket, udp socket)."""
+    """A port number free on 127.0.0.1 for TCP and for UDP: (tcp socket, udp socket). It is below those that systems
+    give to outgoing connections: a test may close it and open it again, and nobody takes it in between."""
     while True:
-        tcp = socket.socket()
-        tcp.bind(("127.0.0.1", 0))
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        place = ("127.0.0.1", random.randrange(20000, 32000))
+        tcp, udp = socket.socket(), socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            udp.bind(tcp.getsockname())
+            tcp.bind(place)
+            udp.bind(place)
             return tcp, udp
         except OSError:
             tcp.close()

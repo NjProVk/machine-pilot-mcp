@@ -173,8 +173,8 @@ uvx machine-pilot-mcp screen laptop control    # and use the mouse and the keybo
 uvx machine-pilot-mcp screen laptop off
 ```
 
-No tool can change that, and neither can the other machine. It works for servers that are reached over `ssh` as well as
-for paired machines, and nothing is installed there: the program comes along, and Python has all that it needs.
+No tool can change that, and neither can the other machine. It works for paired machines as well as for those that are
+reached over `ssh`, and it needs nothing there beyond the Python that commands need, too.
 
 **Whoever sits there comes first.** While an agent looks or acts, a sign on that screen says so and whose agent it is.
 Its button *Stop*, or Ctrl+Alt+End on Windows, ends that at once, and then only you can allow it again. When the person
@@ -184,10 +184,10 @@ uses the mouse or the keyboard, the agent's steps stop, and the agent is told wh
 
 | System | |
 | --- | --- |
-| Windows 10 and 11 | seen and used, also over SSH. Not the questions for administrator rights, and no windows of programs that run as administrator |
-| Linux with X11 | seen and used |
-| Linux with Wayland | seen where `grim` is installed and works, as on Sway and Hyprland. Not used |
-| macOS | seen and used, after macOS has asked its user. Written by Apple's documents and not tried yet |
+| Windows 10 and 11 | seen and used. Not the questions for administrator rights, and no windows of programs that run as administrator. Tried on Windows 11 |
+| Linux with X11 | seen and used. Tried on an X server without a desktop such as GNOME or KDE |
+| Linux with Wayland | only seen, and only where `grim` is installed and works, as on Sway and Hyprland. Not tried on a real one yet |
+| macOS | seen and used, after macOS has asked its user. Not tried on a real one yet |
 
 Pictures go to your MCP client and are kept on neither computer. The journal has each look and each step, and of what
 was typed only how long it was. More in

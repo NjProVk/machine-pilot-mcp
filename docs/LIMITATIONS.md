@@ -22,7 +22,8 @@ And by hand, without any stand-in:
   connection went through a tunnel of `ssh`;
 - the screen of that laptop in both ways, over SSH and with the program: the steps of `machine_control` in a window made
   for it, a person who uses the mouse meanwhile, *Stop* on the sign, a question for administrator rights;
-- the screen of a Linux system, on an X server that showed it to nobody, with a window manager of a few lines;
+- the screen of a Linux system over `ssh` and with the program, on an X server that showed it to nobody. With several
+  windows and a window manager only the parts were tried, and that manager was one of a few lines;
 - a paired machine behind a line slowed down to 0.5 Mbit/s: 24 MB came in nine minutes, without a break;
 - the questions in real terminals of Windows and Linux, with Ctrl+C at each of them;
 - autostart as a user service of systemd: switched on, killed and back by itself with a command still running, switched

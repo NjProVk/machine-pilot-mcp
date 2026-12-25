@@ -85,8 +85,8 @@ machine until you give it: `machine-pilot-mcp screen NAME look`, or `control` fo
   stays for a minute after the last look. Where the sign cannot be shown, nobody looks. On Windows it is not in the
   pictures; elsewhere it is.
 - **The person there ends it.** *Stop* on the sign breaks off what is going on and turns the right off here. The machine
-  tells this computer at once and keeps it in mind by itself, so that it also holds when the connection is gone.
-  Only you can give the right again. Ctrl+Alt+End does the same on Windows.
+  tells this computer at once and keeps it in mind by itself, so that it also holds when the connection is gone. Only you
+  can give the right again. Ctrl+Alt+End does the same on Windows.
 - **The person there comes first.** When they move the mouse or press a key, the steps of an agent end, and none begin
   for three seconds. Keys and buttons that were held down are let go, whatever ends the steps.
 - **Clicks go to what was seen.** Each goes only to the window that was at this place in the picture. When something else
@@ -95,8 +95,8 @@ machine until you give it: `machine-pilot-mcp screen NAME look`, or `control` fo
   program can see or answer them, and lets nothing through to windows of programs that run as administrator. Over SSH
   the helper runs with the ordinary rights of the person, also when the connection has those of an administrator.
 - **Nothing is kept.** Pictures go through the memory of both computers to your MCP client, which may keep them; on macOS
-  through a file that is gone at once. The journals have when somebody looked and which steps were done; of a text only its length, and not which letters were
-  pressed as keys. Errors do not repeat a text either.
+  through a file that is gone at once. The journals have when somebody looked and which steps were done; of a text only
+  its length, and not which letters were pressed as keys. Errors do not repeat a text either.
 
 **What a screen shows is not to be trusted.** A web page or a mail can say “press Allow”. The titles of windows stand
 between the marks like all words of a machine, but nothing can mark what is in a picture. Give `control` only where you

@@ -34,7 +34,7 @@ And by hand, without any stand-in:
 
 - **A real network between two computers**: broadcast and multicast, a firewall that asks, a Wi-Fi that keeps devices
   apart. The tests send these messages to 127.0.0.1.
-- **macOS.** The code for it follows Apple's documents. The tests run there in CI only after the first publication.
+- **macOS.** All tests pass on the Macs of GitHub, but nobody has worked with it on one for longer than they take.
 - **Android in Termux, iPhone and iPad in iSH.** The program uses only what Python 3.8 has there, and the special cases
   of both are tested with stand-ins.
 - **Bluetooth through the air.** The protocol was tested over a pair of sockets.

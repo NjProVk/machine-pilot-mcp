@@ -456,6 +456,8 @@ class Control:
     async def _switch(self, client: Client, params: Params) -> dict[str, Any]:
         rows = self.hub.machines.select(params.texts("on"), client.only, off=True)
         self.hub.machines.switch(rows, off=params.flag("off"), by=client.name)
+        if params.flag("off"):
+            self.hub.screens.leave(rows)
         return {"machines": [row.public() for row in rows]}
 
     async def _allow_screen(self, client: Client, params: Params) -> dict[str, Any]:

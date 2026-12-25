@@ -233,8 +233,9 @@ in it. On a paired machine the journal stays, since it is the record of the owne
 
 The hub asks for these only when its own user has allowed it, and then sends a **grant** along, 8 to 64 characters that it
 makes anew each time its user allows the screen of this machine. Somebody at the machine can stop whoever looks. The
-machine then keeps the grant and refuses it from then on with `2009`, also after a new start. So a stop holds even if the
-hub does not hear of it, and ends when the user of the hub says so once more.
+machine then keeps the grant and refuses it from then on with `2009`, also after a new start, and tells the hub with
+[`screen/stopped`](#what-a-machine-tells). So a stop holds even if the hub does not hear of it, and ends when the user of the
+hub says so once more.
 
 While somebody looks or acts, and for a minute after, the machine shows a sign with the words of `by` and a button to stop
 it. Without a sign it refuses with `2008`.
@@ -332,6 +333,11 @@ Notifications, without an answer:
 - `revoked`: the user removed this machine. It ends the jobs of this hub, erases the pairing and stops.
 - `replaced`: another connection said hello as this machine. The program that hears it stops, as two that come back in
   turns would push each other out without end.
+
+## What a machine tells
+
+- `screen/stopped`: the person there has pressed Stop. `grants` are those that the machine refuses from now on, so the hub
+  ends the right to this screen, and shows nobody at it any more.
 
 ## Pairing
 

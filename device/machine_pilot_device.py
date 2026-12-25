@@ -2775,8 +2775,10 @@ class Hands:
         window = self.desktop.takes(x, y)
         if window is not None and self.desktop.protected(window):
             raise BrokenOff("protected", window.program)
-        if seen is None or window is None:
+        if seen is None or (window is None and not seen):
             return
+        if window is None:
+            raise BrokenOff("changed")
         there = [other for other in self.desktop.windows() if _within(other.area, x, y)]
         now = [[other.id, *other.area] for other in there]
         reach = [other.id for other in there].index(window.id) + 1 if window.id in [one.id for one in there] else 0
@@ -4195,8 +4197,10 @@ class X11Desktop(Desktop):
             self.missing = "libXtst.so.6 is missing, with which programs on X11 use the mouse and the keyboard"
         elif not self._tests.XTestQueryExtension(c.c_void_p(self.x.display), *map(c.byref, events)):
             self.missing = "the X server there has no XTEST, with which programs use the mouse and the keyboard"
+        self._more = self._library("libXext.so.6")
+        self._idling = self._idle_counter()
         self._put: Optional[Point] = None
-        self._used = 0.0
+        self._used = self._sent = 0.0  # when the person did something last, and when something last came from here
         self._held: Set[int] = set()  # the numbers of keys that we hold
         self._pressed = 0  # buttons
         self._written: Dict[int, int] = {}  # symbols that no key has, and the unused key that got each of them
@@ -4327,12 +4331,35 @@ class X11Desktop(Desktop):
     def begin(self) -> None:
         self._put = self.pointer()
 
+    def _idle_counter(self) -> Optional[int]:
+        """The number of the counter by which an X server says for how long nobody has used anything, us included."""
+        c, display = self.x.c, self.x.c.c_void_p(self.x.display)
+        one, other = self.x.number(), self.x.number()
+        if self._more is None or not self._more.XSyncQueryExtension(display, c.byref(one), c.byref(other)):
+            return None
+        self._more.XSyncInitialize(display, c.byref(one), c.byref(other))  # says which version it speaks
+        self._more.XSyncListSystemCounters.restype = c.POINTER(
+            c.c_long * 3 if c.sizeof(c.c_long) == 8 else c.c_long * 4
+        )
+        listed = self._more.XSyncListSystemCounters(display, c.byref(one))
+        found = [row[1] for row in listed[: one.value] if c.string_at(row[0]) == b"IDLETIME"] if listed else []
+        if listed:
+            self._more.XSyncFreeSystemCounterList(listed)
+        return found[0] if found else None
+
     def used(self) -> float:
-        # X does not say when somebody did something last: it is seen by what has moved, or is held down.
-        if self._put is None:
+        c, now, count = self.x.c, time.monotonic(), (self.x.c.c_uint * 2)()  # the upper half of the number, the lower
+        if self._idling is not None and self._more.XSyncQueryCounter(
+            c.c_void_p(self.x.display), c.c_ulong(self._idling), c.byref(count)
+        ):
+            last = now - (count[0] * 2.0**32 + count[1]) / 1000.0
+            if last > self._sent + 0.06:
+                self._used = max(self._used, last)
+        elif self._put is None:  # it is seen by what moves, or is held down
             self._put = self.pointer()
             time.sleep(0.1)
         at, buttons = self._pointer()
+        self._put = self._put or at
         keys = self.x.c.create_string_buffer(32)
         self.x.call("XQueryKeymap", keys)
         down = {8 * index + bit for index, byte in enumerate(keys.raw) for bit in range(8) if byte >> bit & 1}
@@ -4341,27 +4368,31 @@ class X11Desktop(Desktop):
         return self._used
 
     # Moves and keys -------------------------------------------------------------------------------------
+    def _send(self) -> None:
+        self.x.call("XSync", 0)
+        self._sent = time.monotonic()
+
     def _fake(self, name: str, *arguments: int) -> None:
         c = self.x.c
         getattr(self._tests, name)(c.c_void_p(self.x.display), *map(c.c_int, arguments), c.c_ulong(0))
 
     def move(self, x: int, y: int) -> None:
         self._fake("XTestFakeMotionEvent", -1, x, y)
-        self.x.call("XSync", 0)
+        self._send()
         self._put = self.pointer()
 
     def button(self, name: str, down: bool) -> None:
         number = {"left": 1, "middle": 2, "right": 3}[name]
         self._pressed = self._pressed | 1 << number - 1 if down else self._pressed & ~(1 << number - 1)
         self._fake("XTestFakeButtonEvent", number, int(down))
-        self.x.call("XSync", 0)
+        self._send()
 
     def wheel(self, across: int, down: int) -> None:
         for turn, buttons in ((down, (4, 5)), (across, (6, 7))):
             if turn:
                 for state in (1, 0):
                     self._fake("XTestFakeButtonEvent", buttons[turn > 0], state)
-        self.x.call("XSync", 0)
+        self._send()
 
     def _key(self, number: int, down: bool) -> None:
         self._held = self._held | {number} if down else self._held - {number}
@@ -4373,7 +4404,7 @@ class X11Desktop(Desktop):
             other = 0xFFEA if name == "altgr" else symbol  # what it is on a keyboard where it does nothing else
             number = self.x.call("XKeysymToKeycode", symbol) or self.x.call("XKeysymToKeycode", other)
             self._key(number or self._given([symbol])[symbol], down)
-        self.x.call("XSync", 0)
+        self._send()
 
     def _given(self, symbols: List[int]) -> Dict[int, int]:
         """Symbols that no key has get unused keys, so that any text can be typed. The programs hear of it, and need a
@@ -4413,20 +4444,25 @@ class X11Desktop(Desktop):
         self.x.call("XkbGetState", 0x0100, self.x.c.byref(state))
         layout, capitals = state.groups[0], state.modifiers[3] & 2
         places: Dict[int, Tuple[int, bool]] = {}
-        if layout < 2 and not capitals:
+        if layout < 2:
             for number, row in self._map().items():
                 for shift, symbol in enumerate(row[2 * layout : 2 * layout + 2]):
                     if symbol and number not in self._written.values():
                         places.setdefault(symbol, (number, bool(shift)))
         symbols = [ord(char) if ord(char) < 0x100 else 0x01000000 | ord(char) for char in text]
         given = self._given([symbol for symbol in symbols if symbol not in places])
-        shift = self.x.call("XKeysymToKeycode", _SYMBOLS["shift"])
+        shift, lock = (self.x.call("XKeysymToKeycode", _SYMBOLS[name]) for name in ("shift", "capslock"))
+        locks = [(lock, down) for down in (True, False) if capitals]  # programs make capitals of all letters then
+        for key, down in locks:
+            self._key(key, down)
         for symbol in symbols:
             number, shifted = places.get(symbol) or (given[symbol], False)
             for key, down in ((shift, True), (number, True), (number, False), (shift, False)):
                 if key != shift or shifted:
                     self._key(key, down)
-        self.x.call("XSync", 0)
+        for key, down in locks:
+            self._key(key, down)
+        self._send()
 
     def leave(self) -> None:
         for number in self._written.values():
@@ -4519,6 +4555,9 @@ class X11Sign(Sign):
             x.call("XSetFont", pen, c.cast(font, c.POINTER(c.c_ulong))[1])
         says, until, low, shown = ("", 0, 0.0), 0.0, False, False
 
+        def wide(text: bytes) -> int:
+            return int(x.library.XTextWidth(font, text, len(text))) if font else 9 * len(text)
+
         def paint() -> None:
             text = self._letters(says[0])
             width, height = self._area[2:]
@@ -4532,7 +4571,7 @@ class X11Sign(Sign):
             x.call("XSetForeground", pen, 0xFFFFFF)
             x.call("XDrawString", window, pen, 32, height // 2 + 5, text, len(text))
             x.call("XSetForeground", pen, 0x202020)
-            x.call("XDrawString", window, pen, width - 54, height // 2 + 5, b"Stop", 4)
+            x.call("XDrawString", window, pen, width - 36 - wide(b"Stop") // 2, height // 2 + 5, b"Stop", 4)
 
         while not self._closed.is_set():
             try:
@@ -4544,8 +4583,7 @@ class X11Sign(Sign):
             low = not low if what == "move" else low
             if what in ("say", "move"):
                 monitor, text = self.desktop_area(x), self._letters(says[0])
-                wide = x.library.XTextWidth(font, text, len(text)) if font else 9 * len(text)
-                width = min(wide + 112, monitor[2])
+                width = min(wide(text) + 112, monitor[2])
                 left, top = monitor[0] + (monitor[2] - width) // 2, monitor[1] + (monitor[3] - 90 if low else 8)
                 self._area = (left, top, width, 32)
                 x.call("XMoveResizeWindow", window, *self._area)
@@ -4588,7 +4626,7 @@ class WaylandDesktop(Desktop):
     missing = "Wayland lets no program use the mouse and the keyboard for others: that needs a session on X11"
     no_pictures = (
         "this desktop runs on Wayland, which shows the screen to no program by itself. With the program grim it can be "
-        "seen on Sway, Hyprland and their like; on GNOME and KDE choose a session on X11 when you sign in"
+        "seen on Sway, Hyprland and their like. GNOME and KDE need a session on X11, where they still have one"
     )
 
     def __init__(self) -> None:
@@ -5042,15 +5080,21 @@ class Operator:
         closing = threading.Timer(4.0, self.sign.close)
         closing.daemon = True
         closing.start()
-        stopped = [*stopped_grants(self.folder), *sorted(self._grants)][-50:]
-        write_private(self.folder / "screen.json", json.dumps({"stopped": stopped}))
+        try:
+            self.link.notify("stopped", grants=sorted(self._grants))
+        except OSError:
+            pass  # the program has gone: then the file is what is left
+        keep_stopped(self.folder, sorted(self._grants))
         note(self.folder, "stop", "%s was stopped at the screen by the person here" % self._who)
 
     def _begin(self, params: Dict[str, Any], right: str) -> None:
         """Before anything is seen or done: may it be, can it be, and does the person see that it is."""
+        grant = str(params.get("grant"))
+        if self._stopped.is_set() and grant not in self._grants:
+            raise RpcError(SCREEN_STOPPED, "another one was stopped here a moment ago", "anew")
         self._check()
         self._who = clean(params.get("by"), 80) or "Somebody"
-        self._grants.add(str(params.get("grant")))
+        self._grants.add(grant)
         if not self.sign.show(self._who, right):
             raise no_screen("sign", "the sign that tells the person here cannot be shown")
 
@@ -5077,7 +5121,8 @@ class Operator:
             kind, data = self._packed(width, height, raw)
             if len(data) <= PICTURE_BYTES:
                 break
-            width, height = max(1, width * 4 // 5), max(1, height * 4 // 5)
+            less = min(0.9, (PICTURE_BYTES / len(data)) ** 0.5)  # its bytes go about with its pixels
+            width, height = max(1, int(width * less)), max(1, int(height * less))
         return {
             "type": kind,
             "data": base64.b64encode(data).decode("ascii"),
@@ -5205,6 +5250,17 @@ def stopped_grants(folder: Path) -> List[str]:
     return [str(grant) for grant in found] if isinstance(found, list) else []
 
 
+def keep_stopped(folder: Path, grants: List[str]) -> None:
+    """The helper and the program both do this: one of them may have gone, or lack the right to write there."""
+    kept = stopped_grants(folder)
+    new = [grant for grant in grants if grant not in kept]
+    if new:
+        try:
+            write_private(folder / "screen.json", json.dumps({"stopped": [*kept, *new][-50:]}))
+        except OSError:
+            pass
+
+
 class _Remarks(io.TextIOBase):
     """What Python says of a mistake in the helper goes into a file: nobody sees its error output."""
 
@@ -5244,15 +5300,39 @@ class Helper(Pipes):
     def __init__(self, reading: int, writing: int, process: "Optional[subprocess.Popen[bytes]]" = None):
         super().__init__(reading, writing, "the helper at the screen")
         self._pid, self._process = 0, process
+        self._answers: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
 
-    def meet(self) -> "Helper":
-        """It says that it is there, or why it cannot do anything."""
+    def meet(self, stopped: Callable[[List[str]], None]) -> "Helper":
+        """It says that it is there, or why it cannot do anything. stopped: called when the person here says stop, with
+        the grants for which that holds."""
         ready = self.receive(HELPER_WAIT).get("params") or {}
         self._pid = int(ready.get("pid") or 0)
         if ready.get("reason"):
             self.close()
             raise no_screen(str(ready["reason"]), str(ready.get("message")))
+        threading.Thread(target=self._listen, args=(stopped,), daemon=True).start()
         return self
+
+    def _listen(self, stopped: Callable[[List[str]], None]) -> None:
+        try:
+            while True:
+                message = self.receive(threading.TIMEOUT_MAX)
+                if message.get("method") == "stopped":
+                    stopped([str(grant) for grant in message["params"]["grants"]])
+                else:
+                    self._answers.put(message)
+        except ConnectionError:
+            self._answers.put(None)
+
+    def ask(self, method: str, wait: float = ANSWER_SECONDS, **params: Any) -> Dict[str, Any]:
+        number = self.request(method, **params)
+        try:
+            message = self._answers.get(timeout=wait)
+        except queue.Empty:
+            raise ConnectionError("%s was silent for %d s" % (self.place, wait)) from None
+        if message is None:
+            raise ConnectionError("%s has ended" % self.place)
+        return self.result(message, number)
 
     def close(self) -> None:
         """It ends when there is nobody to ask it any more; one that hangs is ended."""
@@ -5281,6 +5361,16 @@ class Screen:
     def __init__(self, folder: Path, program: Callable[[], str]):
         self.folder, self._program = folder, program
         self._turn, self._helper = threading.Lock(), None  # type: threading.Lock, Optional[Helper]
+        self._stopped: Set[str] = set()  # grants. They are in a file as well, where it can be written
+        self.tell: Callable[[List[str]], None] = lambda grants: None  # the hub, when the person here says stop
+
+    def _is_stopped(self, grant: str) -> bool:
+        return grant in self._stopped or grant in stopped_grants(self.folder)
+
+    def _stop(self, grants: List[str]) -> None:
+        self._stopped.update(grants)
+        keep_stopped(self.folder, grants)
+        self.tell(grants)
 
     def state(self) -> Dict[str, str]:
         """What can be done with the screen now: control, look or nothing, and why not more."""
@@ -5322,21 +5412,21 @@ class Screen:
         if not self._turn.acquire(timeout=20.0):
             raise RpcError(BUSY, "somebody else is at this screen")
         try:
-            if grant in stopped_grants(self.folder):
+            if self._is_stopped(grant):
                 raise RpcError(SCREEN_STOPPED, "the person at this machine has stopped this")
             helper = self._ready()
             try:
                 try:
                     return helper.ask(method, 2 * STEPS_SECONDS, **params)
                 except RpcError as exc:
-                    if exc.code != SCREEN_STOPPED or grant in stopped_grants(self.folder):
+                    if exc.reason != "anew":
                         raise
-                    # It was allowed anew before the one that was stopped had gone.
+                    # It was allowed once more before the helper that was stopped had gone.
                     self._drop()
                     return self._ready().ask(method, 2 * STEPS_SECONDS, **params)
             except ConnectionError as exc:
                 self._drop()
-                if grant in stopped_grants(self.folder):
+                if self._is_stopped(grant):
                     raise RpcError(SCREEN_STOPPED, "the person at this machine has stopped this") from None
                 raise RpcError(INTERNAL_ERROR, "the helper at the screen has ended: %s" % exc) from None
         except ConnectionError as exc:
@@ -5353,7 +5443,7 @@ class Screen:
                 return self._helper
             except (OSError, RpcError):
                 self._drop()
-        self._helper = self._start().meet()
+        self._helper = self._start().meet(self._stop)
         return self._helper
 
     def _start(self) -> Helper:
@@ -5437,6 +5527,13 @@ def serve_hub(link: Wire, machine: Machine, still_paired: Callable[[], bool] = l
         finally:
             slots.release()
 
+    def stopped(grants: List[str]) -> None:
+        try:
+            link.notify("screen/stopped", grants=grants)
+        except OSError:
+            pass  # it hears of it when it asks again
+
+    machine.screen.tell = stopped
     try:
         while True:
             message = link.receive(IDLE)

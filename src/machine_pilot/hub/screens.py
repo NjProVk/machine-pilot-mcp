@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import secrets
 import time
 from collections.abc import Callable, Coroutine, Sequence
@@ -136,8 +137,17 @@ class Screens:
 
     def _arrived(self, row: Machine) -> None:
         self._states.pop(row.id, None)
+        link = self.machines.link(row.id)
+        if link is not None:
+            link.told = functools.partial(self._told, row)
         if row.screen_there in ("look", "control"):
             self._spawn(self.ask(row))
+
+    def _told(self, row: Machine, method: str, params: dict[str, Any]) -> None:
+        """What a machine says by itself: the person there has pressed Stop, so the right ends here, too."""
+        grants = params.get("grants")
+        if method == "screen/stopped" and row.grant and isinstance(grants, list) and row.grant in grants:
+            self._stopped(row)
 
     async def ask(self, row: Machine) -> None:
         """Hear from a machine what can be done with its screen now."""
@@ -182,6 +192,13 @@ class Screens:
                 self._end(row)
         self.allow(rows, "off", by)
 
+    def leave(self, rows: Sequence[Machine]) -> None:
+        """Whoever is at these screens goes. The rights stay as they are."""
+        for row in rows:
+            if row.id in self._uses:
+                self._end(row)
+                self.machines.changed("machines")
+
     def _end(self, row: Machine) -> None:
         self._uses.pop(row.id, None)
         self._spawn(self._hush(row))
@@ -204,17 +221,17 @@ class Screens:
         if len(rows) != 1:
             raise ScreenError(f"name one machine: a screen is looked at by itself, and this means {len(rows)}")
         row = rows[0]
-        how = f"`{device.HUB_PROGRAM} screen {row.name}"
+        how = f"and only they can: `{device.HUB_PROGRAM} screen {row.name}"
         if row.screen == "off":
             raise ScreenError(
-                f"{row.name}: the user has not allowed its screen to be seen. Only they can allow it, in a terminal of "
-                f"this computer: {how} look`, or {how} control` for its mouse and keyboard too",
+                f"{row.name}: the user has not allowed its screen to be seen, {how} look` in a terminal of this "
+                "computer, or `control` in place of `look` for its mouse and keyboard too",
                 reason="screen_off",
             )
         if right == "control" and row.screen != "control":
             raise ScreenError(
-                f"{row.name}: the user allows its screen to be seen, and not its mouse and keyboard to be used. Only "
-                f"they can allow that, in a terminal of this computer: {how} control`",
+                f"{row.name}: the user has allowed its screen to be seen, but not its mouse and keyboard to be used, "
+                f"{how} control` in a terminal of this computer",
                 reason="screen_look",
             )
         state = self._state(row)
@@ -318,7 +335,7 @@ class Screens:
                 raise ScreenError(f"{row.name}: {exc}", exc.words, exc.reason) from None
             except RpcError as exc:
                 raise self._refused(row, exc, "look") from None
-        if row.screen == "off":  # meanwhile
+        if row.screen == "off" or row.off:  # meanwhile
             raise ScreenError(f"{row.name}: the user has stopped it", reason="stopped")
         if not self._states.get(row.id, State()).can:  # it was locked before, or nobody has asked yet
             self._spawn(self.ask(row))

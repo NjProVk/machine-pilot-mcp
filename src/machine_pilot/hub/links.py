@@ -166,7 +166,7 @@ class Link:
         self._idle, self._used = idle, time.monotonic()  # closed after this long without a question; 0 for never
         self.why = ""  # it is closed; what happened
         self.long = asyncio.Semaphore(LONG_REQUESTS)
-        self._told, self._keeps, self._unasked = told, keep, 0
+        self.told, self._keeps, self._unasked = told, keep, 0
         self._numbers = itertools.count(1)
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
 
@@ -218,12 +218,12 @@ class Link:
             while not self.why:
                 message = await self.stream.read(None)
                 method, number, params = message.get("method"), message.get("id"), message.get("params")
-                if isinstance(method, str) and self._told is not None:
-                    self._told(method, params if isinstance(params, dict) else {})
+                if isinstance(method, str) and self.told is not None:
+                    self.told(method, params if isinstance(params, dict) else {})
                 answer = self._answers.get(number) if method is None and isinstance(number, int) else None
                 if answer is not None and not answer.done():
                     answer.set_result(message)
-                elif self._told is None:
+                elif self.told is None or self._keeps:  # a machine, which may be hostile
                     self._unasked += 1
                     if self._unasked > UNASKED:
                         raise LinkLost("it went on sending what nobody asked for")

@@ -70,7 +70,7 @@ async def test_nobody_sees_a_screen_until_the_user_says_so(hub, laptop, seats):
     for call in (hub.screens.look(["laptop"]), hub.screens.act(["laptop"], [click(1, 1)])):
         with pytest.raises(ScreenError, match=r"laptop: the user has not allowed .* `machine-pilot-mcp screen") as told:
             await call
-        assert told.value.reason == "screen_off" and str(told.value).count(". ") == 1
+        assert told.value.reason == "screen_off" and ". " not in str(told.value)  # one sentence
     assert not seats["laptop"].operators and hub.journal.tail(1)[0]["action"] != "look"
 
 
@@ -105,6 +105,18 @@ async def test_a_list_from_before_screens_has_them_off(hub, laptop, folder):
     path.write_text(json.dumps(rows), encoding="utf-8")
     again = Hub(folder)
     assert again.machines.rows[0].screen == "off" and again.machines.public()[0]["screen_reason"] == "unknown"
+    await again.close()
+
+
+@pytest.mark.parametrize("wrong", [{"screen": "everything"}, {"screen": ["look"]}, {"screen": None}, {"grant": ""}])
+async def test_a_right_that_makes_no_sense_is_none(hub, laptop, folder, wrong):
+    allow(hub, "control")
+    path = folder / "machines.json"
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    rows["machines"][0].update(wrong)
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    again = Hub(folder)
+    assert (again.machines.rows[0].screen, again.machines.rows[0].grant) == ("off", "")
     await again.close()
 
 
@@ -379,12 +391,42 @@ async def test_the_person_there_says_stop(hub, laptop, seats):
     # Only the user of the hub can take it back, and then it holds at once.
     allow(hub, "look")
     assert (await hub.screens.look(["laptop"]))["width"] == 1280
-    # While nobody looks, the next look hears of it.
+    # While nobody looks, the hub hears of it all the same, and the list says so at once.
+    assert listed(hub)["screen_use"]
     seat.sign.pressed()
-    await until(lambda: laptop.grant in device.stopped_grants(seat.folder))
+    await until(lambda: laptop.screen == "off")
+    assert listed(hub)["screen_use"] is None and hub.journal.tail(1)[0]["by"] == "the person at laptop"
+
+
+async def test_a_stop_that_the_hub_did_not_hear_of(hub, laptop, seats):
+    allow(hub, "look")
+    seat, grant = seats["laptop"], laptop.grant
+    await hub.screens.look(["laptop"])
+    seat.screen.tell = lambda grants: None
+    seat.sign.pressed()
+    await until(lambda: grant in device.stopped_grants(seat.folder))
+    assert laptop.screen == "look"
     with pytest.raises(ScreenError, match="the person there has stopped it") as told:
         await hub.screens.look(["laptop"])
     assert told.value.reason == "stopped" and laptop.screen == "off"
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("screen/stopped", {"grants": ["another-grant"]}),
+        ("screen/stopped", {"grants": "all"}),
+        ("screen/stopped", {}),
+        ("screen/started", {"grants": ["{grant}"]}),
+    ],
+)
+async def test_what_a_machine_says_otherwise_changes_nothing(hub, laptop, method, params):
+    allow(hub, "look")
+    link = hub.machines.link(laptop.id)
+    link.told(method, json.loads(json.dumps(params).replace("{grant}", laptop.grant)))
+    assert laptop.screen == "look"
+    link.told("screen/stopped", {"grants": [laptop.grant]})
+    assert laptop.screen == "off"
 
 
 async def test_the_user_says_stop(served, hub, laptop, seats, folder):
@@ -404,6 +446,23 @@ async def test_the_user_says_stop(served, hub, laptop, seats, folder):
     assert listed(hub)["screen_use"]
     allow(hub, "look")
     assert listed(hub)["screen_use"] is None
+    await app.close()
+
+
+async def test_nobody_stays_at_a_machine_that_is_switched_off(served, hub, laptop, seats, folder):
+    allow(hub, "control")
+    app = HubClient("an app", folder=folder)
+    asking = asyncio.create_task(hub.screens.act(["laptop"], [{"tool": "pause", "args": {"ms": 9000}}]))
+    await until(lambda: seats["laptop"].sign.says and listed(hub)["screen_use"])
+    await app.call("machine/switch", on=["laptop"], off=True)
+    async with asyncio.timeout(5):
+        done = await asking
+    assert done["why"] == "ended" and listed(hub)["screen_use"] is None and "hidden" in seats["laptop"].sign.says
+    with pytest.raises(SelectionError, match="switched off by the user"):
+        await hub.screens.look(["laptop"])
+    # The right is as it was when the machine is on again.
+    await app.call("machine/switch", on=["laptop"], off=False)
+    assert listed(hub)["screen"] == "control" and (await hub.screens.look(["laptop"]))["width"] == 1280
     await app.close()
 
 

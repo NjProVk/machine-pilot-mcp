@@ -161,6 +161,12 @@ class Machine:
     grant: str = ""  # made anew each time the user allows the screen. The machine keeps those that were stopped there
     secret_hash: str = ""
 
+    def __post_init__(self) -> None:
+        if (
+            self.screen not in device.SCREEN_RIGHTS or not self.grant
+        ):  # a file may hold anything, and this opens nothing
+            self.screen, self.grant = "off", ""
+
     def public(self) -> dict[str, Any]:
         row = asdict(self)
         for key in ("secret_hash", "grant", "screen_there"):

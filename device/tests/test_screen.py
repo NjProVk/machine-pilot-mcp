@@ -269,6 +269,24 @@ def test_a_wrong_step_is_told_before_the_first_is_done(seat, steps):
 LONG = {"tool": "type_text", "text": "x" * 4000}
 
 
+def test_a_window_that_has_gone_and_left_nothing_takes_no_click(seat):
+    seen = [["a", 100, 100, 800, 600, 10]]
+    seat.desktop.shown.clear()
+    done = seat.act({"tool": "click", "x": 150, "y": 150, "seen": seen})
+    assert (done["done"], done["why"]) == (0, "changed") and not seat.desktop.done
+    assert seat.act({"tool": "click", "x": 150, "y": 150, "seen": []})["done"] == 1  # nothing was there before either
+
+
+def test_a_picture_that_is_much_too_large_does_not_take_long(seat):
+    seat.desktop.noise = True
+    sizes, grab = [], seat.desktop.grab
+    seat.desktop.grab = lambda area, width, height: (sizes.append((width, height)), grab(area, width, height))[1]
+    seen = seat.look(scale=1.0)
+    assert len(sizes) <= 3 and sizes[0] == (1920, 1080), sizes
+    data = device.base64.b64decode(seen["data"])
+    assert 500000 < len(data) <= device.PICTURE_BYTES and (seen["width"], seen["height"]) == sizes[-1]
+
+
 def test_the_person_comes_first(seat):
     seat.desktop.meanwhile[5] = seat.desktop.uses_it
     done = seat.act(click(200, 300), LONG, click(200, 300), look=True)
@@ -408,6 +426,26 @@ def test_stop_holds_until_the_user_of_the_hub_allows_it_anew(seat, tmp_path):
     other.sign.pressed()
     assert eventually(lambda: device.stopped_grants(seat.folder) == ["grant-aaaa", "grant-bbbb"])
     other.close()
+
+
+def test_a_stop_is_told_at_once_and_holds_where_nothing_can_be_written(seat, monkeypatch):
+    # As it was with a folder that ssh had made as an administrator, and the helper runs as the person.
+    told = []
+    seat.screen.tell = told.append
+    seat.look()
+
+    def refused_there(path, text):
+        raise PermissionError(13, "Access is denied", str(path))
+
+    monkeypatch.setattr(device, "write_private", refused_there)
+    seat.sign.pressed()
+    assert eventually(lambda: told == [["grant-aaaa"]], 2)
+    assert refused(seat.look)[0] == device.SCREEN_STOPPED
+    seat.sign.close()  # the helper goes, and nothing is left on the disk
+    seat.threads[0].join(10)
+    assert device.stopped_grants(seat.folder) == [] and refused(seat.look)[0] == device.SCREEN_STOPPED
+    seat.sign = Board()  # the next helper has one of its own
+    assert seat.look(grant="grant-bbbb")["width"] == 1280 and refused(seat.look)[0] == device.SCREEN_STOPPED
 
 
 def test_it_can_be_allowed_anew_at_once(seat):

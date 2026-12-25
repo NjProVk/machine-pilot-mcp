@@ -44,6 +44,7 @@ if __name__ == "__main__" and sys.path:
         del sys.path[0]
 
 import argparse
+import array
 import base64
 import contextlib
 import errno
@@ -54,6 +55,7 @@ import hmac
 import io
 import ipaddress
 import json
+import operator
 import os
 import platform
 import plistlib
@@ -590,26 +592,32 @@ def command_environment() -> Dict[str, str]:
 def complete_path() -> None:
     """Some versions of the SSH server of Windows leave out the user's own part of PATH, and with it Python, winget,
     npm and most of what people install for themselves. Commands are to find what they find in the user's terminal."""
-    if sys.platform != "win32":
-        return
-    token, block, found = wintypes.HANDLE(), ctypes.c_void_p(), ""
-    if not ctypes.WinDLL("advapi32").OpenProcessToken(wintypes.HANDLE(-1), 0x000A, ctypes.byref(token)):
-        return
-    if ctypes.WinDLL("userenv").CreateEnvironmentBlock(ctypes.byref(block), token, False) and block.value:
-        place = block.value
-        while True:  # NAME=value, each with a zero at its end; an empty one is the end of all
-            entry = ctypes.wstring_at(place)
-            if not entry:
-                break
-            place += len(entry.encode("utf-16-le", "surrogatepass")) + 2
-            if entry[:5].upper() == "PATH=":
-                found = entry[5:]
-        ctypes.WinDLL("userenv").DestroyEnvironmentBlock(block)
-    ctypes.WinDLL("kernel32").CloseHandle(token)
     here = [place for place in os.environ.get("PATH", "").split(os.pathsep) if place]
     known = {os.path.normcase(place.rstrip("\\")) for place in here}
-    more = [place for place in found.split(os.pathsep) if place and os.path.normcase(place.rstrip("\\")) not in known]
+    more = [place for place in _users_path() if os.path.normcase(place.rstrip("\\")) not in known]
     os.environ["PATH"] = os.pathsep.join(here + more)
+
+
+def _users_path() -> List[str]:
+    """PATH as Windows makes it when this user signs in; nothing on other systems, which leave none of it out."""
+    found = ""
+    if sys.platform == "win32":
+        token, block, users = wintypes.HANDLE(), ctypes.c_void_p(), ctypes.WinDLL("userenv")
+        this = wintypes.HANDLE(-1)  # this process
+        if not ctypes.WinDLL("advapi32").OpenProcessToken(this, 0x000A, ctypes.byref(token)):
+            return []
+        if users.CreateEnvironmentBlock(ctypes.byref(block), token, False) and block.value:
+            place = block.value
+            while True:  # NAME=value, each with a zero at its end; an empty one is the end of all
+                entry = ctypes.wstring_at(place)
+                if not entry:
+                    break
+                place += len(entry.encode("utf-16-le", "surrogatepass")) + 2
+                if entry[:5].upper() == "PATH=":
+                    found = entry[5:]
+            users.DestroyEnvironmentBlock(block)
+        ctypes.WinDLL("kernel32").CloseHandle(token)
+    return [place for place in found.split(os.pathsep) if place]
 
 
 class Unbroken:
@@ -2678,6 +2686,9 @@ class Desktop:
         """Activate, minimize, maximize or restore a window. Gives whether that came about."""
         return False
 
+    def leave(self) -> None:
+        """Put back what was changed for all this."""
+
 
 class Sign:
     """What tells the person here that somebody looks, and lets them stop it. This one is for a system that has none."""
@@ -3923,12 +3934,660 @@ if sys.platform == "win32":
         )
 
 
+# On Linux: where the desktop is -----------------------------------------------------------------------------
+_OF_A_DESKTOP = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE")
+
+
+def desktop_environment() -> Dict[str, str]:
+    """What a program needs to reach the desktop of its user. Whoever comes over ssh, or was started by the system, does
+    not have it: then it is known to the user's systemd, or to the programs that run on that desktop."""
+
+    def chosen(found: Dict[str, str]) -> Dict[str, str]:
+        return {name: found[name] for name in _OF_A_DESKTOP if found.get(name)}
+
+    def usable(found: Dict[str, str]) -> bool:
+        return bool(found.get("DISPLAY", "").startswith(":") or found.get("WAYLAND_DISPLAY"))
+
+    own = dict(os.environ)
+    if usable(own):
+        return chosen(own)
+    code, words = _call("systemctl", "--user", "show-environment")
+    known = dict(line.split("=", 1) for line in words.splitlines() if "=" in line) if not code else {}
+    if usable(known):
+        return chosen(known)
+    try:
+        numbers = [name for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return {}
+    for number in numbers:  # only those of this user can be read
+        try:
+            entries = Path("/proc", number, "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        found = dict(entry.decode("utf-8", "replace").split("=", 1) for entry in entries if b"=" in entry)
+        if usable(found):
+            return chosen(found)
+    return {}
+
+
+def session_is_locked() -> bool:
+    """As logind knows it, which most desktops tell."""
+    user = str(getattr(os, "getuid", int)())
+    code, session = _call("loginctl", "show-user", user, "--property=Display", "--value")
+    if code or not session:
+        return False
+    return _call("loginctl", "show-session", session, "--property=LockedHint", "--value") == (0, "yes")
+
+
+# On X11 ----------------------------------------------------------------------------------------------------
+# Keys by the numbers that X has for their symbols. A character has its own number in Latin-1, and beyond that the one
+# of Unicode with 0x01000000 added.
+_SYMBOLS = {
+    "ctrl": 0xFFE3, "shift": 0xFFE1, "alt": 0xFFE9, "altgr": 0xFE03, "win": 0xFFEB, "enter": 0xFF0D, "esc": 0xFF1B,
+    "tab": 0xFF09, "space": 0x20, "backspace": 0xFF08, "delete": 0xFFFF, "insert": 0xFF63, "home": 0xFF50,
+    "end": 0xFF57, "pageup": 0xFF55, "pagedown": 0xFF56, "left": 0xFF51, "up": 0xFF52, "right": 0xFF53, "down": 0xFF54,
+    "capslock": 0xFFE5, "numlock": 0xFF7F, "scrolllock": 0xFF14, "printscreen": 0xFF61, "pause": 0xFF13,
+    "menu": 0xFF67, "numpadenter": 0xFF8D, "multiply": 0xFFAA, "add": 0xFFAB, "subtract": 0xFFAD, "decimal": 0xFFAE,
+    "divide": 0xFFAF,
+    "volumeup": 0x1008FF13, "volumedown": 0x1008FF11, "volumemute": 0x1008FF12, "playpause": 0x1008FF14,
+    "prevtrack": 0x1008FF16, "nexttrack": 0x1008FF17,
+}  # fmt: skip
+_SYMBOLS.update({"f%d" % number: 0xFFBD + number for number in range(1, 25)})
+_SYMBOLS.update({"numpad%d" % number: 0xFFB0 + number for number in range(10)})
+_SYMBOLS.update({char: ord(char) for char in "abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./"})
+
+
+def resized(raw: bytes, line: int, size: Tuple[int, int], wanted: Tuple[int, int]) -> bytes:
+    """A picture in another size, for systems that only give the screen as it is. line: how many bytes a row has. Each
+    pixel of a smaller one is the average of four that lie in its quarters: else thin lines and small letters would
+    lose parts. A larger one repeats pixels."""
+    (wide, high), (width, height) = size, wanted
+    rows = [memoryview(raw)[line * number : line * number + 4 * wide].cast("I") for number in range(high)]
+
+    def picked(count: int, whole: int, part: float) -> List[int]:
+        return [min(whole - 1, int((number + part) * whole / count)) for number in range(count)]
+
+    def packed(row: Any, choose: Callable[[Any], Any]) -> int:
+        chosen = choose(row)
+        return int.from_bytes(array.array("I", chosen if width > 1 else (chosen,)).tobytes(), "little")
+
+    if width >= wide and height >= high:
+        choose = operator.itemgetter(*picked(width, wide, 0.5))
+        made = [packed(row, choose).to_bytes(4 * width, "little") for row in rows]
+        return b"".join(made[number] for number in picked(height, high, 0.5))
+    halves = int.from_bytes(b"\x7f" * (4 * width), "little")
+
+    def average(one: int, other: int) -> int:  # of each byte in the two rows, all of them at once
+        return (one & other) + ((one ^ other) >> 1 & halves)
+
+    chooses = [operator.itemgetter(*picked(width, wide, part)) for part in (0.25, 0.75)]
+    result = []
+    for upper, lower in zip(picked(height, high, 0.25), picked(height, high, 0.75)):
+        above, below = (average(*(packed(rows[number], choose) for choose in chooses)) for number in (upper, lower))
+        result.append(average(above, below).to_bytes(4 * width, "little"))
+    return b"".join(result)
+
+
+class XServer:
+    """A connection to an X server through the library that programs on X11 use for it. One thread for each."""
+
+    def __init__(self) -> None:
+        import ctypes as c
+
+        self.c = c
+        window, number, pointer, whole = c.c_ulong, c.c_int, c.c_void_p, c.c_long
+        numbers, windows = c.POINTER(c.c_int), c.POINTER(c.c_ulong)
+
+        class Image(c.Structure):
+            _fields_ = [
+                ("sizes", c.c_int * 4),
+                ("data", c.c_void_p),
+                ("orders", c.c_int * 5),
+                ("bytes_per_line", c.c_int),
+                ("bits_per_pixel", c.c_int),
+            ]
+
+        class Keyboard(c.Structure):
+            _fields_ = [("groups", c.c_ubyte * 2), ("more", c.c_ushort * 2), ("modifiers", c.c_ubyte * 12)]
+
+        self.Image, self.Keyboard = Image, Keyboard
+        self.library = self._load("libX11.so.6")
+        types: Dict[str, Tuple[Any, ...]] = {
+            "XInitThreads": (number,),
+            "XOpenDisplay": (pointer, c.c_char_p),
+            "XCloseDisplay": (number, pointer),
+            "XConnectionNumber": (number, pointer),
+            "XDefaultScreen": (number, pointer),
+            "XDefaultRootWindow": (window, pointer),
+            "XDefaultVisual": (pointer, pointer, number),
+            "XDefaultColormap": (window, pointer, number),
+            "XSync": (number, pointer, number),
+            "XFree": (number, pointer),
+            "XGetImage": (c.POINTER(Image), pointer, window) + (number,) * 2 + (c.c_uint,) * 2 + (window, number),
+            "XDestroyImage": (number, c.POINTER(Image)),
+            "XQueryPointer": (number, pointer, window, windows, windows) + (numbers,) * 4 + (c.POINTER(c.c_uint),),
+            "XQueryKeymap": (number, pointer, c.c_char_p),
+            "XQueryTree": (number, pointer, window, windows, windows, c.POINTER(windows), c.POINTER(c.c_uint)),
+            "XGetGeometry": (number, pointer, window, windows) + (numbers,) * 6,
+            "XTranslateCoordinates": (number, pointer, window, window, number, number, numbers, numbers, windows),
+            "XGetWindowAttributes": (number, pointer, window, pointer),
+            "XChangeWindowAttributes": (number, pointer, window, window, pointer),
+            "XInternAtom": (window, pointer, c.c_char_p, number),
+            "XGetWindowProperty": (
+                *(number, pointer, window, window, whole, whole, number, window),
+                *(windows, numbers, windows, windows, c.POINTER(pointer)),
+            ),
+            "XGetInputFocus": (number, pointer, windows, numbers),
+            "XSetInputFocus": (number, pointer, window, number, window),
+            "XRaiseWindow": (number, pointer, window),
+            "XMapWindow": (number, pointer, window),
+            "XUnmapWindow": (number, pointer, window),
+            "XIconifyWindow": (number, pointer, window, number),
+            "XSendEvent": (number, pointer, window, number, whole, pointer),
+            "XKeysymToKeycode": (c.c_ubyte, pointer, window),
+            "XDisplayKeycodes": (number, pointer, numbers, numbers),
+            "XGetKeyboardMapping": (windows, pointer, c.c_ubyte, number, numbers),
+            "XChangeKeyboardMapping": (number, pointer, number, number, windows, number),
+            "XkbGetState": (number, pointer, c.c_uint, c.POINTER(Keyboard)),
+            "XCreateSimpleWindow": (window, pointer, window) + (number,) * 5 + (window, window),
+            "XMoveResizeWindow": (number, pointer, window) + (number,) * 4,
+            "XSelectInput": (number, pointer, window, whole),
+            "XPending": (number, pointer),
+            "XNextEvent": (number, pointer, pointer),
+            "XCreateGC": (pointer, pointer, window, window, pointer),
+            "XSetForeground": (number, pointer, pointer, window),
+            "XSetFont": (number, pointer, pointer, window),
+            "XLoadQueryFont": (pointer, pointer, c.c_char_p),
+            "XFillRectangle": (number, pointer, window, pointer) + (number,) * 4,
+            "XFillArc": (number, pointer, window, pointer) + (number,) * 6,
+            "XDrawString": (number, pointer, window, pointer, number, number, c.c_char_p, number),
+            "XTextWidth": (number, pointer, c.c_char_p, number),
+        }
+        self._types(self.library, types)
+        self.library.XInitThreads()
+        # What is gone in the moment it is asked about, as windows are, would end the program without this.
+        self._heed = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)(lambda *_: 0)
+        self.library.XSetErrorHandler(self._heed)
+        self.display = self.library.XOpenDisplay(None)
+        if not self.display:
+            raise no_screen("none", "the X server does not let this program in")
+        self.root = self.library.XDefaultRootWindow(self.display)
+        self.screen = self.library.XDefaultScreen(self.display)
+        self._atoms: Dict[str, int] = {}
+
+    def _load(self, file: str) -> Any:
+        try:
+            return self.c.CDLL(file)
+        except OSError:
+            raise no_screen("tools", "%s is missing, which programs on X11 use" % file) from None
+
+    @staticmethod
+    def _types(library: Any, types: Dict[str, Tuple[Any, ...]]) -> None:
+        for name, (gives, *takes) in types.items():
+            function = getattr(library, name)
+            function.restype, function.argtypes = gives, takes
+
+    def call(self, name: str, *arguments: Any) -> Any:
+        return getattr(self.library, name)(self.display, *arguments)
+
+    def number(self) -> Any:
+        return self.c.c_int()
+
+    def atom(self, name: str) -> int:
+        if name not in self._atoms:
+            self._atoms[name] = self.call("XInternAtom", name.encode("ascii"), 0)
+        return self._atoms[name]
+
+    def about(self, window: int, name: str) -> Any:
+        """What a window has under a name: a list of numbers, or bytes; nothing when it has none."""
+        c = self.c
+        kind, form, count, left, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), c.c_void_p()
+        more = (c.byref(kind), c.byref(form), c.byref(count), c.byref(left), c.byref(data))
+        if self.call("XGetWindowProperty", window, self.atom(name), 0, 65536, 0, 0, *more) or not data.value:
+            return None
+        try:
+            if form.value == 32:  # which Xlib gives as numbers of the size of an address
+                return list((c.c_ulong * count.value).from_address(data.value))
+            return c.string_at(data, count.value * form.value // 8)
+        finally:
+            self.library.XFree(data)
+
+    def place(self, window: int) -> Optional[Area]:
+        """Where a window is on the screen; nothing when it has gone."""
+        c, root = self.c, self.c.c_ulong()
+        x, y, width, height, border, depth = (c.c_int() for _ in range(6))
+        if not self.call("XGetGeometry", window, *map(c.byref, (root, x, y, width, height, border, depth))):
+            return None
+        self.call("XTranslateCoordinates", window, self.root, 0, 0, c.byref(x), c.byref(y), c.byref(root))
+        return x.value, y.value, width.value, height.value
+
+    def children(self, window: int) -> Tuple[int, List[int]]:
+        """The window that one lies in, and those that lie in it, the lowest first."""
+        c, root, parent, found = self.c, self.c.c_ulong(), self.c.c_ulong(), self.c.POINTER(self.c.c_ulong)()
+        count = c.c_uint()
+        more = (c.byref(root), c.byref(parent), c.byref(found), c.byref(count))
+        if not self.call("XQueryTree", window, *more):
+            return 0, []
+        inside = [int(found[index]) for index in range(count.value)]
+        if found:
+            self.library.XFree(found)
+        return parent.value, inside
+
+    def shown(self, window: int) -> Tuple[bool, bool]:
+        """Whether a window can be seen, and whether it is one that no window manager cares for, such as a menu."""
+        attributes = (self.c.c_long * 32)()  # longer than what is written there
+        if not self.call("XGetWindowAttributes", window, attributes):
+            return False, False
+        places = self.c.cast(attributes, self.c.POINTER(self.c.c_int))
+        wide = self.c.sizeof(self.c.c_long) == 8
+        return places[23 if wide else 17] == 2, bool(places[30 if wide else 21])
+
+
+class X11Desktop(Desktop):
+    def __init__(self) -> None:
+        self.x = XServer()
+        self.own: Set[int] = set()
+        self._screens = self._library("libXinerama.so.1")
+        self._tests = self._library("libXtst.so.6")
+        c, events = self.x.c, [self.x.number() for _ in range(4)]
+        if self._tests is None:
+            self.missing = "libXtst.so.6 is missing, with which programs on X11 use the mouse and the keyboard"
+        elif not self._tests.XTestQueryExtension(c.c_void_p(self.x.display), *map(c.byref, events)):
+            self.missing = "the X server there has no XTEST, with which programs use the mouse and the keyboard"
+        self._put: Optional[Point] = None
+        self._used = 0.0
+        self._held: Set[int] = set()  # the numbers of keys that we hold
+        self._pressed = 0  # buttons
+        self._written: Dict[int, int] = {}  # symbols that no key has, and the unused key that got each of them
+        self._free: List[int] = []
+        self._locked: Tuple[float, bool] = 0.0, False
+
+    def _library(self, file: str) -> Any:
+        try:
+            return self.x.c.CDLL(file)
+        except OSError:
+            return None
+
+    def trouble(self) -> Optional[RpcError]:
+        at, locked = self._locked
+        if time.monotonic() - at > 1.0:
+            locked = session_is_locked()
+            self._locked = time.monotonic(), locked
+        return no_screen("locked", "the screen is locked") if locked else None
+
+    # Seeing ---------------------------------------------------------------------------------------------
+    def monitors(self) -> List[Area]:
+        c, count = self.x.c, self.x.number()
+        if self._screens is not None:
+            self._screens.XineramaQueryScreens.restype = c.c_void_p
+            found = self._screens.XineramaQueryScreens(c.c_void_p(self.x.display), c.byref(count))
+            if found:
+                rows = struct.iter_unpack("ihhhh", c.string_at(found, 12 * count.value))
+                areas = [(left, top, width, height) for _, left, top, width, height in rows]
+                self.x.library.XFree(found)
+                return areas
+        whole = self.x.place(self.x.root)
+        if whole is None:
+            raise no_screen("failed", "the X server does not say how large the screen is")
+        return [whole]
+
+    def _described(self, window: int, front: int, menu: bool = False) -> Optional[Window]:
+        area = self.x.place(window)
+        if area is None or area[2] <= 2 or area[3] <= 2:
+            return None
+        title = self.x.about(window, "_NET_WM_NAME") or self.x.about(window, "WM_NAME") or b""
+        process = (self.x.about(window, "_NET_WM_PID") or [0])[0]
+        edges = self.x.about(window, "_NET_FRAME_EXTENTS") if not menu else None  # left, right, top, bottom
+        if isinstance(edges, list) and len(edges) == 4:
+            left, right, top, bottom = edges
+            area = area[0] - left, area[1] - top, area[2] + left + right, area[3] + top + bottom
+        try:
+            program = Path("/proc/%d/comm" % process).read_text(encoding="utf-8").strip() if process else ""
+        except (OSError, ValueError):
+            program = ""
+        if not program:
+            names = self.x.about(window, "WM_CLASS") or b""
+            program = names.strip(b"\0").rpartition(b"\0")[2].decode("latin-1") if isinstance(names, bytes) else ""
+        kinds = self.x.about(window, "_NET_WM_WINDOW_TYPE") or []
+        part = ""
+        for kind, called in (("DESKTOP", "desktop"), ("DOCK", "panel")):
+            if isinstance(kinds, list) and self.x.atom("_NET_WM_WINDOW_TYPE_" + kind) in kinds:
+                part = called
+        name = title.decode("utf-8", "replace") if isinstance(title, bytes) else ""
+        return Window("x11:%#x" % window, name, program, area, process, window == front, part)
+
+    def _in_front(self) -> int:
+        active = self.x.about(self.x.root, "_NET_ACTIVE_WINDOW")
+        if active:
+            return int(active[0])
+        focus, how = self.x.c.c_ulong(), self.x.number()  # without a window manager
+        self.x.call("XGetInputFocus", self.x.c.byref(focus), self.x.c.byref(how))
+        return int(focus.value)
+
+    def _top(self, window: int) -> int:
+        """What a window manager has put around a window, or the window."""
+        for _ in range(16):
+            parent, _ = self.x.children(window)
+            if parent in (0, self.x.root):
+                break
+            window = parent
+        return window
+
+    def _visible(self, window: int) -> bool:
+        """Not minimized, and not on another of several desktops."""
+        states = self.x.about(window, "_NET_WM_STATE") or []
+        here, now = self.x.about(window, "_NET_WM_DESKTOP"), self.x.about(self.x.root, "_NET_CURRENT_DESKTOP")
+        elsewhere = bool(here and now) and here[0] not in (now[0], 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+        return self.x.atom("_NET_WM_STATE_HIDDEN") not in states and not elsewhere
+
+    def windows(self) -> List[Window]:
+        managed = self.x.about(self.x.root, "_NET_CLIENT_LIST")
+        frames = {self._top(window): window for window in managed or []}
+        front, found = self._in_front(), []
+        for top in reversed(self.x.children(self.x.root)[1]):
+            seen, alone = self.x.shown(top)
+            if top in self.own or not seen or (managed is not None and top not in frames and not alone):
+                continue
+            window = frames.get(top, top)
+            described = self._described(window, front, alone) if top not in frames or self._visible(window) else None
+            if described is not None:
+                found.append(described)
+        return found
+
+    def front(self) -> Optional[Window]:
+        window = self._in_front()
+        return self._described(window, window) if window > 1 else None
+
+    def grab(self, area: Area, width: int, height: int) -> bytes:
+        image = self.x.call("XGetImage", self.x.root, *area, 0xFFFFFFFFFFFFFFFF, 2)  # ZPixmap
+        if not image:
+            raise self.trouble() or no_screen("failed", "the X server gave no picture")
+        try:
+            line, bits = image.contents.bytes_per_line, image.contents.bits_per_pixel
+            if bits != 32:
+                raise no_screen("failed", "a screen with %d bits for a pixel is not known here" % bits)
+            raw = self.x.c.string_at(image.contents.data, line * area[3])
+        finally:
+            self.x.library.XDestroyImage(image)
+        if line == 4 * width and area[3] == height:
+            return bytes(raw)
+        return resized(raw, line, (area[2], area[3]), (width, height))
+
+    # The person -----------------------------------------------------------------------------------------
+    def _pointer(self) -> Tuple[Point, int]:
+        c, values = self.x.c, [self.x.number() for _ in range(4)]
+        root, child, mask = c.c_ulong(), c.c_ulong(), c.c_uint()
+        self.x.call("XQueryPointer", self.x.root, *map(c.byref, (root, child, *values, mask)))
+        return (values[0].value, values[1].value), mask.value >> 8 & 0x7  # the first three buttons
+
+    def pointer(self) -> Optional[Point]:
+        return self._pointer()[0]
+
+    def begin(self) -> None:
+        self._put = self.pointer()
+
+    def used(self) -> float:
+        # X does not say when somebody did something last: it is seen by what has moved, or is held down.
+        if self._put is None:
+            self._put = self.pointer()
+            time.sleep(0.1)
+        at, buttons = self._pointer()
+        keys = self.x.c.create_string_buffer(32)
+        self.x.call("XQueryKeymap", keys)
+        down = {8 * index + bit for index, byte in enumerate(keys.raw) for bit in range(8) if byte >> bit & 1}
+        if at != self._put or buttons & ~self._pressed or down - self._held:
+            self._used, self._put = time.monotonic(), at
+        return self._used
+
+    # Moves and keys -------------------------------------------------------------------------------------
+    def _fake(self, name: str, *arguments: int) -> None:
+        c = self.x.c
+        getattr(self._tests, name)(c.c_void_p(self.x.display), *map(c.c_int, arguments), c.c_ulong(0))
+
+    def move(self, x: int, y: int) -> None:
+        self._fake("XTestFakeMotionEvent", -1, x, y)
+        self.x.call("XSync", 0)
+        self._put = self.pointer()
+
+    def button(self, name: str, down: bool) -> None:
+        number = {"left": 1, "middle": 2, "right": 3}[name]
+        self._pressed = self._pressed | 1 << number - 1 if down else self._pressed & ~(1 << number - 1)
+        self._fake("XTestFakeButtonEvent", number, int(down))
+        self.x.call("XSync", 0)
+
+    def wheel(self, across: int, down: int) -> None:
+        for turn, buttons in ((down, (4, 5)), (across, (6, 7))):
+            if turn:
+                for state in (1, 0):
+                    self._fake("XTestFakeButtonEvent", buttons[turn > 0], state)
+        self.x.call("XSync", 0)
+
+    def _key(self, number: int, down: bool) -> None:
+        self._held = self._held | {number} if down else self._held - {number}
+        self._fake("XTestFakeKeyEvent", number, int(down))
+
+    def keys(self, names: List[str], down: bool) -> None:
+        for name in names:
+            symbol = _SYMBOLS[name]
+            other = 0xFFEA if name == "altgr" else symbol  # what it is on a keyboard where it does nothing else
+            number = self.x.call("XKeysymToKeycode", symbol) or self.x.call("XKeysymToKeycode", other)
+            self._key(number or self._given([symbol])[symbol], down)
+        self.x.call("XSync", 0)
+
+    def _given(self, symbols: List[int]) -> Dict[int, int]:
+        """Symbols that no key has get unused keys, so that any text can be typed. The programs hear of it, and need a
+        moment for that."""
+        new = [symbol for symbol in dict.fromkeys(symbols) if symbol not in self._written]
+        if new:
+            if not self._free and not self._written:
+                self._free = [number for number, row in self._map().items() if not any(row)]
+            while len(self._free) < len(new) and self._written:
+                self._free.append(self._written.pop(next(iter(self._written))))
+            if len(self._free) < len(new):
+                raise no_screen("failed", "the keyboard there has no unused key for a letter")
+            for symbol in new:
+                number = self._written[symbol] = self._free.pop()
+                row = (self.x.c.c_ulong * 4)(*[symbol] * 4)
+                self.x.call("XChangeKeyboardMapping", number, 4, row, 1)
+            self.x.call("XSync", 0)
+            time.sleep(0.06)
+        return self._written
+
+    def _map(self) -> Dict[int, List[int]]:
+        """What each key gives: plain and with Shift, for the first layout, then for the second."""
+        c, first, last, each = self.x.c, self.x.number(), self.x.number(), self.x.number()
+        self.x.call("XDisplayKeycodes", c.byref(first), c.byref(last))
+        count = last.value - first.value + 1
+        found = self.x.call("XGetKeyboardMapping", first.value, count, c.byref(each))
+        wide = each.value
+        rows = {
+            first.value + index: [int(symbol) for symbol in found[index * wide : (index + 1) * wide]]
+            for index in range(count)
+        }
+        self.x.library.XFree(found)
+        return rows
+
+    def write(self, text: str) -> None:
+        state = self.x.Keyboard()
+        self.x.call("XkbGetState", 0x0100, self.x.c.byref(state))
+        layout, capitals = state.groups[0], state.modifiers[3] & 2
+        places: Dict[int, Tuple[int, bool]] = {}
+        if layout < 2 and not capitals:
+            for number, row in self._map().items():
+                for shift, symbol in enumerate(row[2 * layout : 2 * layout + 2]):
+                    if symbol and number not in self._written.values():
+                        places.setdefault(symbol, (number, bool(shift)))
+        symbols = [ord(char) if ord(char) < 0x100 else 0x01000000 | ord(char) for char in text]
+        given = self._given([symbol for symbol in symbols if symbol not in places])
+        shift = self.x.call("XKeysymToKeycode", _SYMBOLS["shift"])
+        for symbol in symbols:
+            number, shifted = places.get(symbol) or (given[symbol], False)
+            for key, down in ((shift, True), (number, True), (number, False), (shift, False)):
+                if key != shift or shifted:
+                    self._key(key, down)
+        self.x.call("XSync", 0)
+
+    def leave(self) -> None:
+        for number in self._written.values():
+            self.x.call("XChangeKeyboardMapping", number, 4, (self.x.c.c_ulong * 4)(), 1)
+        self._written.clear()
+        self.x.call("XSync", 0)
+
+    # Windows --------------------------------------------------------------------------------------------
+    def _tell(self, window: int, what: str, *values: int) -> None:
+        """Ask the window manager for something."""
+        c = self.x.c
+        event = (c.c_long * 24)()
+        c.cast(event, c.POINTER(c.c_int))[0] = 33  # ClientMessage
+        event[4], event[5] = window, self.x.atom(what)
+        c.cast(c.byref(event, 6 * c.sizeof(c.c_long)), c.POINTER(c.c_int))[0] = 32
+        for index, value in enumerate(values):
+            event[7 + index] = value
+        self.x.call("XSendEvent", self.x.root, 0, 0x00180000, event)  # to whoever manages the windows
+        self.x.call("XSync", 0)
+
+    def arrange(self, window: Window, action: str) -> bool:
+        number = int(window.id[4:], 16)
+        if action == "minimize":
+            self.x.call("XIconifyWindow", number, self.x.screen)
+        if action in ("maximize", "restore"):
+            both = [self.x.atom("_NET_WM_STATE_MAXIMIZED_" + way) for way in ("VERT", "HORZ")]
+            self._tell(number, "_NET_WM_STATE", int(action == "maximize"), *both, 2)
+        if action == "activate":
+            if self.x.about(self.x.root, "_NET_SUPPORTED"):
+                self._tell(number, "_NET_ACTIVE_WINDOW", 2, 0, 0)
+            else:  # nobody manages the windows here
+                self.x.call("XRaiseWindow", number)
+                self.x.call("XSetInputFocus", number, 2, 0)
+        until = time.monotonic() + 1.0
+        while action == "activate" and self._in_front() != number:
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.02)
+        self.x.call("XSync", 0)
+        return True
+
+
+class X11Sign(Sign):
+    """A small window that no window manager moves. X has no way to leave it out of the pictures."""
+
+    def __init__(self, desktop: X11Desktop):
+        super().__init__()
+        self.desktop = desktop
+        self._wanted: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._up = threading.Event()
+        self._area: Area = (0, 0, 0, 0)
+
+    def show(self, who: str, right: str) -> bool:
+        does = "uses the mouse and the keyboard" if right == "control" else "sees this screen"
+        return self._say("%s %s" % (who, does), 0xE83C3C if right == "control" else 0xFFB000, SIGN_STAYS)
+
+    def ended(self, who: str) -> None:
+        self._say("Stopped: %s sees and does nothing here any more" % who, 0x60C060, 4.0)
+
+    def hide(self) -> None:
+        self._wanted.put(("hide", None))
+
+    def make_way(self, places: List[Point]) -> None:
+        left, top, width, height = self._area
+        if self._up.is_set() and any(_within((left - 8, top - 8, width + 16, height + 16), *one) for one in places):
+            self._up.clear()
+            self._wanted.put(("move", None))
+            self._up.wait(2.0)
+
+    def _say(self, *says: Any) -> bool:
+        self._up.clear()
+        self._wanted.put(("say", says))
+        return self._up.wait(3.0)
+
+    def run(self) -> None:
+        x = XServer()  # of its own, as this is another thread
+        c, events = x.c, (x.c.c_long * 24)()
+        window = x.call("XCreateSimpleWindow", x.root, 0, 0, 10, 10, 0, 0, 0x242428)
+        self.desktop.own.add(window)
+        attributes = (c.c_long * 16)()
+        # The place of override_redirect among them: no window manager is to put a frame around it.
+        c.cast(attributes, c.POINTER(c.c_int))[22 if c.sizeof(c.c_long) == 8 else 12] = 1
+        x.call("XChangeWindowAttributes", window, 1 << 9, attributes)
+        x.call(
+            "XSelectInput", window, 1 << 2 | 1 << 15 | 1 << 16
+        )  # pressed buttons, what has to be painted, what covers
+        pen = x.call("XCreateGC", window, 0, None)
+        font = x.call("XLoadQueryFont", b"9x15") or x.call("XLoadQueryFont", b"fixed")
+        if font:
+            x.call("XSetFont", pen, c.cast(font, c.POINTER(c.c_ulong))[1])
+        says, until, low, shown = ("", 0, 0.0), 0.0, False, False
+
+        def paint() -> None:
+            text = self._letters(says[0])
+            width, height = self._area[2:]
+            for colour, name, *more in (
+                (0x242428, "XFillRectangle", 0, 0, width, height),
+                (says[1], "XFillArc", 12, height // 2 - 5, 11, 11, 0, 360 * 64),
+                (0xF0F0F0, "XFillRectangle", width - 66, 5, 60, height - 10),
+            ):
+                x.call("XSetForeground", pen, colour)
+                x.call(name, window, pen, *more)
+            x.call("XSetForeground", pen, 0xFFFFFF)
+            x.call("XDrawString", window, pen, 32, height // 2 + 5, text, len(text))
+            x.call("XSetForeground", pen, 0x202020)
+            x.call("XDrawString", window, pen, width - 54, height // 2 + 5, b"Stop", 4)
+
+        while not self._closed.is_set():
+            try:
+                what, value = self._wanted.get(timeout=0.05)
+            except queue.Empty:
+                what, value = "", None
+            if what == "say":
+                says, until = value, time.monotonic() + value[2]
+            low = not low if what == "move" else low
+            if what in ("say", "move"):
+                monitor, text = self.desktop_area(x), self._letters(says[0])
+                wide = x.library.XTextWidth(font, text, len(text)) if font else 9 * len(text)
+                width = min(wide + 112, monitor[2])
+                left, top = monitor[0] + (monitor[2] - width) // 2, monitor[1] + (monitor[3] - 90 if low else 8)
+                self._area = (left, top, width, 32)
+                x.call("XMoveResizeWindow", window, *self._area)
+                x.call("XMapWindow", window)
+                x.call("XRaiseWindow", window)
+                paint()
+                x.call("XSync", 0)
+                shown = True
+                self._up.set()
+            if shown and (what == "hide" or time.monotonic() > until):
+                x.call("XUnmapWindow", window)
+                x.call("XSync", 0)
+                shown = False
+            while x.call("XPending"):
+                x.call("XNextEvent", events)
+                kind = c.cast(events, c.POINTER(c.c_int))[0]
+                if kind == 12:  # Expose
+                    paint()
+                elif kind == 15 and shown:  # VisibilityNotify: something is on top of it now
+                    x.call("XRaiseWindow", window)
+                elif kind == 4 and c.c_int.from_buffer(events, 8 * c.sizeof(c.c_long)).value > self._area[2] - 70:
+                    self.pressed()  # ButtonPress; its place in the window comes after eight long words
+        x.call("XCloseDisplay")
+
+    @staticmethod
+    def desktop_area(x: XServer) -> Area:
+        return x.place(x.root) or (0, 0, 800, 600)
+
+    @staticmethod
+    def _letters(text: str) -> bytes:
+        """The fonts of the X server itself have only the letters of Latin-1."""
+        return text.encode("latin-1", "replace")
+
+
 # In the session of the person ------------------------------------------------------------------------------
 def this_desktop() -> Tuple[Desktop, Sign]:
     """What this system has for all that. RpcError when it has nothing."""
     if sys.platform == "win32":
-        desktop = WindowsDesktop()
-        return desktop, WindowsSign(desktop)
+        windows = WindowsDesktop()
+        return windows, WindowsSign(windows)
+    if _system()[0] == "Linux":
+        desktop = X11Desktop()
+        return desktop, X11Sign(desktop)
     raise no_screen("none", "this program does not know how to reach the screen of this system")
 
 
@@ -3952,6 +4611,7 @@ class Operator:
         self.sign.run()
         self._leave()
         working.join(3.0)  # it lets go of what it holds down
+        self.desktop.leave()
 
     def _leave(self) -> None:
         self._over.set()
@@ -4110,6 +4770,8 @@ class Operator:
                 result["picture"] = self._picture({"at": hands.last})
             except RpcError as exc:
                 result.update(reason=exc.reason, words=words or exc.message)
+                if exc.code == SCREEN_STOPPED:  # whoever goes for the button moves the mouse first
+                    result["why"] = "stopped"
         return result
 
     def _go_on(self) -> None:
@@ -4244,6 +4906,13 @@ class Screen:
         if sys.platform == "win32":
             persons_session()
             return ""
+        if _system()[0] == "Linux":
+            found = desktop_environment()
+            if not found:
+                raise no_screen("none", "there is no desktop, or nobody is signed in to it")
+            if session_is_locked():
+                raise no_screen("locked", "the screen is locked")
+            return ""
         raise no_screen("none", "this program does not know how to reach the screen of this system")
 
     def ask(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -4257,7 +4926,14 @@ class Screen:
                 raise RpcError(SCREEN_STOPPED, "the person at this machine has stopped this")
             helper = self._ready()
             try:
-                return helper.ask(method, 2 * STEPS_SECONDS, **params)
+                try:
+                    return helper.ask(method, 2 * STEPS_SECONDS, **params)
+                except RpcError as exc:
+                    if exc.code != SCREEN_STOPPED or grant in stopped_grants(self.folder):
+                        raise
+                    # It was allowed anew before the one that was stopped had gone.
+                    self._drop()
+                    return self._ready().ask(method, 2 * STEPS_SECONDS, **params)
             except ConnectionError as exc:
                 self._drop()
                 if grant in stopped_grants(self.folder):
@@ -4289,6 +4965,9 @@ class Screen:
             if persons_session() != _own_session():
                 return start_by_task(command, self.folder)
             options["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            self._look_for_it()
+            options["env"] = dict(os.environ, **desktop_environment())
         quiet = subprocess.DEVNULL
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=quiet, **options)
         assert process.stdin is not None and process.stdout is not None

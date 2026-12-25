@@ -410,6 +410,22 @@ def test_stop_holds_until_the_user_of_the_hub_allows_it_anew(seat, tmp_path):
     other.close()
 
 
+def test_it_can_be_allowed_anew_at_once(seat):
+    # The helper that was stopped says so for a moment before it goes.
+    seat.look()
+    seat.sign.pressed()
+    assert refused(seat.look)[0] == device.SCREEN_STOPPED
+    assert seat.look(grant="grant-bbbb")["width"] == 1280 and len(seat.operators) == 2
+
+
+def test_whoever_goes_for_the_button_moves_the_mouse_first(seat):
+    seat.desktop.meanwhile[1] = seat.desktop.uses_it
+    grab = seat.desktop.grab
+    seat.desktop.grab = lambda *what: (seat.sign.pressed(), grab(*what))[1]
+    done = seat.act(click(200, 300), click(200, 300), look=True)
+    assert done["why"] == "stopped" and "picture" not in done
+
+
 def test_a_picture_that_was_taken_when_somebody_said_stop_is_not_given(seat):
     grab = seat.desktop.grab
 

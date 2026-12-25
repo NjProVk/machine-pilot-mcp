@@ -1,5 +1,10 @@
 # machine-pilot — your other computers for an AI model (MCP)
 
+[![PyPI](https://img.shields.io/pypi/v/machine-pilot-mcp?label=PyPI)](https://pypi.org/project/machine-pilot-mcp/)
+[![Python](https://img.shields.io/pypi/pyversions/machine-pilot-mcp?label=Python)](https://pypi.org/project/machine-pilot-mcp/)
+[![Tests](https://github.com/NjProVk/machine-pilot-mcp/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/NjProVk/machine-pilot-mcp/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](https://github.com/NjProVk/machine-pilot-mcp/blob/main/LICENSE)
+
 An MCP server through which an AI model works on your servers, PCs, laptops and phones: it runs commands, follows long
 jobs, and reads, changes and copies files, on one machine or on a whole group at once. Where you allow it, it also sees
 the screen of a machine and uses its mouse and keyboard.
@@ -55,7 +60,10 @@ cannot make its own text look like another machine or like this server.
 
 ## Quick start
 
-You need [uv](https://docs.astral.sh/uv/getting-started/installation/). It brings the right Python along.
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/). It brings the right Python along, and its `uvx`
+takes the program from [PyPI](https://pypi.org/project/machine-pilot-mcp/) and starts it, so there is nothing to install
+first. Whoever wants it installed runs `uv tool install machine-pilot-mcp` or `pipx install machine-pilot-mcp` and leaves
+out `uvx` from then on.
 
 ### 1. Connect your MCP client
 

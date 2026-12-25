@@ -29,6 +29,8 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/NjProVk/machine-pilot-mcp"
+Repository = "https://github.com/NjProVk/machine-pilot-mcp"
+Issues = "https://github.com/NjProVk/machine-pilot-mcp/issues"
 Changelog = "https://github.com/NjProVk/machine-pilot-mcp/blob/main/CHANGELOG.md"
 Security = "https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md"
 

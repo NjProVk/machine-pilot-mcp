@@ -2,7 +2,8 @@
 
 The program that lets [machine-pilot-mcp](https://github.com/NjProVk/machine-pilot-mcp) on another computer work on this
 machine. One file, no dependencies, Python 3.8 or newer: Windows, macOS, Linux, Android in Termux, iPhone and iPad in
-iSH.
+iSH. It is on [PyPI](https://pypi.org/project/machine-pilot-device/), and the same file is with every
+[release](https://github.com/NjProVk/machine-pilot-mcp/releases/latest).
 
 **Pairing gives the other computer what an SSH key gives:** it can run commands here and read and change files, as the
 user who started this program. Pair only with a computer that you trust. Its agents see this screen and use the mouse and

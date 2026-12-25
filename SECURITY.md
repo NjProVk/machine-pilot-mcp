@@ -20,15 +20,17 @@ The server does not decide which commands are good. That is done by:
   `machine_read` only read, the others can change or destroy something. Allowing `machine_run` for good means allowing
   every command;
 - **`--only LABEL`**, which limits what one client can reach, such as test machines for a model that works alone;
-- **the owner of a paired machine**, with `--read-only` and `--max-timeout`. The hub cannot change these. They hold at
-  once for everything that is asked from then on, also when the program is running already.
+- **you, for each screen**: agents see none until you allow it ([below](#screens));
+- **the owner of a paired machine**, with `--read-only`, `--max-timeout` and `--screen`. The hub cannot change these.
+  They hold at once for everything that is asked from then on, also when the program is running already.
 
 `--only` limits the tools of one MCP server. It is no wall against a model that also has a shell on this computer: that
 model can run `machine-pilot-mcp run` like you.
 
 `--read-only` refuses commands and changes together. A switch for commands alone would promise too much, as whoever can
 write files can have commands run, through a profile or a scheduled task. Reading alone is not harmless either: it
-includes keys and passwords that lie in files.
+includes keys and passwords that lie in files. With `--read-only` nobody sees the screen, unless the owner adds
+`--screen look`. Nobody gets the keyboard then, as whoever has that can run commands.
 
 ## Who might try what
 
@@ -69,6 +71,37 @@ Remove it: `machine-pilot-mcp remove NAME`.
 on each machine with `machine-pilot-device forget`, which also ends the commands that run there, and your key out of
 `~/.ssh/authorized_keys` on the servers.
 
+## Screens
+
+A screen shows whatever a person happens to have open. So the right to it is apart from commands, and off for every
+machine until you give it: `machine-pilot-mcp screen NAME look`, or `control` for the mouse and the keyboard too.
+
+- **No tool gives it**, and none can ask for it. The command wants a terminal for that, so that no program gives it by
+  mistake. That is no wall against a model that also has a shell on this computer and means to get around it: such a
+  model can act as you there. Give it none, or let your client ask.
+- **Whoever may run commands on a machine can make pictures of its screen without all this**, with a command of their own.
+  The right keeps honest agents away from screens; it does not make commands harmless.
+- **The person there sees it.** From the first look on, a sign on top of the windows names the agent and this computer. It
+  stays for a minute after the last look. Where the sign cannot be shown, nobody looks. On Windows it is not in the
+  pictures; elsewhere it is.
+- **The person there ends it.** *Stop* on the sign breaks off what is going on and turns the right off here. The machine
+  keeps that in mind by itself, so it holds although the connection may be gone or this computer may not have heard of it.
+  Only you can give the right again. Ctrl+Alt+End does the same on Windows.
+- **The person there comes first.** When they move the mouse or press a key, the steps of an agent end, and none begin
+  for three seconds. Keys and buttons that were held down are let go, whatever ends the steps.
+- **Clicks go to what was seen.** Each goes only to the window that was at this place in the picture. When something else
+  has come there meanwhile, such as a message, nothing is clicked. Typing ends when another program comes to the front.
+- **Protected places stay protected.** Windows shows the lock screen and the questions for administrator rights where no
+  program can see or answer them, and lets nothing through to windows of programs that run as administrator. Over SSH
+  the helper runs with the ordinary rights of the person, also when the connection has those of an administrator.
+- **Nothing is kept.** Pictures go through the memory of both computers to your MCP client, which may keep them. The
+  journals have when somebody looked and which steps were done; of a text only its length, and not which letters were
+  pressed as keys. Errors do not repeat a text either.
+
+**What a screen shows is not to be trusted.** A web page or a mail can say “press Allow”. The titles of windows stand
+between the marks like all words of a machine, but nothing can mark what is in a picture. Give `control` only where you
+would let the model act without looking over its shoulder, and keep the questions of your client switched on.
+
 ## SSH servers
 
 The hub runs the `ssh` of your system with your configuration and keeps no keys. It never weakens the check of host
@@ -90,16 +123,17 @@ On the computer with the hub, in `~/.machine-pilot/hub`, readable by your user o
 | File | |
 | --- | --- |
 | `key.pem`, `cert.pem` | the identity of the hub; paired machines trust this certificate |
-| `machines.json` | the list, with hashes of the machines' secrets |
+| `machines.json` | the list, with hashes of the machines' secrets and what you allow with their screens |
 | `journal.jsonl` | every command, file and change: when, by which program, on which machine. Three files of 5 MB at most |
 | `calls/` | the last 200 calls with their commands, for seven days |
 | `hub.json` | the port and the key of the running hub |
 
 On a machine, in `~/.machine-pilot/device`: the pairing (`pairing.json`, a secret), what its owner allows
-(`limits.json`), a journal, with autostart a log (`service.log`), and the outputs of the last 100 commands. Those older
-than seven days go when the program starts or runs the next command. `machine-pilot-mcp remove --clean NAME` ends the
-commands of your computer there and removes their outputs; on a server also the journal and the copies of the program,
-unless another computer has commands there. The journal of a paired machine belongs to its owner and stays.
+(`limits.json`), whose use of the screen was stopped there (`screen.json`), a journal, with autostart a log
+(`service.log`), and the outputs of the last 100 commands. Those older than seven days go when the program starts or runs
+the next command. `machine-pilot-mcp remove --clean NAME` ends the commands of your computer there and removes their
+outputs; on a server also the journal and the copies of the program, unless another computer has commands there. The
+journal of a paired machine belongs to its owner and stays.
 
 **Commands and outputs can hold secrets**, such as a password given as an argument. They are then in the journals and in
 the outputs. Give programs their secrets through files or variables on the machine.

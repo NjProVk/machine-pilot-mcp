@@ -1,8 +1,8 @@
 # Tools
 
-Every tool answers with text that is written for a model: short, and the same for machines that said the same. Errors
-come as MCP tool errors and say what happened and what to do. An argument that a tool does not know is an error too, so
-a typing mistake is not quietly left out.
+Every tool answers with text that is written for a model: short, and the same for machines that said the same. The two
+for screens add a picture. Errors come as MCP tool errors and say what happened and what to do. An argument that a tool
+does not know is an error too, so a typing mistake is not quietly left out.
 
 - [Naming machines](#naming-machines)
 - [The marks around a machine's words](#the-marks-around-a-machines-words)
@@ -12,6 +12,8 @@ a typing mistake is not quietly left out.
 - [machine_read](#machine_read)
 - [machine_write](#machine_write)
 - [machine_copy](#machine_copy)
+- [machine_screen](#machine_screen)
+- [machine_control](#machine_control)
 - [machine_label](#machine_label)
 - [machine_add](#machine_add)
 
@@ -68,7 +70,8 @@ db1 · Debian GNU/Linux 12 (bookworm) · bash · maria · labels: db · by ssh, 
 [end 5d0c2e]
 ```
 
-The list stands between the marks, since machines describe themselves in it: system, shell and user are their words.
+The list stands between the marks, since machines describe themselves in it: system, shell and user are their words. Of
+a machine whose screen you have opened to agents it says “its screen can be seen”, or “seen and used”.
 
 A server that is reached over ssh is connected when something is to be done there, and ten minutes after the last use
 the connection is closed. If the last attempt failed, the list says why, and what the server or `ssh` said.
@@ -236,6 +239,82 @@ web2, web3 · copied 14 files, 61.2 KB · 0.9 s
 
 The bytes go through the computer with the hub, once from the source and once to each target. With the option
 `--local-files FOLDER` the name `local` means that folder of this computer, as source or target.
+
+## machine_screen
+
+`machine_screen(on, observation_id="", region=None, window_id="", monitor=None, scale=0)`
+
+A picture of the screen of **one** machine, after you have allowed that with `machine-pilot-mcp screen NAME look`. Names
+and places are those of [desktop-pilot-mcp](https://github.com/NjProVk/desktop-pilot-mcp), so whoever knows the one knows
+the other.
+
+| Argument | |
+| --- | --- |
+| `region` | `{"x", "y", "width", "height"}`: this part of the picture `observation_id`. A small part comes up to four times larger, to read small text |
+| `window_id` | only this window, as far as it can be seen. What covers it is in the picture too |
+| `monitor` | its number, or `"all"`. Without it: the monitor with the window in front |
+| `scale` | how large, from 0 to 1: `1.0` gives every pixel of the screen. Without it a picture has 1280 pixels at most on its long side |
+
+```
+laptop · obs_412 · the screen, 1920x1080, in a picture of 1280x720 · taken at 14:02:11
+Places are pixels of this picture: x, y with observation_id="obs_412".
+The pointer is at 640,360.
+[output 8cf34e, its windows: id, program, title, x,y width x height]
+win:0x1a2b · notepad.exe · notes.txt - Notepad · 204,133 602x395 · in front
+win:0x2c4d · firefox.exe · Start page · 0,0 1280x693
+[end 8cf34e]
+```
+
+The picture is a PNG or a JPEG, whichever is shorter for this screen, and has less than 1 MB. **Places are always pixels of
+a picture**, never of the screen: `observation_id` says of which one. The hub remembers the last 200, not the pictures
+themselves but where they were taken and which windows were there.
+
+When there is nothing to see, the answer says why in words, never with a black picture: the screen is locked, nobody is
+signed in, Windows asks for administrator rights, the machine has no desktop, or its program is older than this tool.
+
+## machine_control
+
+`machine_control(on, steps, observation_id="", screenshot_after=True, description="")`
+
+Does up to 30 steps with the mouse and the keyboard of one machine, after `machine-pilot-mcp screen NAME control`, and
+shows its screen afterwards.
+
+```
+machine_control(on="laptop", observation_id="obs_412", steps=[
+    {"tool": "click", "args": {"x": 300, "y": 200}},
+    {"tool": "type_text", "args": {"text": "Привет!\n"}},
+    {"tool": "press_keys", "args": {"keys": "ctrl+s"}}])
+
+laptop · 3 steps done
+```
+
+| Step | Arguments |
+| --- | --- |
+| `click` | `x`, `y`, `button` (`left`, `right`, `middle`), `count` (2 for a double click), `modifiers` (`ctrl`, `shift`, `alt`, `win`), `hold_ms` |
+| `mouse_move` | `x`, `y` |
+| `drag` | `start_x`, `start_y`, `end_x`, `end_y`, `button`, `modifiers` |
+| `scroll` | `dy` and `dx` in notches of the wheel, down and right are positive; `x`, `y` for the place |
+| `type_text` | `text` in any language, whatever layout the keyboard has; `window_id` brings that window to the front first; `newline`: `enter`, `shift_enter` or `ctrl_enter`, for chats in which Enter sends |
+| `press_keys` | `keys`: `"ctrl+s"`, `"ctrl+a delete"` or a list; `repeat`; `window_id` |
+| `window_control` | `window_id`, `action`: `activate`, `minimize`, `maximize` or `restore` |
+| `pause` | `ms`, 10,000 at most |
+
+All steps are checked before the first is done. Then they end at the first that cannot be done, and the answer says where
+and why, with a picture to go on from:
+
+```
+laptop · 1 of 3 steps done. Step 2 (type_text) was not finished after 32 characters: the person there is using the mouse
+or the keyboard. They come first: wait a little, and look again before going on.
+```
+
+- **A click goes to what was in the picture or nowhere.** When another window has come to that place, or it has moved, the
+  steps end. What the steps before have opened in the same program, such as a menu, is expected. With
+  `"verify_target": false` a step does not look.
+- **Text goes to one program.** When another one comes to the front, typing ends.
+- **Steps are sent once.** If the connection breaks in the middle, the answer says that nobody knows how far they came. A
+  click that is made again would be another click.
+- All of them together have 40 seconds. When the client takes the request back, or goes, they end.
+- `description` is for the person whom the client asks, as with `machine_run`.
 
 ## machine_label
 

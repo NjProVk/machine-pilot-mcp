@@ -51,7 +51,7 @@ The first message of a paired machine:
   "machine": {"name": "laptop", "hostname": "laptop", "os": "Linux", "system": "Ubuntu 24.04.1 LTS", "user": "maria",
               "home": "/home/maria", "shell": "bash", "encoding": "utf-8", "file_encoding": "utf-8",
               "program": "0.1.0", "python": "3.12.3"},
-  "allows": ["read", "write", "run"], "max_timeout": 0}}
+  "allows": ["read", "write", "run"], "max_timeout": 0, "screen": "control"}}
 ```
 
 | Field | Meaning |
@@ -65,6 +65,7 @@ The first message of a paired machine:
 | `machine.file_encoding` | the same for text files, such as `cp1251` |
 | `allows` | what the owner of the machine permits: `read` files, `write` them, `run` commands. A machine permits all three or only `read`, as whoever may do one of the other two can get to the last one |
 | `max_timeout` | the longest a command may run there, in seconds; 0 for no limit |
+| `screen` | what the owner permits with the screen: `off`, `look`, or `control` for the mouse and the keyboard as well. A program that does not know [the screen](#the-screen) leaves this out |
 
 The hub answers with the version it chose, `{"protocol": 1}`, and from then on asks. It refuses with `1001`, `1002` or
 `1003` from the [errors](#errors). After `1001` and `1002` the machine erases its pairing: the pinned hub itself said
@@ -228,6 +229,88 @@ Over SSH, when there are no others, the copies of the program and the journal go
 in it. On a paired machine the journal stays, since it is the record of the owner. What the owner decided
 (`limits.json`) always stays. A machine that allows only `read` refuses `clean`.
 
+### The screen
+
+The hub asks for these only when its own user has allowed it, and then sends a **grant** along, 8 to 64 characters that it
+makes anew each time its user allows the screen of this machine. Somebody at the machine can stop whoever looks. The
+machine then keeps the grant and refuses it from then on with `2009`, also after a new start. So a stop holds even if the
+hub does not hear of it, and ends when the user of the hub says so once more.
+
+While somebody looks or acts, and for a minute after, the machine shows a sign with the words of `by` and a button to stop
+it. Without a sign it refuses with `2008`.
+
+Places are pixels of the screen. The upper left corner of the main monitor is 0, 0, and other monitors may have negative
+places. An area is a list: left, top, width, height.
+
+#### `screen/state`
+
+What can be done with the screen now, without looking: `can` is `control`, `look` or empty, `reason` one of the names
+[below](#why-there-is-nothing-to-see) when that is not everything, and `words` more about it.
+
+#### `screen/look`
+
+| Parameter | Meaning |
+| --- | --- |
+| `grant`, `by` | see above; `by` such as `An agent on DESK`, 80 characters at most |
+| `area` | this part of the screen |
+| `window_id` | or this window, |
+| `monitor` | or this monitor by its number, or `"all"`. Without any of the three: the one with the window in front |
+| `scale` | the size of the picture against that of the screen, from 0 to 1. Without it, or with 0, the machine chooses: here 1280 pixels at most on the long side, and a small `area` larger than it is |
+
+| In the answer | Meaning |
+| --- | --- |
+| `type`, `data` | `image/png` or `image/jpeg`, and the picture in base64, 1,000,000 bytes at most |
+| `width`, `height` | of the picture |
+| `area` | what it shows |
+| `monitors` | the areas of all, the main one first |
+| `pointer` | where the mouse is: `[x, y]`, or an empty list |
+| `windows` | those that can be seen, the topmost first: `id`, `title`, `program`, `area`, `process` (a number), `front`, and `part`: `desktop` or `panel` for what belongs to the system |
+| `blank` | the picture has a single colour |
+| `at` | when it was taken (Unix time of the machine) |
+
+#### `screen/act`
+
+`grant` and `by` as above, `steps`, and `look`: `true` to get a picture after them. It is not repeated: a hub that got no
+answer does not know what was done, and says so.
+
+A step is an object with the name of its `tool` and
+
+| `tool` | |
+| --- | --- |
+| `click` | `x`, `y`, `button` (`left`, `right`, `middle`), `count` 1 to 3, `modifiers` (some of `ctrl`, `shift`, `alt`, `win`), `hold_ms` |
+| `mouse_move` | `x`, `y` |
+| `drag` | `start_x`, `start_y`, `end_x`, `end_y`, `button`, `modifiers` |
+| `scroll` | `dx`, `dy` in notches, right and down are positive; `x`, `y` if it is not to be where the mouse is |
+| `type_text` | `text`, 20,000 characters at most; `newline`: `enter`, `shift+enter` or `ctrl+enter`; `window_id` to bring a window to the front first |
+| `press_keys` | `keys`: a list of shortcuts, each a list of keys such as `["ctrl", "s"]`; `repeat`; `window_id` |
+| `window_control` | `window_id`, `action`: `activate`, `minimize`, `maximize`, `restore` |
+| `pause` | `ms` |
+
+A step with a place can have `seen`: the windows that were at this place in the picture, the topmost first, each as
+`[id, left, top, width, height, process]`. The machine acts only when the one that would get the click, and all above it,
+are still the same.
+
+| In the answer | Meaning |
+| --- | --- |
+| `done` | how many steps were done |
+| `why` | why no more: empty, `person` (somebody uses the mouse or the keyboard there), `stopped` (somebody pressed the button), `ended` (by `screen/end`), `changed` (something else is at this place), `focus` (another program came to the front), `protected` (the system lets nothing through to this window), `time`, or `screen` (there is nothing to see any more, see `reason`) |
+| `words` | such as the title of the window that has come there |
+| `typed` | how many characters of the step that was not finished were typed |
+| `picture` | as the answer to `screen/look`, of the monitor where something was done last |
+
+What was held down is let go in any case. The journal of a machine has the steps, and of a text only its length.
+
+#### `screen/end`
+
+Nobody looks any more: ends the steps that are being done, and takes the sign away.
+
+#### Why there is nothing to see
+
+An error `2008` has one of these names in `data.reason`: `locked`, `nobody` (is signed in), `other` (another user is),
+`disconnected` (the user is signed in, but on no screen), `secure` (Windows asks something on a desktop of its own),
+`none` (no desktop), `tools` (something is missing, `message` says what), `permission` (the system has to be asked first),
+`sign`, `window` (there is no such window), `start` (the helper did not start) or `failed`.
+
 ### The state of a job
 
 | Field | Meaning |
@@ -356,6 +439,10 @@ command, in the clear as far as this document is concerned, since `ssh` encrypts
    user.
 4. The program sends `hello` as in [Saying hello](#saying-hello), without `id` and `secret`. The hub answers, and asks.
 
+On Windows, what `ssh` starts is in a session without a screen. For [the screen](#the-screen) the program there has the
+Task Scheduler start a helper in the session of the person who is signed in, and speaks with it over two named pipes. That
+is a matter of this program and not of the protocol.
+
 When the connection breaks, the program ends and its jobs go on. What must not be left half done, such as the start of a
 job, it finishes first. The hub logs in again when it needs the server, asks for the job by its id and reads on. It
 closes a connection that nobody has needed for ten minutes.
@@ -401,8 +488,11 @@ Nothing that comes over UDP is trusted. The digits, the line and the code decide
 | 2005 | `EXISTS` | there is something at that path already |
 | 2006 | `CHANGED` | the file is not the one that was read |
 | 2007 | `FILE_FAILED` | the system does not permit it, or the disk is full: `message` has its words |
+| 2008 | `NO_SCREEN` | there is nothing to see or to use there now; `data.reason` has [the name of the reason](#why-there-is-nothing-to-see) |
+| 2009 | `SCREEN_STOPPED` | the person at the machine has stopped whoever comes with this grant |
 
-`message` says in English what happened and is meant for people. A program goes by the code.
+`message` says in English what happened and is meant for people. A program goes by the code, and where one code stands for
+several things by `data.reason` in the error.
 
 ## Times and limits
 
@@ -412,7 +502,9 @@ Nothing that comes over UDP is trusted. The digits, the line and the code decide
 | silence after which a machine drops the connection | 75 seconds |
 | time after which the hub does | 60 seconds in which nothing came and nothing that waits to be sent could leave; up to two minutes more when much was sent just before |
 | time the hub gives an answer | 30 to 65 seconds by the kind of request, from when the request has left, and anew while bytes arrive. A late answer is dropped, and the connection stays |
-| requests a machine works on at the same time | 64 |
+| requests a machine works on at the same time | 64; at the screen one |
+| all steps of a `screen/act` | 40 seconds, after up to 6 seconds in which the machine waits until its person has not used the mouse or the keyboard for 3 |
+| the sign stays after the last look | 60 seconds |
 | the hub waits for the first message | 30 seconds |
 | the longest first message, and message while pairing | 64 KiB, 1 KiB |
 | connections that have not said who they are | 64, then new ones are closed |

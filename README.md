@@ -1,7 +1,8 @@
 # machine-pilot — your other computers for an AI model (MCP)
 
 An MCP server through which an AI model works on your servers, PCs, laptops and phones: it runs commands, follows long
-jobs, and reads, changes and copies files, on one machine or on a whole group at once.
+jobs, and reads, changes and copies files, on one machine or on a whole group at once. Where you allow it, it also sees
+the screen of a machine and uses its mouse and keyboard.
 
 **What you give away.** On every machine you add, the model can do what you can do there yourself. That is as much as an
 SSH key gives. So let your MCP client ask you before commands run, and read
@@ -12,6 +13,8 @@ SSH key gives. So let your MCP client ask you before commands run, and read
   people, or one at both screens, compare six digits and say yes on both sides.
 - **A broken connection neither loses a command nor runs it twice.** Commands belong to the machine: they go on, and
   their output waits there.
+- **Screens are off until you allow them**, for each machine by itself. Whoever sits there sees a sign with a button
+  that ends it.
 - **One list of machines** for all your MCP clients and for the terminal.
 - No cloud, no account, no telemetry. Connections go to your machines and nowhere else.
 
@@ -120,13 +123,15 @@ with `machine-pilot-mcp approve`.
 | `machine_read` | reads lines of a text file, or lists a folder, on several machines at once |
 | `machine_write` | writes a file, or changes places in it that must be there exactly once |
 | `machine_copy` | copies a file or a folder from one machine to others |
+| `machine_screen` | a picture of the screen of one machine, of a window or of a part of it |
+| `machine_control` | clicks, drags, scrolls, types and presses keys there, several steps at once, and shows the screen afterwards |
 | `machine_label` | names groups: `label:web`, `label:web+prod` |
 | `machine_add` | asks you to add a machine, also one whose code the model sees on a screenshot |
 
 Machines are named by their name, by a label, or with `all`. A command starts only when all the machines it is for can
 be reached, so a group is not left half done because one of them is off.
 
-All eight take about 1,400 tokens of each request.
+All ten take about 1,900 tokens of each request.
 [docs/TOOLS.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/TOOLS.md) describes them in full.
 
 ## Other machines
@@ -150,12 +155,43 @@ On the machine itself:
 | `machine-pilot-device autostart on` | start by itself from now on: when you log in (systemd, launchd, Task Scheduler) or with the phone (Termux:Boot). On Linux also before anybody logs in, if you wish |
 | `machine-pilot-device --read-only` | from now on files are only read: no commands, no changes. `--full-access` takes that back |
 | `machine-pilot-device --max-timeout 600` | no command may run longer than ten minutes |
+| `machine-pilot-device --screen look` | agents may look at this screen when their user allows it, and not use the mouse and the keyboard. `off`: neither. `control`: both, as it is by default |
 | `machine-pilot-device status` | what it is paired with and what it allows |
 | `machine-pilot-device forget` | end the pairing from this side, and the commands that run |
 
 Only the owner of a machine can change these limits, not the computer that it is paired with. They hold at once for all
 that is asked from then on, also when the program is running already. Each request is printed there and kept in a
 journal.
+
+## Screens
+
+An agent sees the screen of a machine only after you have said so in a terminal:
+
+```
+uvx machine-pilot-mcp screen laptop look       # it may look
+uvx machine-pilot-mcp screen laptop control    # and use the mouse and the keyboard
+uvx machine-pilot-mcp screen laptop off
+```
+
+No tool can change that, and neither can the other machine. It works for servers that are reached over `ssh` as well as
+for paired machines, and nothing is installed there: the program comes along, and Python has all that it needs.
+
+**Whoever sits there comes first.** While an agent looks or acts, a sign on that screen says so and whose agent it is.
+Its button *Stop*, or Ctrl+Alt+End on Windows, ends that at once, and then only you can allow it again. When the person
+uses the mouse or the keyboard, the agent's steps stop, and the agent is told why.
+
+**What it can do** depends on the system. Somebody has to be signed in at the screen; a locked one shows nothing.
+
+| System | |
+| --- | --- |
+| Windows 10 and 11 | seen and used, also over SSH. Not the questions for administrator rights, and no windows of programs that run as administrator |
+| Linux with X11 | seen and used |
+| Linux with Wayland | seen where `grim` is installed and works, as on Sway and Hyprland. Not used |
+| macOS | seen and used, after macOS has asked its user. Written by Apple's documents and not tried yet |
+
+Pictures go to your MCP client and are kept on neither computer. The journal has each look and each step, and of what
+was typed only how long it was. More in
+[Security](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md#screens).
 
 ## Options of the server
 
@@ -174,9 +210,10 @@ Written after `machine-pilot-mcp` in the configuration of the client:
 | `add`, `pair`, `approve` | add machines |
 | `list`, `rename`, `label`, `remove` | the list. `remove --clean` also ends your commands on the machine and removes what they left |
 | `off NAME`, `on NAME` | a machine that is off stays in the list, and nothing is done on it, whoever asks |
+| `screen NAME look` | lets agents see the screen of a machine; `control` also its mouse and keyboard, `off` neither. Without the last word it says how that stands |
 | `run web1,web2 uptime` | run a command yourself; with one machine you see the output as it comes |
 | `log` | what was done on the machines, and by which program |
-| `doctor` | checks the port, the firewall, ssh and its keys, and every machine, and says what to do |
+| `doctor` | checks the port, the firewall, ssh and its keys, every machine and the screens that you have allowed, and says what to do |
 | `config`, `status`, `stop` | settings, state, and the end of the background process |
 
 Settings: `port` (47900), `listen` (one address of this computer instead of all), `name` (what it calls itself), `ssh`
@@ -196,8 +233,10 @@ Settings: `port` (47900), `listen` (one address of this computer instead of all)
 
 - **One server, now and then:** a client with a shell can run `ssh` itself.
 - **Hundreds of servers in a described state:** Ansible and the like. This is for asking and doing, not for keeping.
-- **The screen and mouse of another computer:** a remote desktop. For the computer you sit at there is
-  [desktop-pilot-mcp](https://github.com/NjProVk/desktop-pilot-mcp).
+- **To work at the screen of another computer yourself:** a remote desktop. This is for agents, which look at one
+  picture after the other.
+- **An agent for the computer you sit at:** [desktop-pilot-mcp](https://github.com/NjProVk/desktop-pilot-mcp), which also
+  knows buttons and fields by their names. The words for screens are the same here and there.
 - **Programs that ask questions**, such as `sudo` with a password or `vim`: nothing can be typed into a command here.
 - **Machines in different networks without SSH or a VPN:** there is no relay server.
 
@@ -215,6 +254,10 @@ write another implementation.
 
 Every command becomes a **job** under a number that the hub has written down before. The machine starts a number once
 and keeps the output in files, so whoever lost the connection asks again and reads on.
+
+For a **screen** the device program starts a helper in the session of the person who is signed in. On Windows a program
+that `ssh` has started is in another session and sees nothing, so there the Task Scheduler starts the helper. It ends
+with the connection, or when nobody has needed it for ten minutes.
 
 ## Documents
 

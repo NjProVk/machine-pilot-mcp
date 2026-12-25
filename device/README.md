@@ -5,7 +5,8 @@ machine. One file, no dependencies, Python 3.8 or newer: Windows, macOS, Linux, 
 iSH.
 
 **Pairing gives the other computer what an SSH key gives:** it can run commands here and read and change files, as the
-user who started this program. Pair only with a computer that you trust.
+user who started this program. Pair only with a computer that you trust. Its agents see this screen and use the mouse and
+the keyboard only when its user has allowed that as well, and then a sign here says so, with a button that ends it.
 
 On the other computer run `uvx machine-pilot-mcp pair`. Then, here:
 
@@ -36,6 +37,7 @@ Both sides show six digits and ask. Say yes only if they are the same.
 | `--read-only` | refuse commands and changes: files are only read, keys and passwords included |
 | `--full-access` | take that back |
 | `--max-timeout SECONDS` | the longest that a command may run |
+| `--screen off`, `look`, `control` | what agents may do with the screen here, when their user lets them: nothing, look at it, or also use the mouse and the keyboard. The last is the default, as whoever may run commands can get there anyway; with `--read-only` it is `off` |
 | `--hub HOST[:PORT]` | where the other computer is, when it is not found by itself |
 | `--name NAME` | what this machine calls itself |
 | `--bluetooth ADDRESS` | pair over Bluetooth |
@@ -45,7 +47,8 @@ then on, also when the program is running.
 
 - The program calls the other computer and opens no port. The connection is TLS, and the certificate of the paired
   computer is pinned.
-- Each request is printed and kept in `~/.machine-pilot/device/journal.log`.
+- Each request is printed and kept in `~/.machine-pilot/device/journal.log`. Of what an agent types it says only how
+  long it was, and pictures of the screen are kept nowhere.
 - Commands that run go on when the connection breaks or this program ends.
 
 How it is kept safe, and how to report a problem:

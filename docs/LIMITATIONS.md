@@ -17,6 +17,12 @@ And by hand, without any stand-in:
   folders both ways;
 - the same `ssh` of Windows to a laptop with Windows 11 and Microsoft's OpenSSH server 10.4, over Wi-Fi: commands, files,
   and a command that went on to its end while the connection was cut;
+- the device program on that laptop, paired by six digits and by a line: commands in PowerShell and cmd, files of 6 MB
+  both ways, 24 commands at once, the connection cut and the hub killed in the middle of a command, and autostart. The
+  connection went through a tunnel of `ssh`;
+- the screen of that laptop in both ways, over SSH and with the program: the steps of `machine_control` in a window made
+  for it, a person who uses the mouse meanwhile, *Stop* on the sign, a question for administrator rights;
+- the screen of a Linux system, on an X server that showed it to nobody, with a window manager of a few lines;
 - a paired machine behind a line slowed down to 0.5 Mbit/s: 24 MB came in nine minutes, without a break;
 - the questions in real terminals of Windows and Linux, with Ctrl+C at each of them;
 - autostart as a user service of systemd: switched on, killed and back by itself with a command still running, switched
@@ -33,8 +39,13 @@ And by hand, without any stand-in:
 - **Bluetooth through the air.** The protocol was tested over a pair of sockets.
 - **A Windows computer with an SSH server other than Microsoft's.** If that server ends what a session has started, a
   command ends with the connection.
-- **The task of the Windows Task Scheduler.** Windows has checked its syntax; it was not run after a restart of the
-  computer.
+- **Autostart on Windows after a restart.** The task was made, started the program, and was taken away again; the
+  computer was not restarted in between.
+- **Screens on macOS, and on Wayland with `grim`.** The code follows the documents of both. Its parts are tested with
+  stand-ins, and nobody has seen a real picture from it.
+- **Screens of Linux desktops as people have them**, with GNOME, KDE or Xfce on X11.
+- **A locked screen, several monitors, and scaled ones on Windows.** Tested with stand-ins only, as is a computer at which
+  another user, or nobody, is signed in.
 
 ## Commands
 
@@ -56,6 +67,28 @@ And by hand, without any stand-in:
   on; `machine-pilot-device forget` ends it.
 - After a restart of a machine a command that ran is `lost`: nobody saw how it ended.
 - The clock of `stop_after` stands still while a laptop sleeps, on some systems.
+
+## Screens
+
+- **Somebody has to be signed in at the screen**, on Windows also after a restart. A session of Remote Desktop that was
+  closed without signing out has no picture, and neither has a locked screen.
+- A server without a desktop has nothing to show. Commands are the way there.
+- On Windows, what comes over SSH needs the Task Scheduler to reach the screen, and the person at the screen has to be the
+  user who logs in over SSH.
+- Windows of programs that run as administrator are seen, but clicks and keys do not reach them. The questions for
+  administrator rights are not even seen; the person there has to answer them.
+- Windows that keep themselves out of pictures, as some players and password managers do, are black in them or missing.
+- Pictures come one by one. This is no video, and no sound comes along.
+- Buttons and fields are not known by name, as they are to
+  [desktop-pilot-mcp](https://github.com/NjProVk/desktop-pilot-mcp) on its own computer. A model has to find them in the
+  picture.
+- Text goes through the keyboard. A program that reads single keys, such as a game or another remote desktop, may not
+  understand letters that its layout does not have.
+- On Linux with X11 a letter that no key has gets an unused key for a while. The sign is in the pictures there, and on
+  macOS. Wayland lets no program use the mouse and the keyboard for others.
+- On macOS a window can be brought to the front, but not be minimized or made larger. macOS asks for the permissions in
+  the name of the program in which this one runs, such as a terminal.
+- iPhones, iPads and Android phones show no screen.
 
 ## Files
 

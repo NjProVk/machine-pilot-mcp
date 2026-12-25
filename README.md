@@ -24,10 +24,10 @@ SSH key gives. So let your MCP client ask you before commands run, and read
 - No cloud, no account, no telemetry. Connections go to your machines and nowhere else.
 
 ```
-MCP client ──► machine-pilot-mcp ──┐                 ┌── ssh ──► server (nothing is installed)
-MCP client ──► machine-pilot-mcp ──┼──► the hub, ────┤
-terminal   ──► machine-pilot-mcp ──┘    one per user └── TLS ◄── machine-pilot-device on a PC, laptop or phone
-                                                                 (it calls the hub, and opens no port)
+MCP client ─► machine-pilot-mcp ─┐             ┌─ ssh ─► a server
+MCP client ─► machine-pilot-mcp ─┼─► the hub, ─┤         (nothing is installed)
+terminal   ─► machine-pilot-mcp ─┘  one a user └─ TLS ◄─ a PC, laptop or phone
+                                                         (it calls, and opens no port)
 ```
 
 ## What it looks like

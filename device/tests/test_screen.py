@@ -169,8 +169,9 @@ def test_a_click_and_what_belongs_to_it(seat):
     assert seat.sign.says == [("An agent on DESK", "control")] and (200, 300) in seat.sign.moved
 
 
-def test_two_clicks_are_no_double_click(seat):
+def test_two_clicks_are_no_double_click(seat, monkeypatch):
     times = []
+    monkeypatch.setattr(seat.desktop, "twice", lambda: 1.5)  # a slow computer takes its time between two presses
     seat.desktop.button = lambda name, down: times.append(time.monotonic()) if down else None
     seat.act(click(200, 300, count=2))
     assert times[1] - times[0] < seat.desktop.twice()

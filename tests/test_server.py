@@ -80,15 +80,15 @@ async def test_the_descriptions_stay_small(client):
 @pytest.mark.parametrize("era", ERAS)
 async def test_a_limited_server_offers_and_shows_less(served, hub, programs, era):
     _, web = await paired(hub, programs, "web1")
-    await paired(hub, programs, "db1")
+    await paired(hub, programs, "database")  # a name that no mark of an output has in it by chance
     hub.machines.relabel([web], ["prod"], [], by="test")
     async with connected(era, only="prod") as client:
         names = [tool.name for tool in (await client.list_tools()).tools]
         assert names == FOR_ALL
         listed = await told(client, "machine_list")
-        assert "web1" in listed and "db1" not in listed
-        refused = await told(client, "machine_run", command="echo hi", on=["db1"])
-        assert refused.startswith("ERROR") and "no machine fits db1" in refused
+        assert "web1" in listed and "database" not in listed
+        refused = await told(client, "machine_run", command="echo hi", on=["database"])
+        assert refused.startswith("ERROR") and "no machine fits database" in refused
 
 
 # Commands -----------------------------------------------------------------------------------------------

@@ -159,6 +159,9 @@ async def test_a_machine_that_goes_away_just_as_the_command_ends(typed, hub, pro
 
     def leaving(method, params, over):
         result = answer(method, params, over)
+        while method == "job/read" and params["limit"] and result["state"] != "ended":  # the output and the end in one
+            device.time.sleep(0.02)
+            result = answer(method, params, over)
         if method == "job/read" and params["limit"] and result["state"] == "ended" and not gone.is_set():
             assert eventually(known)  # the hub hears of the end by a question of its own
             gone.set()

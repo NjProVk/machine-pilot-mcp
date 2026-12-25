@@ -36,7 +36,7 @@ Security = "https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md"
 machine-pilot-device = "machine_pilot_device:main"
 
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

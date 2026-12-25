@@ -123,6 +123,10 @@ class HubClient:
                         raise HubError(
                             "the hub ended while files were being changed. Read them to see which of them were"
                         ) from None
+                    if method == "screen/act":  # a click that is made twice is another one
+                        raise HubError(
+                            "the hub ended while this was done. Look at the screen to see how far it came"
+                        ) from None
                     continue  # the next hub is asked the same
                 except RpcError as exc:
                     said = (exc.words, exc.reason) if isinstance(exc, Refusal) else ()

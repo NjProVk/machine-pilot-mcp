@@ -22,6 +22,7 @@ from .links import Link, LinkLost, NotConnected, Stream, WrongSecret
 from .machines import Machines
 from .network import Network
 from .pairing import NEXT_WORD, REQUEST_SECONDS, WINDOW_SECONDS, Pairing, Request
+from .screens import Screens
 from .ssh import Ssh, Target
 from .store import Config, Identity, Journal, Machine, clean_info
 
@@ -72,6 +73,7 @@ class Hub:
         self.bluetooth = Bluetooth(self.identity, self.config, self._caller)
         self.calls = Calls(self.folder / "calls", self.machines, self.journal, self.changed)
         self.files = Files(self.machines, self.journal)
+        self.screens = Screens(self.machines, self.journal, lambda: self.config.hub_name)
         self.port_error = ""
         self.watchers: list[Callable[[str], None]] = []
         self.strangers = 0
@@ -102,6 +104,7 @@ class Hub:
         for task in self._asked:
             task.cancel()
         await self.calls.close()
+        await self.screens.close()
         await self.network.close()
         self.bluetooth.close()
         await self.machines.close()

@@ -22,6 +22,7 @@ pytestmark = pytest.mark.anyio
 
 ERAS = ["legacy", "2026-07-28"]
 FOR_ALL = ["machine_list", "machine_run", "machine_job", "machine_read", "machine_write", "machine_copy"]
+FOR_ALL += ["machine_screen", "machine_control"]
 
 
 @pytest.fixture(autouse=True)
@@ -51,9 +52,9 @@ async def told(client, tool, **arguments):
 async def test_the_tools(client):
     tools = {tool.name: tool for tool in (await client.list_tools()).tools}
     assert list(tools) == [*FOR_ALL, "machine_label", "machine_add"]
-    reads = ["machine_list", "machine_read"]
+    reads = ["machine_list", "machine_read", "machine_screen"]
     assert [name for name, tool in tools.items() if tool.annotations.read_only_hint] == reads
-    destructive = ["machine_run", "machine_job", "machine_write", "machine_copy"]
+    destructive = ["machine_run", "machine_job", "machine_write", "machine_copy", "machine_control"]
     assert [name for name, tool in tools.items() if tool.annotations.destructive_hint] == destructive
     assert all(tool.output_schema is None for tool in tools.values())
     assert tools["machine_run"].input_schema["required"] == ["command", "on"]
@@ -68,9 +69,9 @@ async def test_the_hub_knows_its_client_by_name_before_the_first_call(served, hu
 
 
 async def test_the_descriptions_stay_small(client):
-    # They go to the model with every request. Here 4.2 characters make a token, so this is less than 1500 tokens.
+    # They go to the model with every request. Here 4.2 characters make a token, so this is less than 2200 tokens.
     tools = [tool.model_dump(by_alias=True, exclude_none=True) for tool in (await client.list_tools()).tools]
-    assert len(json.dumps(tools, ensure_ascii=False, separators=(",", ":"))) < 6200
+    assert len(json.dumps(tools, ensure_ascii=False, separators=(",", ":"))) < 9200
     schemas = json.dumps([tool["inputSchema"] for tool in tools])
     assert "title" not in schemas and "$ref" not in schemas  # not every client can follow a reference
 

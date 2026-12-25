@@ -156,11 +156,15 @@ class Machine:
     added: float = 0.0
     seen: float = 0.0
     off: bool = False  # switched off by the user: it stays in the list, and nothing is done on it
+    screen: str = "off"  # what the user lets agents do with its screen: off, look or control
+    screen_there: str = ""  # what its owner permits; "old" for a program that does not know the screen
+    grant: str = ""  # made anew each time the user allows the screen. The machine keeps those that were stopped there
     secret_hash: str = ""
 
     def public(self) -> dict[str, Any]:
         row = asdict(self)
-        del row["secret_hash"]
+        for key in ("secret_hash", "grant", "screen_there"):
+            del row[key]
         return row
 
 

@@ -114,6 +114,22 @@ class Params:
             raise RpcError(device.INVALID_PARAMS, f"{name} is true or false")
         return value
 
+    def any(self, name: str) -> Any:
+        """For whoever checks it."""
+        return self._given.get(name)
+
+    def numbers(self, name: str) -> list[float]:
+        value = self._given.get(name) or []
+        if not isinstance(value, (list, tuple)) or not all(type(item) in (int, float) for item in value):
+            raise RpcError(device.INVALID_PARAMS, f"{name} is a list of numbers")
+        return list(value)
+
+    def monitor(self, name: str) -> int | str | None:
+        value = self._given.get(name)
+        if value is not None and value != "all" and type(value) is not int:
+            raise RpcError(device.INVALID_PARAMS, f'{name} is a number, or "all"')
+        return value
+
     def pairs(self, name: str) -> dict[str, Any]:
         value = self._given.get(name, {})
         if not isinstance(value, dict):
@@ -159,6 +175,9 @@ class Control:
             "file/read": self._read_file,
             "file/write": self._write_file,
             "copy": self._copy,
+            "screen/look": self._look,
+            "screen/act": self._act,
+            "screen/cancel": self._cancel_screen,
             "watch": self._watch,
             "retire": self._retire,
             "introduce": self._introduce,
@@ -167,6 +186,9 @@ class Control:
             "machine/rename": self._rename,
             "machine/switch": self._switch,
             "machine/label": self._label,
+            "machine/screen": self._allow_screen,
+            "screen/stop": self._stop_screen,
+            "screen/state": self._screen_state,
             "machine/remove": self._remove,
             "server/add": self._add_server,
             "server/ask": self._ask_for_server,
@@ -436,6 +458,29 @@ class Control:
         self.hub.machines.switch(rows, off=params.flag("off"), by=client.name)
         return {"machines": [row.public() for row in rows]}
 
+    async def _allow_screen(self, client: Client, params: Params) -> dict[str, Any]:
+        """The user lets agents look at the screens of machines, or use their mouse and keyboard, or neither."""
+        rows = self.hub.machines.select(params.texts("on"), client.only, off=True)
+        self.hub.screens.allow(rows, params.text("screen"), by=client.name)
+        await self.hub.screens.refresh(rows)
+        return {"machines": self._rows(rows)}
+
+    async def _stop_screen(self, client: Client, params: Params) -> dict[str, Any]:
+        rows = self.hub.machines.select(params.texts("on"), client.only, off=True)
+        self.hub.screens.stop(rows, by=client.name)
+        return {"machines": self._rows(rows)}
+
+    async def _screen_state(self, client: Client, params: Params) -> dict[str, Any]:
+        """Ask machines anew whether their screens can be seen now: one that was locked may be open again."""
+        rows = self.hub.machines.select(params.texts("on", ["all"]), client.only, off=True)
+        await self.hub.screens.refresh(rows)
+        return {"machines": self._rows(rows)}
+
+    def _rows(self, rows: Sequence[Machine]) -> list[dict[str, Any]]:
+        """These machines as the list has them."""
+        ids = {row.id for row in rows}
+        return [row for row in self.hub.machines.public() if row["id"] in ids]
+
     async def _remove(self, client: Client, params: Params) -> dict[str, Any]:
         row = await self.hub.remove(self._one(client, params).id, by=client.name, clean=params.flag("clean"))
         return {"machine": row.public()}
@@ -574,6 +619,35 @@ class Control:
             local=client.local_files,
             progress=self._progress(client, params),
         )
+
+    # Screens ---------------------------------------------------------------------------------------------
+    async def _look(self, client: Client, params: Params) -> dict[str, Any]:
+        return await self.hub.screens.look(
+            params.texts("on"),
+            region=params.numbers("region"),
+            observation_id=params.text("observation_id", ""),
+            window_id=params.text("window_id", ""),
+            monitor=params.monitor("monitor"),
+            scale=params.number("scale", 0, 1),
+            only=client.only,
+            client=client.name,
+            token=params.text("token", ""),
+        )
+
+    async def _act(self, client: Client, params: Params) -> dict[str, Any]:
+        return await self.hub.screens.act(
+            params.texts("on"),
+            params.any("steps"),
+            observation_id=params.text("observation_id", ""),
+            look=params.flag("look"),
+            only=client.only,
+            client=client.name,
+            token=params.text("token", ""),
+        )
+
+    async def _cancel_screen(self, client: Client, params: Params) -> dict[str, Any]:
+        await self.hub.screens.cancel(params.text("token"))
+        return {}
 
     async def _jobs(self, client: Client, params: Params) -> dict[str, Any]:
         return {"jobs": self.hub.calls.recent(int(params.number("count", 20, 200)), client.only)}

@@ -183,11 +183,19 @@ async def list_machines(hub: HubClient, args: argparse.Namespace) -> int:
     if not rows:
         say(f"No machines yet. Add one: {PROGRAM} pair")
         return 0
-    lines = [("NAME", "STATE", "SYSTEM", "USER", "LABELS")]
+    lines = [("NAME", "STATE", "SYSTEM", "USER", "SCREEN", "LABELS")]
     lines += [
-        (row["name"], _state(row), row["info"]["system"], row["info"]["user"], ", ".join(row["labels"])) for row in rows
+        (
+            row["name"],
+            _state(row),
+            row["info"]["system"],
+            row["info"]["user"],
+            f"{row['screen']}, in use" if row["screen_use"] else row["screen"],
+            ", ".join(row["labels"]),
+        )
+        for row in rows
     ]
-    widths = [max(len(line[column]) for line in lines) for column in range(5)]
+    widths = [max(len(line[column]) for line in lines) for column in range(6)]
     for line in lines:
         say("  ".join(word.ljust(width) for word, width in zip(line, widths, strict=True)).rstrip())
     for row in rows:
@@ -223,6 +231,32 @@ async def switch(hub: HubClient, args: argparse.Namespace) -> int:
     off = args.command == "off"
     for machine in (await hub.call("machine/switch", on=args.machine, off=off))["machines"]:
         say(f"{machine['name']} is switched {'off: nothing is done there' if off else 'on'}.")
+    return 0
+
+
+def _screen(row: dict[str, Any]) -> str:
+    """What agents may do with a screen, and whether that is possible now."""
+    may = {
+        "off": "nobody sees its screen",
+        "look": "agents may look at its screen",
+        "control": "agents may look at its screen and use its mouse and keyboard",
+    }[row["screen"]]
+    use = row["screen_use"]
+    now = f". {use['by']} does so since {time.strftime('%H:%M', time.localtime(use['since']))}" if use else ""
+    problem = f". Not now: {row['screen_text']}" if row["screen_text"] and row["screen"] != "off" else ""
+    words = f": {row['screen_words']}" if problem and row["screen_words"] else ""
+    return f"{row['name']}: {may}{now}{problem}{words}."
+
+
+async def screen(hub: HubClient, args: argparse.Namespace, person: device.Person) -> int:
+    if args.right in ("look", "control") and not person.present():
+        raise Trouble("this needs a terminal: a person allows it here, not a program")
+    if args.right:
+        rows = (await hub.call("machine/screen", on=[args.machine], screen=args.right))["machines"]
+    else:
+        rows = (await hub.call("screen/state", on=[args.machine]))["machines"]
+    for row in rows:
+        say(_screen(row))
     return 0
 
 
@@ -333,12 +367,21 @@ def _entry(entry: dict[str, Any]) -> str:
             details = f"to {entry['to']}"
         case "label":
             details = ", ".join(entry["labels"]) or "no labels"
+        case "screen":
+            details = entry["right"]
+        case "look":
+            details = entry["what"]
+        case "control":
+            details = device.clean("; ".join(entry["steps"]), 300)
+        case "halt":
+            after = "" if entry["done"] is None else f" after {entry['done']} steps"
+            details = f"{entry['why']}{after}"
         case _:
             details = ""
     at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(entry["at"]))
     machine = entry.get("machine") or ", ".join(entry.get("machines", []))
     who = entry.get("client") or entry.get("by")
-    return f"{at}  {entry['action']:<6}  {machine:<16}  {details}" + (f"  ({who})" if who else "")
+    return f"{at}  {entry['action']:<7} {machine:<16}  {details}" + (f"  ({who})" if who else "")
 
 
 async def log(hub: HubClient, args: argparse.Namespace) -> int:
@@ -460,6 +503,9 @@ def parser() -> argparse.ArgumentParser:
     for word, what in (("off", "keep machines in the list, and let nothing be done on them"), ("on", "the opposite")):
         one = command(word, switch, what)
         one.add_argument("machine", nargs="+", help='names, "label:NAME" or "all"')
+    one = command("screen", screen, "say whether agents may look at the screen of a machine and use its mouse and keys")
+    one.add_argument("machine")
+    one.add_argument("right", nargs="?", choices=device.SCREEN_RIGHTS, help="off by default; without it: how it stands")
     one = command("remove", remove, "take a machine off the list")
     one.add_argument("machine")
     one.add_argument("--clean", action="store_true", help="also remove from it the outputs of commands and the like")
@@ -484,7 +530,7 @@ def parser() -> argparse.ArgumentParser:
 async def _work(args: argparse.Namespace, person: device.Person) -> int:
     hub = HubClient("terminal", only=args.only, agent=os.environ.get("SSH_AUTH_SOCK", ""))
     try:
-        if args.command in ("pair", "approve"):
+        if args.command in ("pair", "approve", "screen"):
             return int(await args.work(hub, args, person))
         return int(await (args.work if args.command else overview)(hub, args))
     finally:

@@ -67,6 +67,8 @@ class Machines:
         self._stays: set[asyncio.Task[None]] = set()
         self._removed: set[str] = set()
         self._arrivals = asyncio.Event()
+        self.arrived: Callable[[Machine], None] = lambda _: None  # called when a machine has connected
+        self.about: Callable[[Machine], dict[str, Any]] = lambda _: {}  # what else the list says of one
 
     # The list --------------------------------------------------------------------------------------------
     def names(self) -> list[str]:
@@ -117,6 +119,7 @@ class Machines:
                 "problem": self._failures[row.id].why if row.id in self._failures else "",
                 "words": self._failures[row.id].words if row.id in self._failures else "",
                 "reason": self._failures[row.id].reason if row.id in self._failures else "",
+                **self.about(row),
             }
             for row in self.seen_by(only)
         ]
@@ -135,6 +138,7 @@ class Machines:
             labels=list(labels),
             info={key: value for key, value in info.items() if key != "name"},
             allows=_allowed(params),
+            screen_there=_screen(params),
             added=time.time(),
             seen=time.time(),
             secret_hash=hashlib.sha256(secret.encode()).hexdigest(),
@@ -214,7 +218,7 @@ class Machines:
                 raise RpcError(device.REVOKED, "this machine was removed from the list")
             raise WrongSecret(device.UNKNOWN_DEVICE, "this is not one of the machines here")
         check_protocol(params)
-        row.info, row.allows = clean_info(params.get("machine")), _allowed(params)
+        row.info, row.allows, row.screen_there = clean_info(params.get("machine")), _allowed(params), _screen(params)
         row.address, row.via, row.seen = stream.address, stream.via, time.time()
         return row, Link(stream)
 
@@ -222,6 +226,7 @@ class Machines:
         """A server that has been reached is a machine like the others."""
         link = self.links[row.id] = Link(session, idle=IDLE)
         row.info, row.allows = clean_info(session.hello.get("machine")), _allowed(session.hello)
+        row.screen_there = _screen(session.hello)
         row.start, row.seen = session.start, time.time()
         self._failures.pop(row.id, None)
         self._keep_task(self.stay(row, link))
@@ -244,6 +249,7 @@ class Machines:
             self.save()
             self._arrivals.set()
             self._arrivals = asyncio.Event()
+            self.arrived(row)
             await link.serve()
         except LinkLost as exc:
             link.close(str(exc))
@@ -397,6 +403,13 @@ async def _replace(old: Link) -> None:
 def _allowed(params: dict[str, Any]) -> list[str]:
     given = params.get("allows")
     return [word for word in ("read", "write", "run") if isinstance(given, list) and word in given]
+
+
+def _screen(params: dict[str, Any]) -> str:
+    """What the owner of a machine permits with its screen."""
+    if "screen" not in params:
+        return "old"
+    return params["screen"] if params["screen"] in device.SCREEN_RIGHTS else "off"
 
 
 def check_protocol(params: dict[str, Any]) -> None:

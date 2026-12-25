@@ -8,6 +8,7 @@ its own part and go on as another machine or as this server.
 from __future__ import annotations
 
 import secrets
+import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -296,6 +297,56 @@ def written(result: dict[str, Any], mark: str = "") -> str:
     )
 
 
+# Screens ------------------------------------------------------------------------------------------------
+def seen(picture: dict[str, Any], mark: str = "") -> str:
+    """The words beside a picture of a screen: what it is, how to speak of a place in it, and what is there."""
+    left, top, width, height = picture["area"]
+    size = f"{picture['width']}x{picture['height']}"
+    number, several = picture["monitor"], len(picture["monitors"]) > 1
+    if number is None:
+        what = f"a part of the screen, {width}x{height} from {left},{top} on"
+    else:
+        what = f"monitor {number}, {width}x{height}" if several else f"the screen, {width}x{height}"
+    taken = time.strftime("%H:%M:%S", time.localtime(picture["at"]))
+    lines = [
+        f"{picture['name']} · {picture['observation_id']} · {what}, in a picture of {size} · taken at {taken}",
+        f'Places are pixels of this picture: x, y with observation_id="{picture["observation_id"]}".',
+    ]
+    if picture["blank"]:
+        lines.append("It has a single colour: the screen may be off, or what is in front does not let itself be shown.")
+    if picture["pointer"]:
+        lines.append("The pointer is at {},{}.".format(*picture["pointer"]))
+    windows = [
+        " · ".join(
+            part
+            for part in (
+                window["id"],
+                window["program"],
+                window["title"],
+                "{},{} {}x{}".format(*window["place"]),
+                "in front" if window["front"] else "",
+            )
+            if part
+        )
+        for window in picture["windows"]
+    ]
+    more = f"\n{picture['more_windows']} more windows are behind these." if picture["more_windows"] else ""
+    about = ", its windows: id, program, title, x,y width x height"
+    return "\n".join(lines) + (framed("\n".join(windows), mark, about) if windows else "") + more
+
+
+def controlled(done: dict[str, Any], mark: str = "") -> str:
+    """How the steps with a mouse and a keyboard went."""
+    count, whole = done["done"], done["steps"]
+    if count == whole:
+        text = f"{done['name']} · {_count(whole, 'step', 'steps')} done"
+    else:
+        text = f"{done['name']} · {count} of {_count(whole, 'step', 'steps')} done. Step {count + 1} ({done['tool']})"
+        typed = f" after {done['typed']} characters" if done["typed"] else ""
+        text += f" was not finished{typed}: {done['text']}." + framed(done["words"], mark)
+    return text + (f"\n\n{seen(done['picture'], mark)}" if done["picture"] else "")
+
+
 # Machines -----------------------------------------------------------------------------------------------
 def machine(info: dict[str, str]) -> str:
     """What a machine is, in a line."""
@@ -337,6 +388,8 @@ def listed(rows: list[dict[str, Any]], now: float) -> tuple[str, str]:
             words.append(f"labels: {', '.join(row['labels'])}")
         if "run" not in row["allows"]:
             words.append("read only: its owner allows no commands and no changes")
+        if row.get("screen", "off") != "off":
+            words.append("its screen can be seen" + (" and used" if row["screen"] == "control" else ""))
         words.append(standing(row, now)[0])
         lines.append(" · ".join(word for word in words if word))
     lines += [f"{row['name']}: {row['words']}" for row in rows if row["words"] and not row["online"]]

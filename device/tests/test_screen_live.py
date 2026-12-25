@@ -29,12 +29,16 @@ def note(kind): return lambda event: log["events"].append([kind, event.x_root, e
 for name, kind in (("<Button-1>", "down"), ("<ButtonRelease-1>", "up"), ("<Double-Button-1>", "double"),
                    ("<Button-3>", "right"), ("<B1-Motion>", "drag")):
     canvas.bind(name, note(kind), add="+")
-def tell():
+def write():
     log["text"], log["top"] = text.get("1.0", "end-1c"), box.nearest(0)
     log["places"] = {name: [one.winfo_rootx(), one.winfo_rooty(), one.winfo_width(), one.winfo_height()]
                      for name, one in (("button", button), ("text", text), ("canvas", canvas), ("list", box))}
     with open(path + ".new", "w", encoding="utf-8") as stream: json.dump(log, stream)
-    os.replace(path + ".new", path); root.after(50, tell)
+    os.replace(path + ".new", path)
+def tell(): write(); root.after(50, tell)
+# At once after whatever is done here: timers stand still while the clock of a system is set back.
+for name in ("<ButtonPress>", "<ButtonRelease>", "<B1-Motion>", "<KeyRelease>", "<MouseWheel>"):
+    root.bind_all(name, lambda event: root.after_idle(write), add="+")
 root.after(100, tell); root.after(120000, root.destroy); root.lift(); root.focus_force(); root.mainloop()
 """
 

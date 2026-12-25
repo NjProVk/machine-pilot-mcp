@@ -27,22 +27,26 @@ terminal   ──► machine-pilot-mcp ──┘    one per user └── TLS �
 
 ## What it looks like
 
-> Which of the web servers still run the old version?
+> Which web servers still run the old version? Bring them up to date, one after the other.
+
+![An agent asks three web servers for their version in one call, updates the two that run the old one, one after the other, and looks at all three again](https://raw.githubusercontent.com/NjProVk/machine-pilot-mcp/main/docs/media/group.webp)
+
+Its first call, and what comes back:
 
 ```
 machine_run(command="myapp --version", on=["label:web"])
 
-j12 on 3 machines
+j1 on 3 machines
 
-web1, web3 · exit 0 · 0.2 s
-[output 4f4f24]
+web1, web3 · exit 0 · 0.8 s
+[output 9c27db]
 myapp 2.4.1
-[end 4f4f24]
+[end 9c27db]
 
-web2 · exit 0 · 0.2 s
-[output 4f4f24]
+web2 · exit 0 · 0.7 s
+[output 9c27db]
 myapp 2.5.0
-[end 4f4f24]
+[end 9c27db]
 ```
 
 Equal answers are given once, and of a long output the beginning and the end are shown with a note on how to read the
@@ -101,8 +105,11 @@ uvx machine-pilot-mcp pair
 ```
 
 This shows what to run on the other machine: `uvx machine-pilot-device`, or one file with the Python that is there
-already. Both sides then show six digits and ask. For a phone, a machine on another network, or one without a screen,
-see [the other ways](#other-machines).
+already. Both sides then show six digits and ask.
+
+![Two terminals side by side: one command on each computer, the same six digits on both, a yes on both, and then a command typed on the first runs on the laptop](https://raw.githubusercontent.com/NjProVk/machine-pilot-mcp/main/docs/media/pair.webp)
+
+For a phone, a machine on another network, or one without a screen, see [the other ways](#other-machines).
 
 You can also just ask the model to add a machine. It cannot do that alone: you are asked in the client, or in a terminal
 with `machine-pilot-mcp approve`.
@@ -175,6 +182,8 @@ uvx machine-pilot-mcp screen laptop off
 
 No tool can change that, and neither can the other machine. It works for paired machines as well as for those that are
 reached over `ssh`, and it needs nothing there beyond the Python that commands need, too.
+
+![An agent sees the screen of a laptop and presses a button there; when the person at the laptop moves the mouse its typing ends, and when they press Stop it sees nothing any more](https://raw.githubusercontent.com/NjProVk/machine-pilot-mcp/main/docs/media/screen.webp)
 
 **Whoever sits there comes first.** While an agent looks or acts, a sign on that screen says so and whose agent it is.
 Its button *Stop*, or Ctrl+Alt+End on Windows, ends that at once, and then only you can allow it again. When the person

@@ -45,6 +45,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/machine_pilot"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["docs/media", "scripts/clips"]  # the clips of the README weigh more than all the rest
+
 [tool.uv.sources]
 machine-pilot-device = { workspace = true }
 

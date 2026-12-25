@@ -5,9 +5,9 @@ name: Tests
 on:
   push:
     branches: [main]
-    paths-ignore: ["**/*.md", "LICENSE"]
+    paths-ignore: ["**/*.md", "LICENSE", "docs/media/**"]
   pull_request:
-    paths-ignore: ["**/*.md", "LICENSE"]
+    paths-ignore: ["**/*.md", "LICENSE", "docs/media/**"]
   workflow_dispatch:
   workflow_call:
 

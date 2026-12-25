@@ -1,0 +1,278 @@
+<!doctype html>
+<!-- How the clips look. draw.py gives this page what was played, and asks for one moment after the other: at(seconds). -->
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  body { width: 1200px; height: 675px; overflow: hidden; color: #dfe6ee; font: 18px/1.5 "Segoe UI", system-ui, sans-serif;
+    background: radial-gradient(circle at 12% 8%, #1f6f98 0, transparent 52%),
+      radial-gradient(circle at 90% 96%, #1c7a5c 0, transparent 55%), linear-gradient(140deg, #0d1426, #071e24) }
+  #caption { position: absolute; left: 50%; top: 612px; transform: translateX(-50%); display: flex; align-items: center;
+    gap: 12px; height: 46px; padding: 0 24px 0 20px; border-radius: 23px; white-space: nowrap; font-size: 23px;
+    font-weight: 600; color: #fff; background: #0d1016e8; box-shadow: 0 0 0 1px #ffffff2b }
+  #caption::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #34d399 }
+  #join { position: absolute; inset: 0; width: 1200px; height: 675px; fill: none; stroke: #34d399; stroke-width: 2.5 }
+  mark { color: inherit; background: none; border-radius: 6px; padding: 1px 5px; margin: 0 -5px }
+
+  /* Windows, and what is written in terminals */
+  .window { position: absolute; top: 28px; height: 566px; display: flex; flex-direction: column; overflow: hidden;
+    border-radius: 11px; background: #0e131b; box-shadow: 0 0 0 1px #3a4452, 0 18px 44px #0009 }
+  .window.busy { box-shadow: 0 0 0 2px #38bdf8, 0 18px 44px #0009 }
+  .bar { flex: none; height: 36px; display: flex; align-items: center; justify-content: center; gap: 9px;
+    position: relative; background: #1b222d; color: #d3dbe5; font-weight: 600; font-size: 17px }
+  .bar svg { width: 20px; height: 20px; fill: none; stroke: #8fa0b5; stroke-width: 1.7 }
+  .dots { position: absolute; left: 14px; display: flex; gap: 7px }
+  .dots i { width: 11px; height: 11px; border-radius: 50%; background: #ff5f57 }
+  .dots i:nth-child(2) { background: #febc2e }
+  .dots i:nth-child(3) { background: #28c840 }
+  .signs { position: absolute; right: 14px; color: #8fa0b5; font: 15px "Segoe UI Symbol", sans-serif;
+    letter-spacing: 9px }
+  .view { flex: 1; position: relative; overflow: hidden; margin: 11px 6px }
+  .small .view { margin: 14px 6px 15px }
+  .lines { position: absolute; left: 10px; right: 8px; top: 0 }
+  .terminal .lines, .call, .back { white-space: pre-wrap; overflow-wrap: anywhere; color: #a3afbe;
+    font: 16.5px/23px "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace }
+  .terminal b, .back b { color: #fff; font-weight: 400 }
+  .terminal u { color: #45c79b; text-decoration: none }
+  .caret { display: inline-block; width: 9px; height: 19px; margin-bottom: -4px; background: #e8edf4 }
+  .away .lines { opacity: .55 }
+  .away .caret { background: none; box-shadow: inset 0 0 0 1px #8492a3 }
+  .old { color: #fbbf57 }
+  .new { color: #4ade9b }
+
+  /* What is said to the agent, what it calls and what comes back */
+  .talk > * { margin-bottom: 12px }
+  .talk img { display: block; width: 100%; border-radius: 7px; box-shadow: 0 0 0 1px #3a4452 }
+  .ask { width: fit-content; max-width: 97%; margin-left: auto; padding: 9px 17px; border-radius: 15px 15px 4px 15px;
+    background: #1d4f6e; color: #fff }
+  .call { padding: 8px 14px; border-radius: 9px; border-left: 3px solid #38bdf8; background: #18202b; color: #c6d0dc }
+  .call b { color: #7dd3fc; font-weight: 400 }
+  .call i { color: #86e5b8; font-style: normal }
+  .back { padding: 0 14px 0 17px }
+  .back s { color: #5d6a7a; text-decoration: none }
+  .failed, .failed b { color: #fbbf57 }
+
+  /* The laptop, the sign on its screen and the mouse */
+  .name { position: absolute; left: 509px; top: 86px; width: 664px; text-align: center; font-size: 20px;
+    font-weight: 600 }
+  .lid { position: absolute; left: 509px; top: 130px; width: 664px; height: 382px; padding: 12px;
+    border-radius: 16px 16px 4px 4px; background: #10141a; box-shadow: 0 0 0 1px #47525f, 0 18px 44px #0009 }
+  .keys { position: absolute; left: 497px; top: 512px; width: 688px; height: 19px; border-radius: 3px 3px 15px 15px;
+    background: linear-gradient(#aab4bf, #6a7582); box-shadow: 0 16px 30px #0008 }
+  .glass { position: relative; width: 640px; height: 360px; overflow: hidden; border-radius: 4px }
+  .glass .desk { transform: scale(.5); transform-origin: 0 0 }
+  .sign { position: absolute; top: 7px; left: 50%; transform: translateX(-50%); display: flex; align-items: center;
+    height: 38px; padding: 0 6px 0 14px; border-radius: 8px; white-space: nowrap; font-size: 16px; font-weight: 600;
+    color: #fff; background: #242428; box-shadow: 0 4px 14px #0007 }
+  .sign i { width: 11px; height: 11px; border-radius: 50%; margin-right: 11px }
+  .sign b { margin-left: 16px; padding: 0 13px; border-radius: 5px; background: #f0f0f0; color: #202020;
+    font-weight: 600; line-height: 27px }
+  .sign b:empty { margin: 0; padding: 0 4px; background: none }
+  .hand { position: absolute }
+  .hand > * { position: absolute }
+  .hand svg { width: 24px; height: 28px; fill: #fff; stroke: #111; stroke-width: 1.6;
+    filter: drop-shadow(0 1px 2px #0009) }
+  .hand b { left: 17px; top: 21px; padding: 0 9px; border-radius: 10px; white-space: nowrap; font-size: 15px;
+    line-height: 22px; color: #0c1016 }
+  .hand i { left: -17px; top: -17px; width: 34px; height: 34px; border-radius: 50%; border: 3px solid }
+
+  /* What the laptop shows, in the pixels of its screen: 1280 x 720 */
+  .desk { position: relative; width: 1280px; height: 720px; overflow: hidden; color: #1f2937;
+    font: 32px/1.3 "Segoe UI", system-ui, sans-serif;
+    background: linear-gradient(160deg, #3b5f8f, #7a6aa0 55%, #c98a7a) }
+  .photos { position: absolute; left: 190px; top: 105px; width: 900px; height: 500px; overflow: hidden;
+    border-radius: 14px; background: #fbfcfd; box-shadow: 0 12px 40px #0006 }
+  .photos > * { position: absolute; left: 140px }
+  .photos .title { left: 0; width: 900px; padding-left: 28px; background: #e8edf3; color: #334155; font-size: 28px;
+    font-weight: 600; line-height: 62px }
+  .photos h1 { top: 110px; font-size: 42px; font-weight: 600 }
+  .photos p { top: 180px; color: #52606f }
+  .photos .field { top: 245px; width: 620px; height: 70px; padding: 0 18px; border: 3px solid #2563c9;
+    border-radius: 9px; background: #fff; line-height: 62px; white-space: pre }
+  .photos .field::after { content: ""; display: inline-block; width: 3px; height: 38px; margin: 0 0 -8px 3px;
+    background: #1f2937 }
+  .photos button { height: 70px; width: 220px; border: 0; border-radius: 9px; background: #e3e9f0; color: #334155;
+    font: inherit; font-weight: 600 }
+  .photos .first { background: #2563c9; color: #fff }
+  .tasks { position: absolute; inset: auto 0 0; height: 62px; display: flex; justify-content: center;
+    align-items: center; gap: 22px; background: #111c2ce0; color: #e2e8f0; font-size: 26px }
+  .tasks i { width: 38px; height: 38px; border-radius: 10px }
+  .tasks span { position: absolute; right: 28px }
+</style>
+<body>
+<script>
+  const icon = (shapes) => `<svg viewBox="0 0 20 20">${shapes}</svg>`
+  const COMPUTER = icon('<rect x="2" y="3" width="16" height="11" rx="1.5"/><path d="M7 17.5h6M10 14v3.5"/>')
+  const LAPTOP = icon('<rect x="3.5" y="4" width="13" height="9" rx="1.5"/><path d="M1 16h18"/>')
+  const SERVER = icon('<rect x="2.5" y="3" width="15" height="6" rx="1.5"/><rect x="2.5" y="11" width="15" height="6" '
+    + 'rx="1.5"/><path d="M6 6h.01M6 14h.01"/>')
+  const TALK = icon('<path d="M3 4h14v9.5H9L5.5 17v-3.5H3z"/>')
+  const DOTS = '<div class="dots"><i></i><i></i><i></i></div>', SIGNS = '<div class="signs">—▢✕</div>'
+  const HANDS = { agent: ['the agent', '#38bdf8'], maria: ['maria', '#fbbf57'] }
+  const GLIDE = 0.5  // seconds. An agent's mouse jumps: here it is seen on its way, in the time before
+  let clip
+
+  const $ = (which) => document.querySelector(which)
+  const ease = (part) => part < 0 ? 0 : part > 1 ? 1 : part * part * (3 - 2 * part)
+  /** As HTML, with a mark after each hyphen that keeps a line from being broken there. */
+  const text = (words) => words.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/-(?=\w)/g, '-\u2060')
+  /** What has happened by now, and the last of it of some kinds. */
+  const until = (now) => clip.events.filter((one) => one.at <= now)
+  const last = (now, ...kinds) => clip.events.findLast((one) => one.at <= now && kinds.includes(one.what))
+
+  // The parts ------------------------------------------------------------------------------------------------
+  const pane = (id, kind, bar, place) => `<div class="window ${kind}" id="${id}" style="${place}">
+    <div class="bar">${bar}</div><div class="view"><div class="lines"></div></div></div>`
+
+  /** Of what is longer than its window the end is shown. part: how much of the way there in one frame. */
+  function follow(lines, part) {
+    const end = Math.min(0, lines.parentNode.clientHeight - lines.offsetHeight), top = lines.offsetTop
+    lines.style.top = (Math.abs(end - top) < 1 ? end : top + (end - top) * part) + 'px'
+  }
+
+  function terminal(now, name, dress) {
+    const lines = $(`#${name} .lines`), written = until(now).filter((one) => one.where === name && one.text)
+    lines.innerHTML = written.map((one) => one.what === 'typed' ? `<b>${text(one.text)}</b>` : dress(text(one.text)))
+      .join('') + '<span class="caret"></span>'
+    follow(lines, 1)
+    return written
+  }
+
+  function talk(now, dress = (words) => words) {
+    const same = last(now, 'same'), marked = same && last(same.at, 'back')
+    /** The hub's own words are white and those of machines are not. */
+    const told = (one) => {
+      let theirs = false
+      return text(one.text).split('\n').map((line) => {
+        if (/^\[(output|end) /.test(line)) return (theirs = line.startsWith('[output')), `<s>${line}</s>`
+        if (theirs) return dress(line)
+        return `<b>${one === marked ? line.replace(/((\w+, )+\w+)(?= · )/, '<mark>$1</mark>') : line}</b>`
+      }).join('\n')
+    }
+    const back = (one) => {
+      const words = one.picture ? text(one.text).split('\n')[0].replace(/.* · obs_.*/, '') : told(one)  // how it went
+      return (one.picture ? `<img src="${one.picture}">` : '') +
+        (words && `<div class="back ${one.failed ? 'failed' : ''}">${one.picture ? `<b>${words}</b>` : words}</div>`)
+    }
+    const shown = {
+      ask: (one) => `<div class="ask">${text(one.text.slice(0, (now - one.at) * 45 + 1))}</div>`,
+      words: (one) => `<div>${dress(text(one.text))}</div>`,
+      call: (one) => `<div class="call"><b>${one.tool}</b>(${text(one.arguments).replace(/"[^"]*"/g, '<i>$&</i>')})</div>`,
+      back,
+    }
+    const lines = $('#agent .lines')
+    lines.classList.add('talk')
+    lines.innerHTML = until(now).map((one) => shown[one.what]?.(one) ?? '').join('')
+    follow(lines, 0.4)
+  }
+
+  /** Point at the marked words: more or less, by the time since the scene has said so. */
+  function point(now) {
+    const said = last(now, 'same', 'differ', 'there'), marks = [...document.querySelectorAll('mark')]
+    const shown = !said ? 0 : said.what === 'differ' ? 1 - ease((now - said.at) / 0.3) : ease((now - said.at) / 0.6)
+    for (const mark of shown > 0 ? marks : []) {
+      mark.style.background = `rgba(52, 211, 153, ${0.24 * shown})`
+      mark.style.boxShadow = `0 0 0 2px rgba(52, 211, 153, ${shown})`
+      if (shown > 0.5) mark.style.color = '#fff'
+    }
+    return shown
+  }
+
+  /** A line between the marked words in two windows, through the gap between these, so that it crosses no others. */
+  function join(shown) {
+    const marks = [...document.querySelectorAll('mark')].map((mark) => mark.getClientRects()[0])
+    $('#join').innerHTML = ''
+    if (marks.length < 2 || shown <= 0) return
+    const [a, b] = [marks[0].right + 2, marks[1].left - 2], [y, z] = marks.map((mark) => mark.y + mark.height / 2)
+    const down = z > y ? 1 : -1, round = Math.min(9, Math.abs(z - y) / 2)
+    $('#join').innerHTML = `<path pathLength="1" stroke-dasharray="${shown} 2" d="M${a} ${y} H${600 - round}
+      Q600 ${y} 600 ${y + down * round} V${z - down * round} Q600 ${z} ${600 + round} ${z} H${b}"/>`
+  }
+
+  /** The screen of the laptop: a program that waits for an answer which no command can give. */
+  const desk = (shows, typed) => `<div class="desk"><div class="photos"><div class="title">Photos</div>${shows === 'ask'
+    ? `<h1>A camera is connected</h1><p>214 new photos on it</p>
+      <button class="first" style="top:325px">Import</button><button style="top:325px;left:385px">Not now</button>`
+    : `<h1>214 photos imported</h1><p>What is the album called?</p>
+      <div class="field">${text(typed)}</div><button class="first" style="top:345px">Create</button>`}</div>
+    <div class="tasks">${['#5a9bd5', '#e8b24a', '#5cb87a', '#d66860'].map((one) => `<i style="background:${one}"></i>`)
+      .join('')}<span>10:42</span></div></div>`
+
+  /** The mouse of the laptop, and who has it now. */
+  function hand(now) {
+    const was = last(now, 'pointer'), next = clip.events.find((one) => one.at > now && one.who === 'agent')
+    const part = next ? ease(1 - (next.at - now) / GLIDE) : 0, who = HANDS[part ? 'agent' : was.who]
+    const [x, y] = was.to.map((from, side) => (from + (part ? next.to[side] - from : 0) * part) / 2)
+    const since = now - (last(now, 'press')?.at ?? -1)
+    return `<div class="hand" style="left:${x}px;top:${y}px">
+      ${since < 0.35 ? `<i style="border-color:${who[1]};opacity:${1 - since / 0.35}"></i>` : ''}
+      <svg viewBox="0 0 24 28"><path d="M1.5 1.5v19l5-4.5 3.3 8 3.7-1.5-3.3-7.8 6.8-.7z"/></svg>
+      ${who ? `<b style="background:${who[1]}">${who[0]}</b>` : ''}</div>`
+  }
+
+  // The scenes -----------------------------------------------------------------------------------------------
+  const scenes = {
+    pair: {
+      start: () => pane('studio', 'terminal', DOTS + COMPUTER + 'studio', 'left:18px;width:573px') +
+        pane('laptop', 'terminal', LAPTOP + 'maria’s laptop' + SIGNS, 'left:609px;width:573px') + '<svg id="join"></svg>',
+      at(now) {
+        const said = last(now, 'same', 'differ', 'there')?.what, focus = last(now, 'focus')
+        const marked = said === 'there' ? /(\d\S+ +run .*hostname)/ : /(?<=^ {4})(\d{3} \d{3})$/m
+        for (const name of ['studio', 'laptop']) {
+          terminal(now, name, (words) => words.replace(marked, '<mark>$1</mark>')
+            .replace(/(\$ |PS .*&gt; )$/, '<u>$1</u>'))
+          const both = !focus || said === 'same' || said === 'there'
+          $('#' + name).classList.toggle('away', !both && name !== focus.where)
+        }
+        if (said === 'there') {  // the command that has just been typed here
+          const count = until(now).filter((one) => one.what === 'typed' && one.at > focus.at).length
+          const mark = document.createElement('mark'), typed = [...document.querySelectorAll('#studio b')]
+          typed.at(-count).before(mark)
+          mark.append(...typed.slice(-count, -1))
+        }
+        join(point(now))
+      },
+    },
+
+    group: {
+      start: () => pane('agent', '', DOTS + TALK + 'your MCP client', 'left:18px;width:846px') +
+        ['web1', 'web2', 'web3'].map((name, place) => pane(name, 'terminal small', SERVER + name,
+          `left:880px;width:302px;height:180px;top:${28 + 193 * place}px`)).join(''),
+      at(now) {
+        const versions = (words) => words.replace(/2\.4\.1/g, '<span class="old">$&</span>')
+          .replace(/2\.5\.0/g, '<span class="new">$&</span>')
+        for (const name of ['web1', 'web2', 'web3']) {
+          const said = terminal(now, name, (words) => versions(words).replace(/^\$ (.*)/, '<u>$$</u> <b>$1</b>'))
+          $('#' + name).classList.toggle('busy', !!said.at(-1)?.text.startsWith('$'))
+        }
+        talk(now, versions)
+        point(now)
+      },
+    },
+
+    screen: {
+      start: () => pane('agent', '', DOTS + TALK + 'your MCP client', 'left:18px;width:462px') +
+        '<div class="name">maria’s laptop</div><div class="lid"><div class="glass"></div></div><div class="keys"></div>',
+      at(now) {
+        const sign = last(now, 'sign'), keys = until(now).filter((one) => one.what === 'key')
+        talk(now)
+        $('.glass').innerHTML = desk(last(now, 'screen').shows, keys.map((one) => one.text).join('')) +
+          (sign?.text ? `<div class="sign"><i style="background:${sign.colour}"></i>${text(sign.text)}
+            <b>${sign.button ? 'Stop' : ''}</b></div>` : '') + hand(now)
+      },
+    },
+  }
+
+  function load(played) {
+    clip = played
+    document.body.innerHTML = scenes[clip.scene].start() + '<div id="caption"></div>'
+  }
+
+  function at(now) {
+    // The first picture stands for the whole clip where nothing moves: its caption is there at once.
+    const caption = last(now, 'caption'), come = caption?.at ? ease((now - caption.at) / 0.25) : 1
+    scenes[clip.scene].at(now)
+    $('#caption').textContent = caption.text
+    $('#caption').style.cssText = `opacity:${come};margin-top:${9 - 9 * come}px`
+  }
+</script>

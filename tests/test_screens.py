@@ -182,6 +182,16 @@ async def test_the_list_says_who_looks(served, hub, laptop, folder, monkeypatch)
     await agent.close()
 
 
+async def test_nobody_stays_in_the_list_when_the_clock_wakes_early(hub, laptop, monkeypatch):
+    monkeypatch.setattr(device, "SIGN_STAYS", 0.3)
+    sleep = asyncio.sleep
+    monkeypatch.setattr(screens.asyncio, "sleep", lambda seconds: sleep(seconds * 0.9))
+    allow(hub, "look")
+    await hub.screens.look(["laptop"], client="an agent")
+    assert listed(hub)["screen_use"]["by"] == "an agent"
+    await until(lambda: listed(hub)["screen_use"] is None, 5.0)
+
+
 @pytest.mark.parametrize("reason", ["locked", "secure", "nobody", "other", "disconnected", "none"])
 async def test_why_there_is_nothing_to_see(hub, laptop, seats, reason):
     allow(hub, "look")

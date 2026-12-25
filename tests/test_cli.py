@@ -11,7 +11,7 @@ import threading
 import machine_pilot_device as device
 import pytest
 from bench import call, in_thread, paired, until
-from helpers import python
+from helpers import eventually, python
 from painted import Seat
 from people import Running, Someone, thinking
 
@@ -152,9 +152,13 @@ async def test_a_machine_that_goes_away_just_as_the_command_ends(typed, hub, pro
     program, _ = await paired(hub, programs, "web1")
     answer, gone = program.device.machine.answer, threading.Event()
 
+    def known():
+        return [part["state"] for made in hub.calls.recent(1, "") for part in made["parts"]] == ["ended"]
+
     def leaving(method, params, over):
         result = answer(method, params, over)
         if method == "job/read" and params["limit"] and result["state"] == "ended" and not gone.is_set():
+            assert eventually(known)  # the hub hears of the end by a question of its own
             gone.set()
             program.device._link.close() if back else program.device.stop()  # before this answer has left
         return result

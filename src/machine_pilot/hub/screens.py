@@ -262,7 +262,13 @@ class Screens:
             self._spawn(self._leave(row, use))
 
     async def _leave(self, row: Machine, use: Use) -> None:
-        await asyncio.sleep(max(0.0, use.until - time.monotonic()))
+        # Again and again: a clock may wake some milliseconds early, and then nobody else would look any more. While
+        # somebody is at the screen there is no end yet, and whoever leaves last waits for it.
+        while True:
+            left = use.until - time.monotonic()
+            if left <= 0 or left == float("inf"):
+                break
+            await asyncio.sleep(left)
         if self._uses.get(row.id) is use and time.monotonic() >= use.until:
             del self._uses[row.id]
             self.machines.changed("machines")

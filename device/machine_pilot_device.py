@@ -822,7 +822,10 @@ class JobStore:
                     break
         # The state first: what a job wrote before it ended is then in the output that is read after.
         state = self.status(job_id)
+        size = state["size"]
         state.update(_read_output(folder, offset, limit))
+        if state["size"] != size:  # something it left running wrote meanwhile
+            state["sha256"] = ""
         return state
 
     def stop(self, job_id: Any, wait: float = 10.0) -> Dict[str, Any]:

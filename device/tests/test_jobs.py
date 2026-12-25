@@ -287,6 +287,20 @@ def test_a_process_left_in_the_background_does_not_hold_the_job(jobs, tmp_path):
     assert jobs.read("job-00000001")["reason"] == "exit"
 
 
+def test_what_is_written_between_the_two_looks_has_no_digest_of_before(jobs, monkeypatch):
+    assert run(jobs, python("print('main')"))["sha256"]
+    real = device._read_output
+
+    def written_to(folder, offset, limit):
+        with open(str(next(folder.glob("output.*"))), "ab") as stream:
+            stream.write(b"late")
+        return real(folder, offset, limit)
+
+    monkeypatch.setattr(device, "_read_output", written_to)
+    told = jobs.read("job-00000001")
+    assert told["data"].endswith(b"late") and told["size"] == len(told["data"]) and told["sha256"] == ""
+
+
 # Outliving the program ----------------------------------------------------------------------------------
 def test_a_job_outlives_the_program_that_started_it(tmp_path):
     folder = tmp_path / "jobs"

@@ -127,6 +127,15 @@ async def test_who_may_change_it(served, hub, laptop, folder):
     await limited.close()
 
 
+async def test_a_hub_without_machines_has_no_screens(served, folder):
+    # Apps ask for all of them before there is one.
+    app = HubClient("an app", folder=folder)
+    assert (await app.call("screen/state"))["machines"] == []
+    with pytest.raises(HubError, match="there are no machines yet"):
+        await app.call("screen/state", on=["laptop"])
+    await app.close()
+
+
 async def test_no_tool_changes_it(served, hub, laptop):
     tools = server._tools("", "")
     assert not [tool.name for tool in tools if {"screen", "right", "grant"} & set(tool.parameters["properties"])]
@@ -583,7 +592,15 @@ async def test_doctor_tells_of_screens(served, hub, laptop, seats, folder, monke
     async def about():
         return [one for one in await doctor.examine(client) if "The screen of" in one.text]
 
-    assert not await about()  # what is off is nobody's concern
+    asked, call = [], client.call
+
+    async def noted(method, **params):
+        asked.append(method)
+        return await call(method, **params)
+
+    monkeypatch.setattr(client, "call", noted)
+    assert not await about()  # what is off is nobody's concern, and is not asked about either
+    assert "machines" in asked and "screen/state" not in asked
     allow(hub, "control")
     assert [(one.state, one.text) for one in await about()] == [
         (doctor.OK, "The screen of laptop can be seen and its mouse and keyboard used")

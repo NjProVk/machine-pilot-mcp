@@ -50,6 +50,7 @@ async def test_nothing_is_wrong_where_nothing_is_yet(served, folder, servers):
     assert "machine-pilot-mcp" in found[0].text and "Python" in found[0].text
     assert "is closed, as no machine needs it, and it is free" in about(found, "Port").text
     assert "add user@host" in about(found, "no machines yet").advice
+    assert not [one for one in found if "screen" in one.text]
     assert str(found[0]).startswith("[ok] ")
 
 

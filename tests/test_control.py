@@ -340,6 +340,16 @@ async def test_a_newer_program_replaces_a_hub_of_an_older_channel(served, folder
     await client.close()
 
 
+async def test_a_hub_that_lacks_something_new_is_told_apart(served, folder):
+    # Two builds with one version number: nothing has asked the older hub to make room.
+    client = HubClient("new", folder=folder)
+    with pytest.raises(
+        HubError, match=r"does not know screen/paint: it is older than this program\. `machine-pilot-mcp"
+    ):
+        await client.call("screen/paint", on=["laptop"])
+    await client.close()
+
+
 async def test_a_hub_without_clients_ends(folder):
     running = asyncio.create_task(process.serve(folder, idle=1.0))
     client = HubClient("a test", folder=folder, launch=lambda _: None)

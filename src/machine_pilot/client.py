@@ -129,6 +129,11 @@ class HubClient:
                         ) from None
                     continue  # the next hub is asked the same
                 except RpcError as exc:
+                    if exc.code == device.METHOD_NOT_FOUND:  # one of an earlier build runs on while somebody uses it
+                        raise HubError(
+                            f"{exc.message}: it is older than this program. `{device.HUB_PROGRAM} stop` ends it, the "
+                            "next one that starts is up to date, and commands on the machines go on meanwhile"
+                        ) from None
                     said = (exc.words, exc.reason) if isinstance(exc, Refusal) else ()
                     raise HubError(exc.message, *said) from None
         finally:

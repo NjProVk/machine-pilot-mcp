@@ -84,7 +84,9 @@ async def examine(hub: HubClient) -> list[Finding]:
     findings += _paired(paired)
     tried = await asyncio.gather(*(hub.call("machine/try", machine=row["id"]) for row in servers))
     findings += [_server(row, one) for row, one in zip(servers, tried, strict=True)]
-    findings += _screens((await hub.call("screen/state"))["machines"])
+    open_to_agents = [row["id"] for row in rows["machines"] if _screen_is_open(row)]
+    if open_to_agents:
+        findings += _screens((await hub.call("screen/state", on=open_to_agents))["machines"])
     if off:
         findings.append(Finding(NOTE, f"Switched off, so not tried: {', '.join(off)}", f"{PROGRAM} on {off[0]}"))
     if not rows["machines"]:
@@ -262,11 +264,13 @@ def _server(row: dict[str, Any], tried: dict[str, Any]) -> Finding:
 
 
 # Screens ------------------------------------------------------------------------------------------------
+def _screen_is_open(row: dict[str, Any]) -> bool:
+    """Whether agents may see this one. Whether they can is known of machines that are here."""
+    return row.get("screen", "off") != "off" and not row.get("off") and bool(row["online"])
+
+
 def _screens(rows: list[dict[str, Any]]) -> Iterator[Finding]:
-    """Those that agents may look at. Whether one can be seen is known of machines that are here."""
-    for row in rows:
-        if row["screen"] == "off" or row["off"] or not row["online"]:
-            continue
+    for row in filter(_screen_is_open, rows):  # one may have gone while the others were asked
         may, can, name = row["screen"], row["screen_can"], row["name"]
         words = f": {row['screen_words']}" if row["screen_words"] else ""
         if can == "control" or can == may:

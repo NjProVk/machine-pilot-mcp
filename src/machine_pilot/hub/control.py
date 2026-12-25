@@ -472,7 +472,8 @@ class Control:
 
     async def _screen_state(self, client: Client, params: Params) -> dict[str, Any]:
         """Ask machines anew whether their screens can be seen now: one that was locked may be open again."""
-        rows = self.hub.machines.select(params.texts("on", ["all"]), client.only, off=True)
+        named = params.texts("on", [])  # without it all, and none is no mistake then
+        rows = self.hub.machines.select(named, client.only, off=True) if named else list(self.hub.machines.rows)
         await self.hub.screens.refresh(rows)
         return {"machines": self._rows(rows)}
 

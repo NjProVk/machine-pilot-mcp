@@ -157,7 +157,8 @@ Offset = Annotated[
 
 # The tools ----------------------------------------------------------------------------------------------
 async def machine_list(ctx: Here, label: str = "") -> str:
-    """List the user's machines: name, system, shell, user, labels, and whether each is connected."""
+    """List the user's other computers: servers, PCs, laptops and phones, with name, system, shell, user, labels, and
+    whether each is connected. Look here when the user speaks of a computer or a device that is not this one."""
     rows = (await (await _state(ctx)).ask("machines", wait=5))["machines"]
     wanted = label.strip().lower().removeprefix("label:")
     return render.machines([row for row in rows if not wanted or wanted in row["labels"]], time.time(), wanted)
@@ -173,10 +174,10 @@ async def machine_run(
     one_by_one: Annotated[bool, Field(description="One machine after the other, up to the first failure")] = False,
     description: Annotated[str, Field(description="3-8 words in the user's language, for them: what it does")] = "",
 ) -> str:
-    """Run a shell command on machines and get the exit code and output of each. The shell is PowerShell on
-    Windows, bash or sh elsewhere. It starts in the home folder or in `cwd`, and nothing can be typed into it. It
-    starts only if all the machines are connected. If it takes longer than `wait`, it goes on: the answer has its
-    output so far and a number for machine_job."""
+    """Run a shell command on the user's other computers, instead of calling ssh yourself, and get the exit code and
+    output of each. The shell is PowerShell on Windows, bash or sh elsewhere. It starts in the home folder or in
+    `cwd`, and nothing can be typed into it. It starts only if all the machines are connected. If it takes longer than
+    `wait`, it goes on: the answer has its output so far and a number for machine_job."""
     state, token = await _state(ctx), secrets.token_hex(8)
     try:
         call = await state.ask(
@@ -455,9 +456,10 @@ async def machine_add(
     name: str = "",
     labels: Labels = [],
 ) -> str:
-    """Add a machine of the user, who is asked to agree. With `ssh`: a server that the user can log in to without a
-    password; nothing is installed there. With `code`: the machine that shows this code. Without both: opens this
-    computer for machines on its network and tells what the user has to run on the other one."""
+    """Add a server, PC, laptop or phone to the user's machines, when they want it added or connected, or speak of one
+    that machine_list does not have. The user is asked to agree. With `ssh`: one they can log in to without a password;
+    nothing is installed there. With `code`: the machine that shows this code. Without both: opens this computer for
+    machines on its network and tells what the user has to run on the other one."""
     state, request = await _state(ctx), found.request
     if request is None:
         return found.text

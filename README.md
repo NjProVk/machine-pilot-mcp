@@ -131,7 +131,7 @@ with `machine-pilot-mcp approve`.
 Machines are named by their name, by a label, or with `all`. A command starts only when all the machines it is for can
 be reached, so a group is not left half done because one of them is off.
 
-All ten take about 1,900 tokens of each request.
+All ten take about 2,100 tokens of each request.
 [docs/TOOLS.md](https://github.com/NjProVk/machine-pilot-mcp/blob/main/docs/TOOLS.md) describes them in full.
 
 ## Other machines

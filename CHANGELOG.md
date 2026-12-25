@@ -13,6 +13,8 @@
 - `pair --line` gives the machine the name and the labels that were asked for.
 - On macOS a change of the limits, and coming back after a sleep, reach the hub at once and not after a minute.
 - A Mac is listed without the `.local` at the end of its name.
+- The tools say which computers they are for, so that a model takes them for a server or a laptop instead of calling `ssh`
+  by itself.
 
 ## 0.1.0
 

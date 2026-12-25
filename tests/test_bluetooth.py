@@ -79,7 +79,7 @@ async def test_a_machine_pairs_and_works_over_bluetooth_alone(hub, programs, rad
 async def test_a_machine_out_of_range_is_said_to_be_so_and_comes_back(hub, programs, radio):
     program, machine = await paired(hub, programs)
     listener = radio.listeners.pop()
-    radio.links[-1].close()
+    radio.links[-1].shutdown(socket.SHUT_RDWR)
     await until(lambda: not hub.machines.online(machine.id))
     with pytest.raises(calls.CallError, match=r"laptop.*Bluetooth.*in range"):
         await hub.calls.run("echo hi", ["laptop"], wait=5)

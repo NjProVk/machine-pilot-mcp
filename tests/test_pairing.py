@@ -89,7 +89,7 @@ async def test_both_yes_add_the_machine_in_any_order(hub, programs, first):
     request = await asking(hub, program)
     await until(lambda: ("Waiting for the yes" if first == "machine" else "same six digits") in program.person.text)
     assert request.digits in program.person.text and program.device.pairing is None
-    assert request.machine["hostname"] == socket.gethostname() and request.address == "127.0.0.1"
+    assert request.machine["hostname"] == socket.gethostname()[:64] and request.address == "127.0.0.1"
     added = await hub.pairing.answer(request.id, True, by="test")
     assert pressed and added.name == "laptop" and added.how == "digits"
     program.pairing.end()
@@ -398,7 +398,7 @@ async def test_strangers_that_only_connect_do_not_shut_out_a_machine(hub, progra
     for link in silent:
         link.close()
     await until(lambda: hub.strangers == 0)
-    program.device._link.close()
+    program.device._link.hang_up()
     await until(lambda: hub.machines.online(machine.id))
 
 

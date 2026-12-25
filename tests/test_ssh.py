@@ -36,7 +36,7 @@ def text_of(result, name="web1"):
 async def test_a_server_needs_nothing_but_ssh_and_opens_no_port(hub, servers):
     row = await hub.add_server("maria@web1:2222", labels=["prod"], by="test")
     assert (row.name, row.kind, row.ssh, row.labels, row.how) == ("web1", "ssh", "maria@web1:2222", ["prod"], "ssh")
-    assert row.info["hostname"] == socket.gethostname() and row.allows == ["read", "write", "run"]
+    assert row.info["hostname"] == socket.gethostname()[:64] and row.allows == ["read", "write", "run"]
     before = len(servers.calls)
     result = await hub.calls.run("echo hello", ["web1"], wait=30)
     assert text_of(result) == "hello\n" and len(servers.calls) == before  # the same connection

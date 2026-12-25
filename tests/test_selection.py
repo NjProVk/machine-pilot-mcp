@@ -56,7 +56,8 @@ def test_what_a_machine_calls_itself_becomes_a_name():
     assert selection.tidy_name("build box") == "build-box"
     assert selection.tidy_name("Maria's  MacBook/Pro, 2026") == "Maria-s-MacBook-Pro-2026"
     assert selection.tidy_name("\x1b[31mred") == "31mred"
-    assert selection.tidy_name("ПК-Мария.local") == "ПК-Мария.local"
+    assert selection.tidy_name("ПК-Мария.local") == "ПК-Мария"  # as a Mac calls itself
+    assert selection.tidy_name("web1.example.com") == "web1.example.com"
     assert selection.tidy_name("") == selection.tidy_name("///") == "machine"
     assert selection.tidy_name("all") == "all-1" and selection.tidy_name("Local") == "Local-1"
     assert len(selection.tidy_name("x" * 100)) == 40

@@ -360,7 +360,7 @@ async def test_an_answer_counts_only_for_the_digits_it_was_given_for(served, hub
     class Slow(User):
         async def __call__(self, context, params):
             if not self.questions:
-                programs_made[0].device._pairing_link.close()
+                programs_made[0].device._pairing_link.hang_up()
                 await until(lambda: not hub.pairing.waiting)
                 hub.pairing._paused.clear()
                 programs_made.append(programs("stranger", "y", hub=hub))

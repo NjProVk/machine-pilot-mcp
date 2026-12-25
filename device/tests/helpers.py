@@ -1,6 +1,7 @@
 """What several test files need. The standard library only: these tests also run on Python 3.8."""
 
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -21,8 +22,9 @@ def alive(pid):
         try:  # a zombie has ended, only nobody has asked for its exit code yet
             with open("/proc/%d/stat" % pid, encoding="ascii", errors="replace") as stream:
                 return stream.read().rsplit(")", 1)[1].split()[0] != "Z"
-        except OSError:
-            return True
+        except OSError:  # there is no /proc on macOS
+            asked = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], stdout=subprocess.PIPE, check=False)
+            return asked.stdout.strip()[:1] not in (b"", b"Z")
     import ctypes
 
     kernel = ctypes.windll.kernel32

@@ -225,7 +225,7 @@ class Cut:
             return self.original(method, params, gone)
         self.done = True
         result = self.original(method, params, gone) if self.moment == "after" else None
-        self.program.device._link.close()
+        self.program.device._link.hang_up()
         if result is None:
             raise OSError("cut")
         return result
@@ -332,7 +332,7 @@ async def test_a_machine_that_was_here_a_moment_ago_is_waited_for(hub, programs,
     program, machine = await paired(hub, programs, "web1")
     monkeypatch.setattr("machine_pilot.hub.machines.SETTLING", 20.0)
     hub.machines.began -= 100  # the hub itself is old
-    program.device._link.close()  # the network blinked
+    program.device._link.hang_up()  # the network blinked
     await until(lambda: not hub.machines.online(machine.id))
     assert states(await hub.calls.run("echo back", ["web1"], wait=30))["web1"] == ("ended", "exit", 0)
 

@@ -35,6 +35,7 @@ Machine = TypeVar("Machine", bound=Named)
 
 def tidy_name(text: str) -> str:
     """A name made of what a machine calls itself, which can be anything."""
+    text = text.removesuffix(".local")  # as a Mac calls itself
     name = "-".join(_NAME.findall(text))[:NAME_LENGTH].strip("-.") or "machine"
     return f"{name}-1" if name.casefold() in RESERVED else name
 

@@ -3,8 +3,8 @@
 import asyncio
 import contextlib
 import json
-import os
 import socket
+import sys
 import time
 
 import machine_pilot_device as device
@@ -139,7 +139,10 @@ async def test_a_slow_line_is_not_a_dead_one(link, peer):
     assert time.monotonic() - began > 2 and not link.why
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows takes a message at once and does not tell how far it has come")
+@pytest.mark.skipif(
+    sys.platform in ("win32", "darwin"),
+    reason="these take much of a message at once and do not tell how far it has come",
+)
 async def test_the_time_for_an_answer_begins_when_the_question_has_left(link, peer):
     peer.per_second = 400_000
     assert await link.ask("file/write", patience=1.0, data="x" * 1_200_000) == {} and not link.why

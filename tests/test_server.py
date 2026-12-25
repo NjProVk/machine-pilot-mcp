@@ -1,5 +1,6 @@
 """The MCP server as clients see it, in both revisions of the protocol: with a handshake and without one."""
 
+import argparse
 import asyncio
 import json
 import os
@@ -15,7 +16,7 @@ from mcp.client.stdio import StdioServerParameters
 from mcp_types import ElicitResult, Implementation
 from people import Running
 
-from machine_pilot import server
+from machine_pilot import cli, server
 from machine_pilot.client import HubClient
 
 pytestmark = pytest.mark.anyio
@@ -459,5 +460,7 @@ async def test_a_server_nobody_uses_yet_starts_no_hub(folder):
         assert not (folder / "hub.json").exists()
         assert "machine_add" in (await client.call_tool("machine_list", {})).content[0].text
     stopped = HubClient("a test", folder=folder)
-    await stopped.call("stop")
+    assert device.FileLock.held(folder / "lock")
+    assert await cli.stop(stopped, argparse.Namespace()) == 0
+    assert not device.FileLock.held(folder / "lock")  # its files are free when it says that it has ended
     await stopped.close()

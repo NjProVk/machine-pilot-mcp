@@ -16,6 +16,7 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
+from .. import guide
 from ..selection import check_labels, check_name, tidy_name
 from .links import LinkLost, Stream, Told, WrongSecret
 from .machines import Machines, check_protocol
@@ -172,7 +173,7 @@ class Pairing:
                 ) from None
             raise NoRequest(
                 "the machine was not heard. Does it show this code now, and is it on the same network? Over a VPN, "
-                f"start it with --hub and this computer's address, or use `{device.HUB_PROGRAM} pair --line`"
+                f"start it with --hub and this computer's address, or use `{guide.called()} pair --line`"
             ) from None
         finally:
             if self._searches.get(tag) is search:
@@ -270,7 +271,7 @@ class Pairing:
         if not self.window_open:
             raise RpcError(
                 device.NOT_PAIRING,
-                f"{self.hub_name()} is not adding machines now. Run `{device.HUB_PROGRAM} pair` on it",
+                f"{self.hub_name()} is not adding machines now. Run `{guide.called()} pair` on it",
             )
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{64}", commit):
             raise RpcError(device.INVALID_PARAMS, "commit is a SHA-256 in hexadecimal")

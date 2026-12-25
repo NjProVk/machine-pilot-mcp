@@ -44,6 +44,13 @@ def welcome(hub, wait=15):
     return caller, hello["params"]
 
 
+def test_a_hub_that_is_where_it_was_is_not_kept_waiting_by_the_search(hub, monkeypatch):
+    monkeypatch.setattr(device, "SEEK_SECONDS", 30.0)
+    program, began = paired_with(hub), time.monotonic()
+    program._dial(program.pairing).close()
+    assert time.monotonic() - began < 15
+
+
 def test_the_machine_says_who_it_is(hub, program):
     Running(program.serve)
     _, hello = welcome(hub)

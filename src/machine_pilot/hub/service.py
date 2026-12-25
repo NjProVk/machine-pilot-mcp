@@ -14,6 +14,7 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
+from .. import guide
 from ..selection import SelectionError, check_labels, check_name
 from .bluetooth import Bluetooth
 from .calls import Calls
@@ -127,7 +128,7 @@ class Hub:
                 except OSError as exc:
                     self.port_error = (
                         f"port {self.config.port} cannot be opened ({exc.strerror or exc}). If another program has it, "
-                        f"choose another one: `{device.HUB_PROGRAM} config port NUMBER`"
+                        f"choose another one: `{guide.called()} config port NUMBER`"
                     )
                     raise PortError(self.port_error) from None
             else:

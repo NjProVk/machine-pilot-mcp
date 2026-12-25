@@ -52,7 +52,8 @@ def typed(capsys, served):
 
 
 # Adding machines ----------------------------------------------------------------------------------------
-async def test_pairing_shows_what_to_run_there_and_asks_about_the_digits(typed, hub, programs):
+async def test_pairing_shows_what_to_run_there_and_asks_about_the_digits(typed, hub, programs, monkeypatch):
+    monkeypatch.setattr("machine_pilot.cli.AT_ONCE", 30.0)
     person = Someone(lambda _: (device.time.sleep(0.5), "y")[-1])
     command = typed("pair", "--name", "maria-laptop", "--label", "work", person=person)
     await until(lambda: command.shown("uvx machine-pilot-device"))
@@ -64,6 +65,7 @@ async def test_pairing_shows_what_to_run_there_and_asks_about_the_digits(typed, 
     assert digits in command.out and digits in person.questions[0] and "laptop" in person.questions[0]
     assert [(row.name, row.labels) for row in hub.machines.rows] == [("maria-laptop", ["work"])]
     assert "Added maria-laptop" in command.out and not hub.pairing.window_open
+    assert "Waiting for the yes" not in command.out  # it had come already
 
 
 async def test_after_a_no_it_waits_for_the_right_machine(typed, hub, programs, monkeypatch):

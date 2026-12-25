@@ -18,7 +18,7 @@ from typing import Any
 
 import machine_pilot_device as device
 
-from . import __version__, render
+from . import __version__, guide, render
 from .client import HubClient, is_newer
 
 OK, NOTE, PROBLEM = "ok", "--", "!!"
@@ -88,9 +88,11 @@ async def examine(hub: HubClient) -> list[Finding]:
     if open_to_agents:
         findings += _screens((await hub.call("screen/state", on=open_to_agents))["machines"])
     if off:
-        findings.append(Finding(NOTE, f"Switched off, so not tried: {', '.join(off)}", f"{PROGRAM} on {off[0]}"))
+        findings.append(Finding(NOTE, f"Switched off, so not tried: {', '.join(off)}", f"{guide.called()} on {off[0]}"))
     if not rows["machines"]:
-        findings.append(Finding(NOTE, "There are no machines yet", f"{PROGRAM} add user@host\n{PROGRAM} pair"))
+        findings.append(
+            Finding(NOTE, "There are no machines yet", f"{guide.called()} add user@host\n{guide.called()} pair")
+        )
     return findings
 
 
@@ -127,7 +129,7 @@ def _port(state: dict[str, Any], paired: list[dict[str, Any]], image: str) -> It
             yield Finding(
                 PROBLEM,
                 f"Port {port} is needed to pair a machine, and another program has it",
-                f"Choose another one:  {PROGRAM} config port NUMBER",
+                f"Choose another one:  {guide.called()} config port NUMBER",
             )
         else:
             yield Finding(OK, f"Port {port} is closed, as no machine needs it, and it is free")
@@ -137,7 +139,7 @@ def _port(state: dict[str, Any], paired: list[dict[str, Any]], image: str) -> It
         return
     yield Finding(OK, f"Port {port} is open for machines at {', '.join(state['listening'])}")
     if all(address.startswith("127.") for address in state["listening"]):
-        yield Finding(NOTE, "Only this computer itself can call that address", f"{PROGRAM} config listen ''")
+        yield Finding(NOTE, "Only this computer itself can call that address", f"{guide.called()} config listen ''")
         return
     yield from _firewall(port, image)
 
@@ -248,7 +250,8 @@ def _ssh(found: dict[str, Any], servers: list[dict[str, Any]]) -> Iterator[Findi
         yield Finding(
             NOTE,
             "There is no ssh agent: keys are taken from their files, and one with a passphrase cannot be used",
-            f"Run `{PROGRAM} list` once in a terminal that has an agent, or write IdentityAgent into ~/.ssh/config",
+            f"Run `{guide.called()} list` once in a terminal that has an agent, or write IdentityAgent into "
+            "~/.ssh/config",
         )
     for path in sorted(set(named.values())):
         names = ", ".join(name for name, other in named.items() if other == path)

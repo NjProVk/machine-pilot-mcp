@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import functools
+import shutil
 import time
+from pathlib import Path
 from typing import Any
 
 import machine_pilot_device as device
@@ -10,12 +13,24 @@ import machine_pilot_device as device
 FILE = "machine_pilot_device.py"
 
 
+@functools.cache
+def called() -> str:
+    """How this program is called in a terminal here: by its name where it is installed, else with uvx, which keeps what
+    it starts in its cache and puts nothing on the PATH."""
+    found = shutil.which(device.HUB_PROGRAM)
+    installed = found is not None and "archive-v0" not in Path(found).resolve().parts
+    return device.HUB_PROGRAM if installed else f"uvx {device.HUB_PROGRAM}"
+
+
 def commands(arguments: str = "") -> list[str]:
-    """How to start the device program there: with uv, or with the Python that the machine has."""
+    """How to start the device program there: with uv, or with the Python that the machine has, in a shell and in the
+    PowerShell of Windows."""
     tail = f" {arguments}" if arguments else ""
+    file = f"{device.RELEASE}/download/{FILE}"
     return [
         f"uvx {device.PROGRAM}{tail}",
-        f"curl -fsSLO {device.RELEASE}/download/{FILE} && python3 {FILE}{tail}",
+        f"curl -fsSLO {file} && python3 {FILE}{tail}",
+        f"curl.exe -fsSLO {file}; python {FILE}{tail}",
     ]
 
 
@@ -31,7 +46,8 @@ def how_to_add(opened: dict[str, Any]) -> str:
         f"This computer adds machines until {until}. On the other machine run one of these:",
         f"    {there[0]}",
         f"    {there[1]}",
-        "The first needs uv (https://docs.astral.sh/uv), the second Python 3.8 or newer.",
+        f"    {there[2]}",
+        "The first needs uv (https://docs.astral.sh/uv), the others Python 3.8 or newer; the last is for PowerShell.",
     ]
     if opened["port"] == device.DEFAULT_PORT and place:
         lines.append(f"If it does not find this computer, add: --hub {place}")

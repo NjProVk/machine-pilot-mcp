@@ -96,6 +96,7 @@ PROTOCOLS = (1,)
 # The names, in one place.
 PROGRAM = "machine-pilot-device"
 HUB_PROGRAM = "machine-pilot-mcp"
+HUB_COMMAND = "uvx " + HUB_PROGRAM  # what this program tells to run on the other computer
 LINE_PREFIX = "mp1:"
 CODE_PREFIX = "MP-"
 HOME_VARIABLE = "MACHINE_PILOT_HOME"
@@ -123,6 +124,7 @@ ASK_EVERY = 2.0
 SEEK_SECONDS = 2.0
 SEARCH_SECONDS, SETTLE_SECONDS = 600.0, 2.0
 ASK_AGAIN = 3.0
+AT_ONCE = 0.5  # what comes this soon was there already
 CODE_SECONDS = 600.0
 CONFIRM_SECONDS = 330.0  # the person at the other computer has five minutes
 BLUETOOTH_CHANNEL = 22
@@ -1993,7 +1995,7 @@ class Machine:
         if not isinstance(cwd, str):
             raise RpcError(INVALID_PARAMS, "cwd is the path of a folder")
         stop_after = _number(params, "stop_after", float(STOP_AFTER), 0, 1e9)
-        said = functools.partial(self.log, "run", "%s  %s" % (params.get("id"), command))
+        said = functools.partial(self.log, "run", "%s: %s" % (params.get("id"), command))
         return self.jobs.start(params.get("id"), command, cwd, stop_after, self.limits.max_timeout, said)
 
     def _at_the_screen(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -2285,6 +2287,10 @@ class Ear:
     def heard(self) -> bool:
         return not self._thread.is_alive()
 
+    def hears(self, wait: float) -> bool:
+        self._thread.join(wait)
+        return self.heard
+
     def wait(self) -> Dict[str, Any]:
         self._thread.join()
         if self.error is not None:
@@ -2311,12 +2317,13 @@ def read_place(text: str) -> Place:
 
 def connect_first(places: Iterator[Place], pin: Optional[bytes]) -> Tuple[Connection, Place]:
     """A connection to the first of the places that answers and has the right certificate, all tried at once:
-    a line can name six addresses of which one leads anywhere. Places may keep coming while others are tried."""
+    a line can name six addresses of which one leads anywhere. Places may keep coming while others are tried, and the
+    first connection does not wait for the last of them."""
     changed = threading.Condition()
     winners: List[Tuple[Connection, Place]] = []
     errors: List[Exception] = []
     asked: Set[Place] = set()
-    running = [0]
+    running = [1]  # attempts, and who starts them
 
     def attempt(place: Place) -> None:
         link: Optional[Connection] = None
@@ -2338,15 +2345,24 @@ def connect_first(places: Iterator[Place], pin: Optional[bytes]) -> Tuple[Connec
                 winners.append((link, place))
             changed.notify()
 
-    for place in places:
+    def start() -> None:
+        try:
+            for place in places:
+                with changed:
+                    if winners:
+                        break
+                    if place in asked:
+                        continue
+                    asked.add(place)
+                    running[0] += 1
+                threading.Thread(target=attempt, args=(place,), daemon=True).start()
+        except OSError as exc:
+            errors.append(exc)
         with changed:
-            if winners:
-                break
-            if place in asked:
-                continue
-            asked.add(place)
-            running[0] += 1
-        threading.Thread(target=attempt, args=(place,), daemon=True).start()
+            running[0] -= 1
+            changed.notify()
+
+    threading.Thread(target=start, daemon=True).start()
     with changed:
         changed.wait_for(lambda: bool(winners) or not running[0])
         if winners:
@@ -5846,7 +5862,7 @@ class Device:
             raise PairError(
                 "there is no terminal to ask in, and the six digits need a yes from a person here. Pair "
                 "by a line instead: run `%s pair --line` on the other computer and start this program "
-                "with what it shows" % HUB_PROGRAM
+                "with what it shows" % HUB_COMMAND
             )
         link, offer, nonce, first = self._ask_to_be_added()
         with link:
@@ -5858,8 +5874,9 @@ class Device:
                 if not self._confirmed(ear, name, check_digits(link.fingerprint, nonce, hub_nonce)):
                     link.notify("pair/refuse")
                     raise PairError("the answer here was no")
-                self.person.say("Waiting for the yes on %s." % name)
                 number = link.request("pair/confirm")
+                if not ear.hears(AT_ONCE):
+                    self.person.say("Waiting for the yes on %s." % name)
                 message = ear.wait()
                 if message.get("method") == "pair/refused":
                     raise PairError(self._refusal(message, name))
@@ -5897,7 +5914,7 @@ class Device:
 
     def _say_how(self) -> None:
         say = self.person.say
-        say("Looking for a computer that adds machines. On that computer run:  %s pair" % HUB_PROGRAM)
+        say("Looking for a computer that adds machines. On that computer run:  %s pair" % HUB_COMMAND)
         if is_ish() and not self.hub:
             say(
                 "iOS lets iSH send no broadcasts. If nothing is found, start this program again with --hub and the "
@@ -5976,7 +5993,7 @@ class Device:
                     self.person.say("Not reachable yet: %s" % said)
                 if time.monotonic() > end or self.stopping.wait(ASK_AGAIN):
                     raise PairError(
-                        "the computer could not be reached (%s). Run `%s pair` on it" % (said, HUB_PROGRAM)
+                        "the computer could not be reached (%s). Run `%s pair` on it" % (said, HUB_COMMAND)
                     ) from None
                 continue
             if offer.tag and hub_tag(link.fingerprint) != offer.tag:
@@ -5999,7 +6016,7 @@ class Device:
         if first is None:
             raise PairError(
                 "no computer on this network adds machines now. Run `%s pair` on it, or start this program "
-                "with --hub and its address" % HUB_PROGRAM
+                "with --hub and its address" % HUB_COMMAND
             )
         found = {first.tag: first}
         for offer in self._offers(SETTLE_SECONDS):
@@ -6057,7 +6074,7 @@ class Device:
         say = self.person.say
         say(
             "To add this machine, type this code on the other computer (`%s pair --code CODE`) or give the agent "
-            "there a screenshot of it:" % HUB_PROGRAM
+            "there a screenshot of it:" % HUB_COMMAND
         )
         say()
         say("    %s" % code)

@@ -20,6 +20,7 @@ from .client import HubClient, HubError
 
 PROGRAM = device.HUB_PROGRAM
 LOOK_EVERY = 0.3
+AT_ONCE = 0.5  # what comes this soon was there already
 OUTPUT_AT_ONCE = 256 * 1024
 REST_WAIT = 60.0  # for a machine that went away when its command had ended, and has not given all of the output
 
@@ -39,6 +40,10 @@ def say(text: str = "") -> None:
 def note(text: str = "") -> None:
     """Words about the answer that are not the answer: a script that reads the output does not get them."""
     print(text, file=sys.stderr, flush=True)
+
+
+def try_it(name: str) -> str:
+    return f"Try it: {guide.called()} run {name} hostname"
 
 
 # Adding machines ----------------------------------------------------------------------------------------
@@ -76,12 +81,15 @@ class Asker:
         except device.Interrupted as exc:
             say(f"{who} does not wait any more: {exc}.")
             return False
-        if yes and request["how"] == "digits":
-            say(f"Waiting for the yes on {who}.")
-        try:
-            answered = await self.hub.call(
+        answering = asyncio.ensure_future(
+            self.hub.call(
                 "pair/answer", request=request["id"], yes=yes, by="terminal", name=self.name, labels=self.labels
             )
+        )
+        if yes and request["how"] == "digits" and not (await asyncio.wait({answering}, timeout=AT_ONCE))[0]:
+            say(f"Waiting for the yes on {who}.")
+        try:
+            answered = await answering
         except HubError as exc:
             say(f"{who} was not added: {exc.whole}.")
             return False
@@ -89,7 +97,7 @@ class Asker:
         if added is None:
             say(f"{who} was refused.")
             return False
-        say(f"Added {added['name']}. Try it: {PROGRAM} run {added['name']} hostname")
+        say(f"Added {added['name']}. {try_it(added['name'])}")
         return True
 
     async def _ask(self, question: str, request_id: str) -> bool:
@@ -126,10 +134,14 @@ async def pair(hub: HubClient, args: argparse.Namespace, person: device.Person) 
         request = (await hub.call("pair/code", code=args.code, name=args.name, labels=args.label))["request"]
         if not person.present():
             who = request["machine"]["name"]
-            raise Trouble(f"{who} was found and waits for a yes. A person gives it in a terminal: {PROGRAM} approve")
+            raise Trouble(
+                f"{who} was found and waits for a yes. A person gives it in a terminal: {guide.called()} approve"
+            )
         return 0 if await asker.about(request) else 1
     if not person.present():
-        raise Trouble(f"there is no terminal to ask in about the six digits. A script uses `{PROGRAM} pair --line`")
+        raise Trouble(
+            f"there is no terminal to ask in about the six digits. A script uses `{guide.called()} pair --line`"
+        )
     say(guide.how_to_add(await hub.call("pair/open")))
     try:
         return await _wait_for_machines(asker)
@@ -151,14 +163,15 @@ async def _wait_for_machines(asker: Asker) -> int:
         if not state["window_until"]:
             say(f"No machine was added: {state['closed'] or 'the time is up'}.")
             if state["closed"]:
-                say(f"Some program there may be guessing at the digits. Use a line instead: {PROGRAM} pair --line")
+                line = f"{guide.called()} pair --line"
+                say(f"Some program there may be guessing at the digits. Use a line instead: {line}")
             return 1
         await asyncio.sleep(LOOK_EVERY)
 
 
 async def add(hub: HubClient, args: argparse.Namespace) -> int:
     added = (await hub.call("server/add", target=args.target, name=args.name, labels=args.label))["machine"]
-    say(f"Added {added['name']} ({render.machine(added['info'])}). Try it: {PROGRAM} run {added['name']} hostname")
+    say(f"Added {added['name']} ({render.machine(added['info'])}). {try_it(added['name'])}")
     return 0
 
 
@@ -181,7 +194,7 @@ async def list_machines(hub: HubClient, args: argparse.Namespace) -> int:
         say(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     if not rows:
-        say(f"No machines yet. Add one: {PROGRAM} pair")
+        say(f"No machines yet. Add one: {guide.called()} pair")
         return 0
     lines = [("NAME", "STATE", "SYSTEM", "USER", "SCREEN", "LABELS")]
     lines += [
@@ -411,10 +424,10 @@ async def config(hub: HubClient, args: argparse.Namespace) -> int:
 
 async def status(hub: HubClient, args: argparse.Namespace) -> int:
     if not await hub.running() and not device.read_json(hub.folder / "machines.json").get("machines"):
-        say(f"No machines yet, and the hub is not running. Add a machine: {PROGRAM} pair")
+        say(f"No machines yet, and the hub is not running. Add a machine: {guide.called()} pair")
         return 0
     state, rows = await hub.call("status"), (await hub.call("machines", wait=5))["machines"]
-    say("\n".join(render.listed(rows, time.time())) if rows else f"No machines yet. Add one: {PROGRAM} pair")
+    say("\n".join(render.listed(rows, time.time())) if rows else f"No machines yet. Add one: {guide.called()} pair")
     say()
     if state["port_error"]:
         say(f"Problem: {state['port_error']}")
@@ -443,14 +456,18 @@ async def stop(hub: HubClient, args: argparse.Namespace) -> int:
         say("The hub is not running.")
         return 0
     await hub.call("stop")
+    for _ in range(200):  # until its files are free as well
+        if not device.FileLock.held(hub.folder / "lock"):
+            break
+        await asyncio.sleep(0.05)
     say("The hub has ended. It starts again when a program needs it. Commands on machines go on.")
     return 0
 
 
 async def overview(hub: HubClient, args: argparse.Namespace) -> int:
     say(f"{PROGRAM} {__version__}: lets an AI model work on your other machines.")
-    say(f"MCP clients start it themselves. In a terminal, `{PROGRAM} pair` adds a machine and")
-    say(f"`{PROGRAM} --help` lists the other commands.\n")
+    say(f"MCP clients start it themselves. In a terminal, `{guide.called()} pair` adds a machine and")
+    say(f"`{guide.called()} --help` lists the other commands.\n")
     return await status(hub, args)
 
 

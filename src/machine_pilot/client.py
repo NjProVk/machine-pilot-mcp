@@ -17,7 +17,7 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
-from . import __version__
+from . import __version__, guide
 from .hub import API
 from .hub.links import Link, LinkLost, NoAnswer, Progress, Refusal, Stream, Told
 
@@ -131,7 +131,7 @@ class HubClient:
                 except RpcError as exc:
                     if exc.code == device.METHOD_NOT_FOUND:  # one of an earlier build runs on while somebody uses it
                         raise HubError(
-                            f"{exc.message}: it is older than this program. `{device.HUB_PROGRAM} stop` ends it, the "
+                            f"{exc.message}: it is older than this program. `{guide.called()} stop` ends it, the "
                             "next one that starts is up to date, and commands on the machines go on meanwhile"
                         ) from None
                     said = (exc.words, exc.reason) if isinstance(exc, Refusal) else ()

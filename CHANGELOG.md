@@ -12,6 +12,9 @@
 - `remove --clean` over SSH leaves the journal of a machine that is paired as well.
 - `pair --line` gives the machine the name and the labels that were asked for.
 - On macOS a change of the limits, and coming back after a sleep, reach the hub at once and not after a minute.
+- A paired machine is connected at once when the computer it belongs to is where it was, and not after two seconds.
+- After a stop on the screen of a machine an agent hears of it each time, until you allow the screen again.
+- What you are told to run names the program as it is called on your computer, and there is a line for PowerShell.
 - On some versions of Python a broken connection over SSH was not noticed while another program still held its pipes.
 - A Mac is listed without the `.local` at the end of its name.
 - The tools say which computers they are for, so that a model takes them for a server or a laptop instead of calling `ssh`

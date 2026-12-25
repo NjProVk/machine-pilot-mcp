@@ -19,6 +19,7 @@ from machine_pilot.hub import screens
 from machine_pilot.hub.links import LinkLost
 from machine_pilot.hub.screens import ScreenError
 from machine_pilot.hub.service import Hub
+from machine_pilot.hub.store import load_machines
 from machine_pilot.selection import SelectionError
 
 pytestmark = pytest.mark.anyio
@@ -396,7 +397,7 @@ async def test_the_person_there_says_stop(hub, laptop, seats):
     assert (row["screen"], row["screen_use"]) == ("off", None)
     entry = next(entry for entry in reversed(hub.journal.tail(20)) if entry["action"] == "screen")
     assert (entry["right"], entry["by"]) == ("off", "the person at laptop")
-    with pytest.raises(ScreenError, match="the user has not allowed"):
+    with pytest.raises(ScreenError, match="the person there has stopped it"):
         await hub.screens.look(["laptop"])
     # Only the user of the hub can take it back, and then it holds at once.
     allow(hub, "look")
@@ -406,6 +407,22 @@ async def test_the_person_there_says_stop(hub, laptop, seats):
     seat.sign.pressed()
     await until(lambda: laptop.screen == "off")
     assert listed(hub)["screen_use"] is None and hub.journal.tail(1)[0]["by"] == "the person at laptop"
+
+
+async def test_after_a_stop_the_reason_stays_until_the_user_speaks(hub, laptop, seats, folder):
+    allow(hub, "look")
+    await hub.screens.look(["laptop"])
+    seats["laptop"].sign.pressed()
+    await until(lambda: laptop.screen == "off")
+    for _ in range(2):
+        with pytest.raises(ScreenError, match="the person there has stopped it") as told:
+            await hub.screens.look(["laptop"])
+        assert told.value.reason == "stopped"
+    assert [row.screen_stopped for row in load_machines(folder / "machines.json")] == [True]  # after a restart as well
+    allow(hub, "off")
+    with pytest.raises(ScreenError, match="the user has not allowed its screen") as told:
+        await hub.screens.look(["laptop"])
+    assert told.value.reason == "screen_off"
 
 
 async def test_a_stop_that_the_hub_did_not_hear_of(hub, laptop, seats):

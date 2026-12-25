@@ -92,7 +92,9 @@ def select(machines: Sequence[Machine], on: Sequence[str], off: bool = False) ->
     the call only changes the list (off).
     """
     if not machines:
-        how = "with the tool machine_add, or with `machine-pilot-mcp pair` in a terminal"
+        from . import guide
+
+        how = f"with the tool machine_add, or with `{guide.called()} pair` in a terminal"
         raise SelectionError(f"there are no machines yet. One is added {how}")
     chosen: dict[str, Machine] = {}
     unknown: list[str] = []

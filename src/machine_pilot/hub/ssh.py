@@ -27,6 +27,7 @@ from typing import Any
 
 import machine_pilot_device as device
 
+from .. import guide
 from . import agent
 from .links import LinkLost, NotConnected, Stream
 from .store import Config
@@ -458,7 +459,7 @@ def explain(target: Target, code: int | None, errors: str, noise: str, found: ag
         text = f"ssh was not let in. It has to work without typing anything: {target.by_hand()}"
         if found.where == "none":
             text += (
-                f". No ssh agent was found: if the key has a passphrase, run `{device.HUB_PROGRAM} list` once in a "
+                f". No ssh agent was found: if the key has a passphrase, run `{guide.called()} list` once in a "
                 "terminal, or write IdentityAgent into ~/.ssh/config"
             )
         if found.where == "windows":

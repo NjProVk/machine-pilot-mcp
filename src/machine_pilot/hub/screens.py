@@ -23,6 +23,7 @@ from typing import Any
 import machine_pilot_device as device
 from machine_pilot_device import RpcError
 
+from .. import guide
 from . import steps
 from .links import LinkLost, NoAnswer, NotConnected, Told
 from .machines import Machines
@@ -176,6 +177,7 @@ class Screens:
         if right not in device.SCREEN_RIGHTS:
             raise ValueError(f"the right to a screen is one of {', '.join(device.SCREEN_RIGHTS)}, not {right!r}")
         for row in rows:
+            row.screen_stopped = False
             if row.screen == right:
                 continue
             self.journal.write("screen", machine=row.name, id=row.id, right=right, by=by)
@@ -221,8 +223,10 @@ class Screens:
         if len(rows) != 1:
             raise ScreenError(f"name one machine: a screen is looked at by itself, and this means {len(rows)}")
         row = rows[0]
-        how = f"and only they can: `{device.HUB_PROGRAM} screen {row.name}"
+        how = f"and only they can: `{guide.called()} screen {row.name}"
         if row.screen == "off":
+            if row.screen_stopped:
+                raise self._stopped(row)
             raise ScreenError(
                 f"{row.name}: the user has not allowed its screen to be seen, {how} look` in a terminal of this "
                 "computer, or `control` in place of `look` for its mouse and keyboard too",
@@ -300,9 +304,11 @@ class Screens:
     def _stopped(self, row: Machine) -> ScreenError:
         if row.screen != "off":
             self.stop([row], by=f"the person at {row.name}")
+            row.screen_stopped = True
+            self.machines.save()
         return ScreenError(
             f"{row.name}: the person there has stopped it, and nobody sees its screen now. Only the user can allow it "
-            f"again: `{device.HUB_PROGRAM} screen {row.name} look`",
+            f"again: `{guide.called()} screen {row.name} look`",
             reason="stopped",
         )
 

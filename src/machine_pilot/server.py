@@ -464,7 +464,7 @@ async def machine_add(
     if request is None:
         return found.text
     who, until = _which(request), time.strftime("%H:%M", time.localtime(request["until"]))
-    in_a_terminal = f"The user can answer in a terminal on this computer: {device.HUB_PROGRAM} approve"
+    in_a_terminal = f"The user can answer in a terminal on this computer: {guide.called()} approve"
     if isinstance(answer, CancelledElicitation):
         return f"The user closed the question without an answer. {who} waits until {until}. {in_a_terminal}"
     if isinstance(answer, AcceptedElicitation) and answer.data is None:

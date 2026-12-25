@@ -5,6 +5,7 @@ import asyncio
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 from multiprocessing.connection import Listener
@@ -384,6 +385,16 @@ async def test_a_paired_machine_is_there_at_once_when_it_is_on_again(hub, progra
         ("off", "test"),
         ("on", "test"),
     ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="rights as Windows has them")
+async def test_the_program_that_is_sent_can_be_started_at_the_screen_as_well(hub, servers, tmp_path):
+    await hub.add_server("web1", by="test")
+    said = subprocess.run(
+        ["icacls", str(tmp_path / "servers" / "web1" / "device" / "programs")], capture_output=True, check=True
+    ).stdout.decode("ascii", "replace")
+    lines = [line for line in said.splitlines() if ":(" in line]
+    assert lines and all("(I)" in line for line in lines)  # what everybody has where it lies, and nothing else
 
 
 async def test_removing_a_server_leaves_it_as_it_is_or_clean(hub, servers, tmp_path):

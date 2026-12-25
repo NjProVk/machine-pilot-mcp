@@ -3,6 +3,8 @@
 import base64
 import hashlib
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -22,6 +24,13 @@ def folder(tmp_path):
 
 def machine(folder, **options):
     return device.Machine(folder, say=lambda text: None, **options)
+
+
+def rights(path):
+    """Whether Windows gives everybody at a path what they have where it lies, and nothing else."""
+    said = subprocess.run(["icacls", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+    lines = [line for line in said.decode("ascii", "replace").splitlines() if ":(" in line]
+    return lines and all("(I)" in line for line in lines)
 
 
 def writing(path, identifier, offset, data, whole=None):
@@ -106,6 +115,17 @@ def test_cleaning_leaves_what_another_hub_begins_meanwhile(folder, tmp_path):
     assert other.answer("clean", {"hub": "bbbb"}, GONE) == {"others": False} and not folder.exists()
 
 
+def test_the_journal_of_a_machine_that_is_paired_as_well_stays(folder):
+    # The last hub that comes over ssh leaves. What the owner pairs with and can read later is not its own to remove.
+    one = machine(folder, guest=True)
+    (folder / "pairing.json").write_text("{}")
+    one.answer("job/start", {"id": "job-aaaa-1", "command": "echo hi"}, GONE)
+    one.answer("job/read", {"id": "job-aaaa-1", "wait": 30, "until": "end"}, GONE)
+    assert one.answer("clean", {"hub": "aaaa"}, GONE) == {"others": False}
+    assert sorted(path.name for path in folder.iterdir()) == ["journal.log", "pairing.json"]
+    assert "echo hi" in (folder / "journal.log").read_text(encoding="utf-8")
+
+
 def test_a_hub_that_only_copies_is_another_hub_too(folder, tmp_path):
     one, other = machine(folder, guest=True), machine(folder, guest=True)
     other.answer("file/write", writing(tmp_path / "file", "copy-bbbb-1", 0, b"abc"), GONE)
@@ -129,6 +149,39 @@ def test_a_job_starts_though_its_folder_is_cleaned_away_in_that_moment(folder, m
     one.answer("job/start", {"id": "job-aaaa-1", "command": python("print('hi')")}, GONE)
     ended = one.answer("job/read", {"id": "job-aaaa-1", "wait": 30, "until": "end"}, GONE)
     assert done and ended["reason"] == "exit"
+
+
+# One account in two ways ----------------------------------------------------------------------------------
+@pytest.mark.skipif(os.name != "nt", reason="rights as Windows has them")
+def test_what_an_administrator_makes_over_ssh_does_not_shut_out_the_same_person_at_the_screen(folder, tmp_path):
+    # Python 3.13 gives a folder that is made for the owner alone to its owner, who is "Administrators" then.
+    one = machine(folder, guest=True)
+    one.answer("job/start", {"id": "job-aaaa-1", "command": "echo hi"}, GONE)
+    one.answer("folder/make", {"path": str(tmp_path / "copy"), "mode": 0o700}, GONE)  # as it had them on Linux
+    one.answer("file/write", writing(tmp_path / "file", "write-aaaa-1", 0, b"abc"), GONE)
+    for path in (folder, folder / "jobs", folder / "jobs" / "job-aaaa-1", folder / "pieces", tmp_path / "copy"):
+        assert rights(path), path
+    one.answer("job/read", {"id": "job-aaaa-1", "wait": 30, "until": "end"}, GONE)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PATH as Windows has it")
+def test_commands_over_ssh_find_what_the_user_has_installed(monkeypatch):
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+        try:
+            own = os.path.expandvars(winreg.QueryValueEx(key, "Path")[0])
+        except FileNotFoundError:
+            own = ""
+    system = os.path.join(os.environ["SYSTEMROOT"], "System32")
+    monkeypatch.setenv("PATH", system)  # what some versions of the SSH server leave of it
+    for _ in range(2):  # and nothing comes in twice
+        device.complete_path()
+        places = os.environ["PATH"].split(os.pathsep)
+        assert places[0] == system and {place.rstrip("\\").lower() for place in own.split(os.pathsep) if place} <= {
+            place.rstrip("\\").lower() for place in places
+        }
+        assert len({os.path.normcase(place.rstrip("\\")) for place in places}) >= len(places) - 1
 
 
 # The console --------------------------------------------------------------------------------------------

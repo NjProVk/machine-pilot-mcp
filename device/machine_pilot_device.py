@@ -391,8 +391,14 @@ def state_folder() -> Path:
     return Path(os.environ.get(HOME_VARIABLE) or Path.home() / HOME_FOLDER).expanduser()
 
 
+# A folder for this user alone. In Windows the home of a user is that anyway, and there these rights could shut out the
+# very user: whoever comes over ssh as an administrator owns things as "Administrators", and Python 3.13 gives such a
+# folder to nobody else. The program that the same person starts at the screen could not enter it.
+PRIVATE = 0o777 if sys.platform == "win32" else 0o700
+
+
 def make_private(folder: Path) -> Path:
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.mkdir(mode=PRIVATE, parents=True, exist_ok=True)
     return folder
 
 
@@ -579,6 +585,31 @@ def command_environment() -> Dict[str, str]:
     return env
 
 
+def complete_path() -> None:
+    """Some versions of the SSH server of Windows leave out the user's own part of PATH, and with it Python, winget,
+    npm and most of what people install for themselves. Commands are to find what they find in the user's terminal."""
+    if sys.platform != "win32":
+        return
+    token, block, found = wintypes.HANDLE(), ctypes.c_void_p(), ""
+    if not ctypes.WinDLL("advapi32").OpenProcessToken(wintypes.HANDLE(-1), 0x000A, ctypes.byref(token)):
+        return
+    if ctypes.WinDLL("userenv").CreateEnvironmentBlock(ctypes.byref(block), token, False) and block.value:
+        place = block.value
+        while True:  # NAME=value, each with a zero at its end; an empty one is the end of all
+            entry = ctypes.wstring_at(place)
+            if not entry:
+                break
+            place += len(entry.encode("utf-16-le", "surrogatepass")) + 2
+            if entry[:5].upper() == "PATH=":
+                found = entry[5:]
+        ctypes.WinDLL("userenv").DestroyEnvironmentBlock(block)
+    ctypes.WinDLL("kernel32").CloseHandle(token)
+    here = [place for place in os.environ.get("PATH", "").split(os.pathsep) if place]
+    known = {os.path.normcase(place.rstrip("\\")) for place in here}
+    more = [place for place in found.split(os.pathsep) if place and os.path.normcase(place.rstrip("\\")) not in known]
+    os.environ["PATH"] = os.pathsep.join(here + more)
+
+
 class Unbroken:
     """Work that is worse half done than not done at all: to start a job, to write a file. Before the program ends it
     waits for such work, and begins no more of it."""
@@ -666,7 +697,7 @@ class JobStore:
         while True:
             make_private(self.folder)
             try:
-                folder.mkdir(mode=0o700)  # the claim: of all who ask, one gets past this line, once
+                folder.mkdir(mode=PRIVATE)  # the claim: of all who ask, one gets past this line, once
                 break
             except FileExistsError:
                 return dict(self.status(job_id), new=False)
@@ -1713,7 +1744,7 @@ class Files:
         with _place_of(path) as place:
             try:
                 place.parent.mkdir(parents=True, exist_ok=True)
-                place.mkdir(0o777 if mode is None else (mode & 0o777) | 0o700)
+                place.mkdir(0o777 if mode is None or sys.platform == "win32" else (mode & 0o777) | 0o700)
             except (FileExistsError, NotADirectoryError):
                 if place.is_dir():
                     return {"path": str(place), "created": False}
@@ -1995,9 +2026,11 @@ class Machine:
         # Nothing that another hub has begun in this very moment is taken away: a folder goes only when it is empty.
         no_jobs, no_pieces = _rmdir(self.jobs.folder), self.files.leave()
         if no_jobs and no_pieces:
+            paired = (self.folder / "pairing.json").exists()  # with a computer that calls itself, beside this one
             with self._journal:
                 shutil.rmtree(str(self.folder / "programs"), ignore_errors=True)
-                for name in ("journal.log", "journal.log.1"):
+                _unlink(self.folder / "screen.json")
+                for name in () if paired else ("journal.log", "journal.log.1", "helper.log"):
                     _unlink(self.folder / name)
                 if _rmdir(self.folder):
                     _rmdir(self.folder.parent)
@@ -4313,6 +4346,7 @@ def serve_pipes(mark: str) -> int:
     """`_pipes MARK`: what a hub starts here over ssh, after it has sent this file. There is nobody to pair with:
     whoever can log in may run commands anyway."""
     reading, writing = own_pipes()
+    complete_path()
     folder = make_private(state_folder() / "device")
     _remove_old_programs(folder / "programs")
     machine = Machine(folder, say=lambda text: None, guest=True)

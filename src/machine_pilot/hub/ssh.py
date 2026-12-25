@@ -121,7 +121,7 @@ import importlib.util, os, sys, zlib
 source = zlib.decompress(sys.stdin.buffer.read({size}))
 home = os.environ.get({variable!r}) or os.path.join("~", {folder!r})
 folder = os.path.join(os.path.expanduser(home), "device", "programs")
-os.makedirs(folder, mode=0o700, exist_ok=True)
+os.makedirs(folder, mode=0o777 if os.name == "nt" else 0o700, exist_ok=True)
 path = os.path.join(folder, {name!r})
 try:
     with open(path, "rb") as stream:

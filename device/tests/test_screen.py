@@ -612,3 +612,120 @@ def test_a_desktop_that_is_made_up_can_do_what_a_real_one_can():
         "typed",
         "held",
     }
+
+
+# What systems give in their own forms -----------------------------------------------------------------------
+def shown(raw):
+    """Pixels as pairs of digits: how much blue each has."""
+    return [raw[place] for place in range(0, len(raw), 4)]
+
+
+def test_a_picture_is_made_smaller_by_averages_and_larger_by_repeats():
+    line = b"".join(bytes([value, 0, 255 - value, 0]) for value in (0, 100, 200, 40)) + b"padding!"
+    raw = line + line[::1]
+    assert shown(device.resized(raw, len(line), (4, 2), (4, 2))) == [0, 100, 200, 40] * 2
+    assert shown(device.resized(raw, len(line), (4, 2), (2, 1))) == [50, 120]
+    assert shown(device.resized(raw, len(line), (4, 2), (1, 1))) == [70]  # its quarters: 100 and 40
+    assert shown(device.resized(raw, len(line), (4, 2), (8, 4)))[:8] == [0, 0, 100, 100, 200, 200, 40, 40]
+
+
+def test_a_thin_line_does_not_fall_out_of_a_smaller_picture():
+    width, dark = 1920, b"\0\0\0\0"
+    for place in range(1000, 1004):
+        raw = b"\xff\xff\xff\0" * place + dark * 2 + b"\xff\xff\xff\0" * (width - place - 2)
+        assert min(shown(device.resized(raw, 4 * width, (width, 1), (1280, 1)))) < 140
+
+
+@pytest.mark.parametrize("bits", [24, 32])
+@pytest.mark.parametrize("upside_down", [True, False])
+def test_the_pictures_of_a_mac(bits, upside_down):
+    size = bits // 8
+    rows = [bytes([number, 1, 2, 9][:size]) * 3 for number in (10, 20)]  # the upper one, and the lower one
+    padded = [row + bytes(-len(row) % 4) for row in rows]
+    body = b"".join(padded[::-1] if upside_down else padded)
+    head = b"BM" + struct.pack("<IHHI", 54 + len(body), 0, 0, 54)
+    head += struct.pack("<IiiHHIIiiII", 40, 3, 2 if upside_down else -2, 1, bits, 0, 0, 0, 0, 0, 0)
+    width, height, raw = device.read_bmp(head + body)
+    assert (width, height, shown(raw)) == (3, 2, [10] * 3 + [20] * 3) and raw[1:3] == b"\x01\x02"
+    assert refused(device.read_bmp, b"PK" + head[2:] + body)[1] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("console", "reason"),
+    [
+        ([{"kCGSSessionOnConsoleKey": True, "kCGSSessionUserNameKey": "maria"}], ""),
+        (
+            [{"kCGSSessionOnConsoleKey": True, "kCGSSessionUserNameKey": "maria", "CGSSessionScreenIsLocked": True}],
+            "locked",
+        ),
+        ([{"kCGSSessionOnConsoleKey": True, "kCGSSessionUserNameKey": "john"}], "other"),
+        ([{"kCGSSessionOnConsoleKey": False, "kCGSSessionUserNameKey": "maria"}], "nobody"),
+        ([], "nobody"),
+        (None, "nobody"),
+    ],
+)
+def test_who_is_at_the_screen_of_a_mac(monkeypatch, console, reason):
+    told = device.plistlib.dumps({"IOConsoleUsers": console} if console is not None else {}).decode()
+    monkeypatch.setattr(device, "_call", lambda *command: (0, told) if command[0] == "ioreg" else (1, ""))
+    monkeypatch.setattr(device, "_user", lambda: "maria")
+    trouble = device.mac_console()
+    assert (trouble.reason if trouble else "") == reason
+
+
+def test_where_the_desktop_of_linux_is(monkeypatch):
+    # A program that ssh or the system has started does not know it.
+    for name in device._OF_A_DESKTOP:
+        monkeypatch.delenv(name, raising=False)
+    words = ["DISPLAY=:1\nXAUTHORITY=/run/user/1000/auth\nPATH=/bin"]
+    monkeypatch.setattr(device, "_call", lambda *command: (0, words[0]))
+    assert device.desktop_environment() == {"DISPLAY": ":1", "XAUTHORITY": "/run/user/1000/auth"}
+    monkeypatch.setattr(device.os, "listdir", lambda path: [])
+    words[0] = "PATH=/bin"
+    assert device.desktop_environment() == {}
+    words[0] = "DISPLAY=localhost:10.0"  # the screen of whoever has come over ssh, not of this machine
+    assert device.desktop_environment() == {}
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    assert device.desktop_environment() == {"WAYLAND_DISPLAY": "wayland-0"}
+
+
+@pytest.mark.parametrize(
+    ("environment", "locked", "tools", "state"),
+    [
+        ({}, False, None, ("", "none")),
+        ({"DISPLAY": ":0"}, False, None, ("control", "")),
+        ({"DISPLAY": ":0"}, True, None, ("", "locked")),
+        ({"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"}, False, None, ("", "tools")),
+        ({"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"}, False, "/usr/bin/grim", ("look", "tools")),
+    ],
+)
+def test_what_can_be_done_on_linux(tmp_path, monkeypatch, environment, locked, tools, state):
+    monkeypatch.setattr(device.sys, "platform", "linux")
+    monkeypatch.setattr(device, "_system", lambda: ("Linux", "Linux"))
+    monkeypatch.setattr(device, "desktop_environment", lambda: environment)
+    monkeypatch.setattr(device, "session_is_locked", lambda: locked)
+    monkeypatch.setattr(device.shutil, "which", lambda name: tools)
+    told = device.Screen(tmp_path, lambda: "").state()
+    assert (told["can"], told["reason"]) == state and ("Wayland" in told["words"]) == (state[1] == "tools")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a program of Linux")
+def test_a_picture_on_wayland(tmp_path, monkeypatch):
+    # In the place of grim: a program that says what it was asked, and gives a picture of the size it was asked for.
+    grim = tmp_path / "grim"
+    grim.write_text(
+        "#!%s\nimport re, sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + chr(10))\n"
+        "scale = float(sys.argv[sys.argv.index('-s') + 1])\n"
+        "found = re.search(r'(\\d+)x(\\d+)', ' '.join(sys.argv))\n"
+        "width, height = (round(int(size) * scale) for size in (found.groups() if found else (1600, 900)))\n"
+        "sys.stdout.buffer.write(b'P6\\n%%d %%d\\n255\\n' %% (width, height) + b'\\x01\\x02\\x03' * width * height)\n"
+        % (sys.executable, str(tmp_path / "asked"))
+    )
+    grim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    desktop = device.WaylandDesktop()
+    assert desktop.monitors() == [(0, 0, 1600, 900)]
+    assert desktop.grab((10, 20, 800, 450), 400, 225) == b"\x03\x02\x01\0" * 400 * 225
+    assert (tmp_path / "asked").read_text().splitlines()[-1] == "-t ppm -g 10,20 800x450 -s 0.500000 -"
+    grim.write_text("#!/bin/sh\necho 'compositor doesn'\\''t support it' >&2\nexit 1\n")
+    code, reason = refused(desktop.grab, (0, 0, 10, 10), 10, 10)
+    assert (code, reason) == (device.NO_SCREEN, "failed")

@@ -71,6 +71,7 @@ import ssl
 import stat
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
@@ -79,7 +80,7 @@ import uuid
 import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Set, Tuple, TypeVar
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Set, Tuple, TypeVar, Union
 from xml.sax.saxutils import escape
 
 if sys.platform == "win32":
@@ -2618,7 +2619,7 @@ class Desktop:
     """The screen, the mouse and the keyboard of the person who is signed in here, by what their system has. Each
     system has its own way below; this is what all of them can be asked."""
 
-    missing = ""  # what this one lacks to use the mouse and the keyboard; empty when it can
+    missing, lacks = "", "tools"  # what this one lacks to use the mouse and the keyboard, and the name of that reason
 
     def trouble(self) -> Optional[RpcError]:
         """Why nothing can be seen now, such as a locked screen."""
@@ -4471,7 +4472,7 @@ class X11Desktop(Desktop):
 class X11Sign(Sign):
     """A small window that no window manager moves. X has no way to leave it out of the pictures."""
 
-    def __init__(self, desktop: X11Desktop):
+    def __init__(self, desktop: "Union[X11Desktop, WaylandDesktop]"):
         super().__init__()
         self.desktop = desktop
         self._wanted: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -4579,16 +4580,405 @@ class X11Sign(Sign):
         return text.encode("latin-1", "replace")
 
 
+# On Wayland --------------------------------------------------------------------------------------------------
+class WaylandDesktop(Desktop):
+    """Wayland gives no program the screen, the windows, the mouse or the keys of others. Some desktops, such as Sway
+    and Hyprland, let the program `grim` make pictures, and that is all there is."""
+
+    missing = "Wayland lets no program use the mouse and the keyboard for others: that needs a session on X11"
+    no_pictures = (
+        "this desktop runs on Wayland, which shows the screen to no program by itself. With the program grim it can be "
+        "seen on Sway, Hyprland and their like; on GNOME and KDE choose a session on X11 when you sign in"
+    )
+
+    def __init__(self) -> None:
+        self.own: Set[int] = set()
+        self._whole: Tuple[float, Area] = -1e9, (0, 0, 0, 0)
+
+    def trouble(self) -> Optional[RpcError]:
+        return no_screen("locked", "the screen is locked") if session_is_locked() else None
+
+    def monitors(self) -> List[Area]:
+        if time.monotonic() - self._whole[0] > 10.0:  # all of them in one picture, and how large that is
+            width, height, _ = self._picture("-s", "1")
+            self._whole = time.monotonic(), (0, 0, width, height)
+        return [self._whole[1]]
+
+    def grab(self, area: Area, width: int, height: int) -> bytes:
+        scale = max(width / area[2], height / area[3])
+        wide, high, rgb = self._picture("-g", "%d,%d %dx%d" % area, "-s", "%.6f" % scale)
+        raw = bytearray(4 * wide * high)
+        raw[0::4], raw[1::4], raw[2::4] = rgb[2::3], rgb[1::3], rgb[0::3]
+        return resized(bytes(raw), 4 * wide, (wide, high), (width, height))
+
+    @staticmethod
+    def _picture(*arguments: str) -> Tuple[int, int, bytes]:
+        """Width, height, and red, green and blue of each pixel."""
+        out = subprocess.PIPE
+        try:
+            done = subprocess.run(
+                ["grim", "-t", "ppm", *arguments, "-"], stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=15
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise no_screen("failed", "grim: %s" % exc) from None
+        head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", done.stdout)
+        if not head or len(done.stdout) - head.end() != 3 * int(head.group(1)) * int(head.group(2)):
+            raise no_screen("failed", "grim: %s" % clean(done.stderr.decode("utf-8", "replace"), 200))
+        return int(head.group(1)), int(head.group(2)), done.stdout[head.end() :]
+
+
+# On macOS --------------------------------------------------------------------------------------------------
+_MAC_KEYS = {
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14,
+    "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27,
+    "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "enter": 36, "l": 37, "j": 38, "'": 39,
+    "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
+    "backspace": 51, "esc": 53, "win": 55, "shift": 56, "capslock": 57, "alt": 58, "ctrl": 59, "altgr": 61,
+    "decimal": 65, "multiply": 67, "add": 69, "divide": 75, "numpadenter": 76, "subtract": 78, "f5": 96, "f6": 97,
+    "f7": 98, "f3": 99, "f8": 100, "f9": 101, "f11": 103, "f10": 109, "f12": 111, "insert": 114, "home": 115,
+    "pageup": 116, "delete": 117, "f4": 118, "end": 119, "f2": 120, "pagedown": 121, "f1": 122, "left": 123,
+    "right": 124, "down": 125, "up": 126, "volumeup": 72, "volumedown": 73, "volumemute": 74,
+}  # fmt: skip
+_MAC_KEYS.update({"numpad%d" % number: 82 + number + (number > 7) for number in range(10)})
+_MAC_HELD = {
+    "shift": 1 << 17,
+    "ctrl": 1 << 18,
+    "alt": 1 << 19,
+    "altgr": 1 << 19,
+    "win": 1 << 20,
+}  # as events tell of them
+
+
+def mac_console() -> Optional[RpcError]:
+    """Why the user of this program does not see a screen of this Mac now, if that is so."""
+    code, words = _call("ioreg", "-n", "Root", "-d1", "-a")
+    try:
+        users = plistlib.loads(words.encode("utf-8")).get("IOConsoleUsers", []) if not code else []
+    except Exception:  # of a parser, whatever it is
+        users = []
+    at_screen = [user for user in users if user.get("kCGSSessionOnConsoleKey")]
+    if not at_screen or not at_screen[0].get("kCGSessionLoginDoneKey", True):
+        return no_screen("nobody", "nobody is signed in at the screen")
+    if at_screen[0].get("kCGSSessionUserNameKey") != _user():
+        return no_screen("other", "another user is signed in at the screen")
+    return no_screen("locked", "the screen is locked") if at_screen[0].get("CGSSessionScreenIsLocked") else None
+
+
+def read_bmp(data: bytes) -> Tuple[int, int, bytes]:
+    """Width, height, and four bytes for each pixel, the upper left one first."""
+    begin, _, width, height, _, bits = struct.unpack_from("<IIiiHH", data, 10)
+    size, line = bits // 8, (bits * width + 31) // 32 * 4
+    if data[:2] != b"BM" or size not in (3, 4):
+        raise no_screen("failed", "the picture came in a form that is not known here")
+    rows = [data[begin + line * number : begin + line * number + size * width] for number in range(abs(height))]
+    whole, made = b"".join(rows[::-1] if height > 0 else rows), bytearray(4 * width * abs(height))
+    made[0::4], made[1::4], made[2::4] = whole[0::size], whole[1::size], whole[2::size]
+    return width, abs(height), bytes(made)
+
+
+class MacDesktop(Desktop):
+    """By what comes with macOS: its programs screencapture and sips, and CoreGraphics. Places are points, as macOS
+    counts them, so one of a Retina screen has four pixels."""
+
+    settings = "System Settings > Privacy & Security > %s, for the program in which this one was started"
+
+    def __init__(self) -> None:
+        import ctypes as c
+
+        self.c = c
+
+        class Place(c.Structure):
+            _fields_ = [("x", c.c_double), ("y", c.c_double)]
+
+        class Box(c.Structure):
+            _fields_ = [("x", c.c_double), ("y", c.c_double), ("width", c.c_double), ("height", c.c_double)]
+
+        self.Place, self.Box = Place, Box
+        self.system = c.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        thing, small, size = c.c_void_p, c.c_uint32, c.c_long
+        types: Dict[str, Tuple[Any, ...]] = {
+            "CGGetActiveDisplayList": (c.c_int32, small, c.POINTER(small), c.POINTER(small)),
+            "CGDisplayBounds": (Box, small),
+            "CGMainDisplayID": (small,),
+            "CGEventCreate": (thing, thing),
+            "CGEventGetLocation": (Place, thing),
+            "CGEventCreateMouseEvent": (thing, thing, small, Place, small),
+            "CGEventSetIntegerValueField": (None, thing, small, c.c_int64),
+            "CGEventSetFlags": (None, thing, c.c_uint64),
+            "CGEventCreateKeyboardEvent": (thing, thing, c.c_uint16, c.c_bool),
+            "CGEventKeyboardSetUnicodeString": (None, thing, c.c_ulong, thing),
+            "CGEventCreateScrollWheelEvent2": (thing, thing, small, small, c.c_int32, c.c_int32, c.c_int32),
+            "CGEventPost": (None, small, thing),
+            "CGEventSourceSecondsSinceLastEventType": (c.c_double, c.c_int32, small),
+            "CGPreflightScreenCaptureAccess": (c.c_bool,),
+            "CGRequestScreenCaptureAccess": (c.c_bool,),
+            "AXIsProcessTrusted": (c.c_ubyte,),
+            "CGWindowListCopyWindowInfo": (thing, small, small),
+            "CGRectMakeWithDictionaryRepresentation": (c.c_bool, thing, c.POINTER(Box)),
+            "CFArrayGetCount": (size, thing),
+            "CFArrayGetValueAtIndex": (thing, thing, size),
+            "CFDictionaryGetValue": (thing, thing, thing),
+            "CFStringGetCString": (c.c_bool, thing, c.c_char_p, size, small),
+            "CFNumberGetValue": (c.c_bool, thing, size, thing),
+            "CFRelease": (None, thing),
+        }
+        XServer._types(self.system, types)
+        if not self.system.AXIsProcessTrusted():
+            self.missing, self.lacks = self.settings % "Accessibility", "permission"
+        self._sent, self._used = 0.0, 0.0
+        self._put: Optional[Point] = None
+        self._flags = 0  # of the keys that are held
+        self._button = ""
+        self._last: Tuple[float, Point, int] = 0.0, (0, 0), 0  # the last press: when, where, and which of a row
+
+    def trouble(self) -> Optional[RpcError]:
+        trouble = mac_console()
+        if trouble is None and not self.system.CGPreflightScreenCaptureAccess():
+            self.system.CGRequestScreenCaptureAccess()  # so that the settings have this program in their list
+            return no_screen("permission", self.settings % "Screen & System Audio Recording")
+        return trouble
+
+    # Seeing ---------------------------------------------------------------------------------------------
+    def monitors(self) -> List[Area]:
+        numbers, count = (self.c.c_uint32 * 16)(), self.c.c_uint32()
+        self.system.CGGetActiveDisplayList(16, numbers, self.c.byref(count))
+        main = self.system.CGMainDisplayID()
+        found = sorted(numbers[: count.value], key=lambda number: number != main)
+        if not found:
+            raise no_screen("none", "this Mac has no screen now")
+        return [self._area(self.system.CGDisplayBounds(number)) for number in found]
+
+    @staticmethod
+    def _area(box: Any) -> Area:
+        return int(box.x), int(box.y), int(box.width), int(box.height)
+
+    def windows(self) -> List[Window]:
+        c, system, found = self.c, self.system, []
+        listed = system.CGWindowListCopyWindowInfo(1 | 16, 0)  # those on the screen, without the desktop itself
+        if not listed:
+            return []
+
+        def value(row: Any, name: str) -> Any:
+            return system.CFDictionaryGetValue(row, c.c_void_p.in_dll(system, name))
+
+        def text(row: Any, name: str) -> str:
+            there, buffer = value(row, name), c.create_string_buffer(1024)
+            good = there and system.CFStringGetCString(there, buffer, 1024, 0x08000100)  # UTF-8
+            return buffer.value.decode("utf-8", "replace") if good else ""
+
+        def number(row: Any, name: str) -> int:
+            there, whole = value(row, name), c.c_int64()
+            return whole.value if there and system.CFNumberGetValue(there, 4, c.byref(whole)) else 0
+
+        front = 0
+        for index in range(system.CFArrayGetCount(listed)):
+            row, box = system.CFArrayGetValueAtIndex(listed, index), self.Box()
+            place = value(row, "kCGWindowBounds")
+            if not place or not system.CGRectMakeWithDictionaryRepresentation(place, c.byref(box)):
+                continue
+            name, layer = "mac:%d" % number(row, "kCGWindowNumber"), number(row, "kCGWindowLayer")
+            process, program = number(row, "kCGWindowOwnerPID"), text(row, "kCGWindowOwnerName")
+            front += not layer
+            first = not layer and front == 1  # they come from the front to the back
+            part = "panel" if 0 < layer < 100 else ""  # the Dock and the menu bar; menus are higher
+            if process != os.getpid():
+                found.append(Window(name, text(row, "kCGWindowName"), program, self._area(box), process, first, part))
+        system.CFRelease(listed)
+        return found
+
+    def grab(self, area: Area, width: int, height: int) -> bytes:
+        with tempfile.TemporaryDirectory() as folder:  # and with it the picture goes at once
+            seen, small = os.path.join(folder, "seen.png"), os.path.join(folder, "small.bmp")
+            code, words = _call("screencapture", "-x", "-t", "png", "-R", "%d,%d,%d,%d" % area, seen)
+            if not code and os.path.exists(seen):
+                size = ("-z", str(height), str(width))
+                code, words = _call("sips", *size, "-s", "format", "bmp", seen, "--out", small)
+            if code or not os.path.exists(small):
+                raise self.trouble() or no_screen("failed", clean(words, 200))
+            wide, high, raw = read_bmp(Path(small).read_bytes())
+        return resized(raw, 4 * wide, (wide, high), (width, height))
+
+    # The person -----------------------------------------------------------------------------------------
+    def pointer(self) -> Optional[Point]:
+        event = self.system.CGEventCreate(None)
+        place = self.system.CGEventGetLocation(event)
+        self.system.CFRelease(event)
+        return int(place.x), int(place.y)
+
+    def begin(self) -> None:
+        self._put = self.pointer()
+
+    def used(self) -> float:
+        now = time.monotonic()
+        last = now - self.system.CGEventSourceSecondsSinceLastEventType(1, 0xFFFFFFFF)  # any event of the hardware
+        if last > self._sent + 0.06:
+            self._used, self._put = max(self._used, last), None
+        elif self._put is not None and self.pointer() != self._put:
+            self._used, self._put = now, None
+        return self._used
+
+    # Moves and keys -------------------------------------------------------------------------------------
+    def _post(self, event: Any, flags: Optional[int] = None) -> None:
+        self.system.CGEventSetFlags(event, self._flags if flags is None else flags)
+        self.system.CGEventPost(0, event)
+        self.system.CFRelease(event)
+        self._sent = time.monotonic()
+
+    def _mouse(self, kind: int, place: Point, button: int = 0, count: int = 0) -> None:
+        event = self.system.CGEventCreateMouseEvent(None, kind, self.Place(*place), button)
+        self.system.CGEventSetIntegerValueField(event, 1, count)  # the which click of a row it is
+        self._post(event)
+
+    def move(self, x: int, y: int) -> None:
+        kind, button = {"left": (6, 0), "right": (7, 1), "middle": (27, 2)}.get(self._button, (5, 0))
+        self._mouse(kind, (x, y), button)
+        time.sleep(0.005)
+        self._put = self.pointer()
+
+    def button(self, name: str, down: bool) -> None:
+        at, place, count = self._last
+        here = self.pointer() or (0, 0)
+        if down:
+            row = time.monotonic() - at < self.twice() and abs(here[0] - place[0]) + abs(here[1] - place[1]) < 8
+            count = count % 3 + 1 if row else 1
+            self._last = time.monotonic(), here, count
+        kinds, number = {"left": ((1, 2), 0), "right": ((3, 4), 1), "middle": ((25, 26), 2)}[name]
+        self._button = name if down else ""
+        self._mouse(kinds[0 if down else 1], here, number, count)
+
+    def wheel(self, across: int, down: int) -> None:
+        self._post(self.system.CGEventCreateScrollWheelEvent2(None, 1, 2, -3 * down, -3 * across, 0))  # in lines
+
+    def keys(self, names: List[str], down: bool) -> None:
+        for name in names:
+            if name not in _MAC_KEYS:
+                raise no_screen("failed", "a keyboard of a Mac has no key %s" % name)
+            held = _MAC_HELD.get(name, 0)
+            self._flags = self._flags | held if down else self._flags & ~held
+            self._post(self.system.CGEventCreateKeyboardEvent(None, _MAC_KEYS[name], down))
+
+    def write(self, text: str) -> None:
+        units = text.encode("utf-16-le", "replace")
+        for down in (True, False):
+            event = self.system.CGEventCreateKeyboardEvent(None, 0, down)
+            self.system.CGEventKeyboardSetUnicodeString(event, len(units) // 2, units)
+            self._post(event, 0)
+
+    def arrange(self, window: Window, action: str) -> bool:
+        if action != "activate":
+            raise no_screen("failed", "on macOS a window can only be brought to the front")
+        code, _ = _call("osascript", "-e", 'tell application "%s" to activate' % re.sub(r'["\\]', "", window.program))
+        time.sleep(0.3)
+        front = self.front()
+        return not code and front is not None and front.process == window.process
+
+
+class TkSign(Sign):
+    """By tkinter, which most Pythons have. It is in the pictures."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._wanted: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._up = threading.Event()
+        self._area: Area = (0, 0, 0, 0)
+
+    def show(self, who: str, right: str) -> bool:
+        does = "uses the mouse and the keyboard" if right == "control" else "sees this screen"
+        return self._say("%s %s" % (who, does), "#e83c3c" if right == "control" else "#ffb000", SIGN_STAYS)
+
+    def ended(self, who: str) -> None:
+        self._say("Stopped: %s sees and does nothing here any more" % who, "#60c060", 4.0)
+
+    def hide(self) -> None:
+        self._wanted.put(("hide", None))
+
+    def make_way(self, places: List[Point]) -> None:
+        left, top, width, height = self._area
+        if self._up.is_set() and any(_within((left - 8, top - 8, width + 16, height + 16), *one) for one in places):
+            self._up.clear()
+            self._wanted.put(("move", None))
+            self._up.wait(2.0)
+
+    def _say(self, *says: Any) -> bool:
+        self._up.clear()
+        self._wanted.put(("say", says))
+        return self._up.wait(5.0)
+
+    def run(self) -> None:
+        import tkinter
+
+        root = tkinter.Tk()
+        root.withdraw()
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        row = tkinter.Frame(root, background="#242428", padx=12, pady=6)
+        row.pack()
+        dot = tkinter.Label(row, text="\u25cf", background="#242428")
+        words = tkinter.Label(row, background="#242428", foreground="white", padx=8)
+        stop = tkinter.Label(row, text="Stop", background="#f0f0f0", foreground="#202020", padx=12, pady=2)
+        for one in (dot, words, stop):
+            one.pack(side="left")
+        stop.bind("<Button-1>", lambda _: self.pressed())
+        until, low = [0.0], [False]
+
+        def place() -> None:
+            root.update_idletasks()
+            width, height = root.winfo_reqwidth(), root.winfo_reqheight()
+            left = (root.winfo_screenwidth() - width) // 2
+            top = root.winfo_screenheight() - height - 120 if low[0] else 36
+            self._area = (left, top, width, height)
+            root.geometry("+%d+%d" % (left, top))
+            root.deiconify()
+            root.lift()
+            root.update()
+            self._up.set()
+
+        def look() -> None:
+            while not self._wanted.empty():
+                what, value = self._wanted.get()
+                if what == "say":
+                    words.configure(text=value[0])
+                    dot.configure(foreground=value[1])
+                    until[0] = time.monotonic() + value[2]
+                low[0] = not low[0] if what == "move" else low[0]
+                until[0] = 0.0 if what == "hide" else until[0]
+                if what != "hide":
+                    place()
+            if time.monotonic() > until[0]:
+                root.withdraw()
+            if self._closed.is_set():
+                root.destroy()
+            else:
+                root.after(50, look)
+
+        look()
+        root.mainloop()
+
+
 # In the session of the person ------------------------------------------------------------------------------
 def this_desktop() -> Tuple[Desktop, Sign]:
     """What this system has for all that. RpcError when it has nothing."""
     if sys.platform == "win32":
         windows = WindowsDesktop()
         return windows, WindowsSign(windows)
-    if _system()[0] == "Linux":
-        desktop = X11Desktop()
-        return desktop, X11Sign(desktop)
-    raise no_screen("none", "this program does not know how to reach the screen of this system")
+    system = _system()[0]
+    if system == "macOS":
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            raise no_screen("sign", "tkinter is missing in this Python, which shows the sign") from None
+        return MacDesktop(), TkSign()
+    if system != "Linux":
+        raise no_screen("none", "this program does not know how to reach the screen of this system")
+    if os.environ.get("WAYLAND_DISPLAY"):
+        wayland = WaylandDesktop()
+        try:
+            XServer().call("XCloseDisplay")  # programs for X11 are shown there, too, and the sign is one
+        except RpcError as exc:
+            raise no_screen("sign", "the sign needs Xwayland: %s" % exc.message) from None
+        return wayland, X11Sign(wayland)
+    desktop = X11Desktop()
+    return desktop, X11Sign(desktop)
 
 
 class Operator:
@@ -4744,7 +5134,7 @@ class Operator:
     def act(self, params: Dict[str, Any]) -> Dict[str, Any]:
         steps = read_steps(params.get("steps"))
         if self.desktop.missing:
-            raise no_screen("tools", self.desktop.missing)
+            raise no_screen(self.desktop.lacks, self.desktop.missing)
         self._begin(params, "control")
         hands = Hands(self.desktop, self.sign, self._go_on)
         done, why, words, reason = 0, "", "", ""
@@ -4906,12 +5296,22 @@ class Screen:
         if sys.platform == "win32":
             persons_session()
             return ""
-        if _system()[0] == "Linux":
+        system = _system()[0]
+        if system == "macOS":
+            trouble = mac_console()
+            if trouble is not None:
+                raise trouble
+            return ""
+        if system == "Linux":
             found = desktop_environment()
             if not found:
                 raise no_screen("none", "there is no desktop, or nobody is signed in to it")
             if session_is_locked():
                 raise no_screen("locked", "the screen is locked")
+            if found.get("WAYLAND_DISPLAY"):
+                if not shutil.which("grim"):
+                    raise no_screen("tools", WaylandDesktop.no_pictures)
+                return WaylandDesktop.missing
             return ""
         raise no_screen("none", "this program does not know how to reach the screen of this system")
 

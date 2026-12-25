@@ -15,8 +15,8 @@ nothing else: Windows, macOS, Linux, Android in Termux, iPhone and iPad in iSH.
 
 What pairing gives away: the paired computer can run any command here as the user who started this
 program, and read and change that user's files, as with an SSH key of its owner in ~/.ssh/authorized_keys.
-The owner of this machine can narrow that with --read-only and --max-timeout, at any time; the other side
-cannot change them. --read-only still lets it read every file this user can read, keys and passwords included.
+The owner of this machine can narrow that with --read-only, --max-timeout and --screen, at any time; the other
+side cannot change them. --read-only still lets it read every file this user can read, keys and passwords included.
 
 How it is kept safe:
   * This program only dials out and opens no port. The connection is TLS, and the certificate of the paired
@@ -24,6 +24,8 @@ How it is kept safe:
   * Nobody becomes "the paired computer" without a yes given here. The six digits are confirmed on both
     machines; a pairing line and a code carry a one-time key that proves the same thing.
   * Every request is printed and written to ~/.machine-pilot/device/journal.log.
+  * While an agent looks at this screen or uses the mouse and the keyboard, a sign says so, with a button that
+    ends it. Pictures of the screen are sent and kept nowhere, and what was typed is in no journal.
 
 The protocol is described in docs/PROTOCOL.md of https://github.com/NjProVk/machine-pilot-mcp
 
@@ -2107,8 +2109,9 @@ class Wire:
         if message.get("id") != number or "method" in message or not isinstance(result or error or {}, dict):
             raise ConnectionError("%s sent something else than an answer" % self.place)
         if isinstance(error, dict):
-            code, message_text = error.get("code"), clean(error.get("message"), 300)
-            raise RpcError(code if isinstance(code, int) else INTERNAL_ERROR, message_text or "refused")
+            code, words, more = error.get("code"), clean(error.get("message"), 300), error.get("data")
+            reason = clean(more.get("reason"), 40) if isinstance(more, dict) else ""
+            raise RpcError(code if isinstance(code, int) else INTERNAL_ERROR, words or "refused", reason)
         return result or {}
 
     def ask(self, method: str, wait: float = ANSWER_SECONDS, **params: Any) -> Dict[str, Any]:
@@ -2632,6 +2635,9 @@ class Desktop:
     def pointer(self) -> Optional[Point]:
         return None
 
+    def begin(self) -> None:
+        """Steps begin now: what moves from here on and is not ours is the person's."""
+
     def used(self) -> float:
         """When, of time.monotonic(), the person last used the mouse or the keyboard, as far as that can be told from
         what came from here."""
@@ -2678,6 +2684,7 @@ class Sign:
 
     def __init__(self) -> None:
         self.pressed: Callable[[], None] = lambda: None
+        self._closed = threading.Event()
 
     def show(self, who: str, right: str) -> bool:
         """Put it up, or keep it up. Gives whether it can be seen."""
@@ -2694,9 +2701,10 @@ class Sign:
 
     def run(self) -> None:
         """Until close(), in the main thread, as some systems want it."""
+        self._closed.wait()
 
     def close(self) -> None:
-        pass
+        self._closed.set()
 
 
 class Hands:
@@ -3114,6 +3122,7 @@ if sys.platform == "win32":
             GetWindowTextW=(c.c_int, _HWND, w.LPWSTR, c.c_int),
             GetClassNameW=(c.c_int, _HWND, w.LPWSTR, c.c_int),
             IsWindowVisible=(w.BOOL, _HWND),
+            FindWindowExW=(_HWND, _HWND, _HWND, w.LPCWSTR, w.LPCWSTR),
             IsIconic=(w.BOOL, _HWND),
             IsZoomed=(w.BOOL, _HWND),
             GetWindowRect=(w.BOOL, _HWND, at(w.RECT)),
@@ -3446,6 +3455,9 @@ if sys.platform == "win32":
             place = wintypes.POINT()
             return (place.x, place.y) if self.api.GetCursorPos(ctypes.byref(place)) else None
 
+        def begin(self) -> None:
+            self._put = self.pointer()
+
         def twice(self) -> float:
             return int(self.api.GetDoubleClickTime()) / 1000.0
 
@@ -3461,7 +3473,7 @@ if sys.platform == "win32":
             self.api.GetLastInputInfo(ctypes.byref(info))
             last = now - ((self._kernel.GetTickCount() - info.time) & 0xFFFFFFFF) / 1000.0
             if last > self._sent + 0.06:
-                self._used = max(self._used, last)
+                self._used, self._put = max(self._used, last), None
             elif self._put is not None and self.pointer() != self._put:
                 self._used, self._put = now, None
             elif self._pressed():
@@ -3776,6 +3788,13 @@ if sys.platform == "win32":
             width, height = min(size.cx + self._wide(130 if button else 54), monitor[2]), self._wide(36)
             left = monitor[0] + (monitor[2] - width) // 2
             top = monitor[1] + (monitor[3] - height - self._wide(64) if self._low else self._wide(8))
+            other = None
+            while other := self.api.FindWindowExW(None, other, "MachinePilotSign", None):  # of another hub
+                rect = wintypes.RECT()
+                if other != self._handle and self.api.IsWindowVisible(other):
+                    self.api.GetWindowRect(other, ctypes.byref(rect))
+                    if abs(rect.top - top) < height:
+                        top = rect.top - height - 4 if self._low else rect.bottom + 4
             self._area = (left, top, width, height)
             self.api.SetWindowPos(self._handle, -1, *self._area, 0x0010 | 0x0040)  # on top, shown, not active
             self.api.InvalidateRect(self._handle, None, True)
@@ -3921,7 +3940,7 @@ class Operator:
     def __init__(self, link: "Wire", desktop: Desktop, sign: Sign, folder: Path):
         self.link, self.desktop, self.sign, self.folder = link, desktop, sign, folder
         self._asked: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
-        self._stopped, self._hushed = threading.Event(), threading.Event()
+        self._stopped, self._hushed, self._over = threading.Event(), threading.Event(), threading.Event()
         self._who, self._grants = "", set()  # type: str, Set[str]
         self._since = self._until = 0.0  # when the steps of a request began, and when they have to be done
         sign.pressed = self.stop
@@ -3935,7 +3954,7 @@ class Operator:
         working.join(3.0)  # it lets go of what it holds down
 
     def _leave(self) -> None:
-        self._hushed.set()
+        self._over.set()
         self._asked.put(None)
 
     def _listen(self) -> None:
@@ -3952,7 +3971,7 @@ class Operator:
             self.sign.close()
 
     def _work(self) -> None:
-        calls = {"screen/look": self.look, "screen/act": self.act}
+        calls = {"ping": lambda params: {}, "screen/look": self.look, "screen/act": self.act}
         while True:
             message = self._asked.get()
             if message is None:
@@ -3969,17 +3988,16 @@ class Operator:
         if self._stopped.is_set():
             return
         self._stopped.set()
-        path = self.folder / "screen.json"
-        stopped = [*stopped_grants(self.folder), *sorted(self._grants)][-50:]
-        write_private(path, json.dumps({"stopped": stopped}))
-        note(self.folder, "stop", "%s was stopped at the screen by the person here" % self._who)
         self.sign.ended(self._who)
-        threading.Timer(4.0, self.sign.close).start()
+        closing = threading.Timer(4.0, self.sign.close)
+        closing.daemon = True
+        closing.start()
+        stopped = [*stopped_grants(self.folder), *sorted(self._grants)][-50:]
+        write_private(self.folder / "screen.json", json.dumps({"stopped": stopped}))
+        note(self.folder, "stop", "%s was stopped at the screen by the person here" % self._who)
 
     def _begin(self, params: Dict[str, Any], right: str) -> None:
         """Before anything is seen or done: may it be, can it be, and does the person see that it is."""
-        if self._stopped.is_set():
-            raise RpcError(SCREEN_STOPPED, "the person at this machine has stopped this")
         self._check()
         self._who = clean(params.get("by"), 80) or "Somebody"
         self._grants.add(str(params.get("grant")))
@@ -3987,6 +4005,8 @@ class Operator:
             raise no_screen("sign", "the sign that tells the person here cannot be shown")
 
     def _check(self) -> None:
+        if self._stopped.is_set():
+            raise RpcError(SCREEN_STOPPED, "the person at this machine has stopped this")
         trouble = self.desktop.trouble()
         if trouble is not None:
             raise trouble
@@ -4070,6 +4090,7 @@ class Operator:
         done, why, words, reason = 0, "", "", ""
         try:
             self._wait_for_quiet()
+            self.desktop.begin()
             self._since = time.monotonic()
             self._until = self._since + STEPS_SECONDS
             for step in steps:
@@ -4078,9 +4099,7 @@ class Operator:
                 hands.pause(0.05)
         except BrokenOff as exc:
             why, words = exc.why, exc.words
-        except RpcError as exc:
-            if exc.code != NO_SCREEN:
-                raise
+        except RpcError as exc:  # such as a screen that was locked meanwhile
             why, words, reason = "screen", exc.message, exc.reason
         finally:
             hands.let_go()
@@ -4096,7 +4115,7 @@ class Operator:
     def _go_on(self) -> None:
         if self._stopped.is_set():
             raise BrokenOff("stopped")
-        if self._hushed.is_set():
+        if self._hushed.is_set() or self._over.is_set():
             raise BrokenOff("ended")
         if self.desktop.used() > self._since:
             raise BrokenOff("person")
@@ -4107,8 +4126,11 @@ class Operator:
         """The person here comes first. While they use the mouse or the keyboard, nobody else does."""
         until = time.monotonic() + QUIET_WAIT
         while time.monotonic() - self.desktop.used() < QUIET:
-            if time.monotonic() > until or self._hushed.wait(0.1) or self._stopped.is_set():
-                raise BrokenOff("stopped" if self._stopped.is_set() else "person")
+            time.sleep(0.05)
+            if self._stopped.is_set() or self._hushed.is_set() or self._over.is_set():
+                raise BrokenOff("stopped" if self._stopped.is_set() else "ended")
+            if time.monotonic() > until:
+                raise BrokenOff("person")
 
     def _settle(self) -> None:
         """Until what the steps have set going is over, such as a window that opens: two looks in a row that see the
@@ -4131,9 +4153,23 @@ def stopped_grants(folder: Path) -> List[str]:
     return [str(grant) for grant in found] if isinstance(found, list) else []
 
 
+class _Remarks(io.TextIOBase):
+    """What Python says of a mistake in the helper goes into a file: nobody sees its error output."""
+
+    def __init__(self, path: Path):
+        super().__init__()
+        self._path = path
+
+    def write(self, text: str) -> int:
+        if text.strip():
+            append(self._path, text.rstrip())
+        return len(text)
+
+
 def serve_screen(folder: Path, name: str = "") -> int:
     """`_screen FOLDER [NAME]`: the helper. It speaks through its standard input and output, or through pipes with this
     name when whoever has started it is in another session."""
+    sys.stderr = _Remarks(folder / "helper.log")
     if sys.platform == "win32" and name:
         reading, writing = make_pipes(name)
     else:
@@ -4153,9 +4189,9 @@ def serve_screen(folder: Path, name: str = "") -> int:
 class Helper(Pipes):
     """The program's end of the pipes to the helper."""
 
-    def __init__(self, reading: int, writing: int):
+    def __init__(self, reading: int, writing: int, process: "Optional[subprocess.Popen[bytes]]" = None):
         super().__init__(reading, writing, "the helper at the screen")
-        self._pid = 0
+        self._pid, self._process = 0, process
 
     def meet(self) -> "Helper":
         """It says that it is there, or why it cannot do anything."""
@@ -4178,6 +4214,11 @@ class Helper(Pipes):
             try:
                 os.kill(self._pid, signal.SIGTERM)
             except OSError:
+                pass
+        if self._process is not None:
+            try:
+                self._process.wait(2.0)
+            except subprocess.TimeoutExpired:
                 pass
 
 
@@ -4214,12 +4255,9 @@ class Screen:
         try:
             if grant in stopped_grants(self.folder):
                 raise RpcError(SCREEN_STOPPED, "the person at this machine has stopped this")
-            if self._helper is not None and self._helper.over.is_set():
-                self._drop()
-            if self._helper is None:
-                self._helper = self._start().meet()
+            helper = self._ready()
             try:
-                return self._helper.ask(method, 2 * STEPS_SECONDS, **params)
+                return helper.ask(method, 2 * STEPS_SECONDS, **params)
             except ConnectionError as exc:
                 self._drop()
                 if grant in stopped_grants(self.folder):
@@ -4229,6 +4267,18 @@ class Screen:
             raise no_screen("start", "the helper at the screen did not start: %s" % exc) from None
         finally:
             self._turn.release()
+
+    def _ready(self) -> Helper:
+        """A helper that is there. One that nobody has needed for long may be leaving in this very moment, and steps are
+        not to be sent twice: so it is asked first."""
+        if self._helper is not None:
+            try:
+                self._helper.ask("ping", 5.0)
+                return self._helper
+            except (OSError, RpcError):
+                self._drop()
+        self._helper = self._start().meet()
+        return self._helper
 
     def _start(self) -> Helper:
         command = [sys.executable, "-I", self._program(), "_screen", str(self.folder)]
@@ -4245,8 +4295,7 @@ class Screen:
         reading, writing = os.dup(process.stdout.fileno()), os.dup(process.stdin.fileno())
         process.stdout.close()
         process.stdin.close()
-        threading.Thread(target=process.wait, daemon=True).start()  # else it would stay as a zombie
-        return Helper(reading, writing)
+        return Helper(reading, writing, process)
 
     def _drop(self) -> None:
         helper, self._helper = self._helper, None
@@ -5421,6 +5470,12 @@ def _describe(device: Device) -> str:
     lines.append(only_read if limits.read_only else allowed)
     if limits.max_timeout:
         lines.append("A command may run for at most %d s (--max-timeout)." % limits.max_timeout)
+    screen = {
+        "off": "Its agents do not see this screen.",
+        "look": "Its agents may look at this screen when its user lets them (--screen).",
+        "control": "Its agents may look at this screen, and use the mouse and the keyboard, when its user lets them.",
+    }
+    lines.append(screen[limits.at_the_screen])
     lines.append("Its files are in %s" % device.folder)
     return "\n".join(lines)
 
@@ -5473,6 +5528,12 @@ def _parser() -> argparse.ArgumentParser:
     limits.add_argument(
         "--max-timeout", type=_seconds, metavar="SECONDS", help="the longest that one command may run; 0 for no limit"
     )
+    limits.add_argument(
+        "--screen",
+        choices=SCREEN_RIGHTS,
+        help="what agents may do with the screen here, when their own user lets them: nothing, look at it, or also use "
+        "the mouse and the keyboard",
+    )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     commands.add_parser("pair", help="pair with the line the other computer shows").add_argument("line")
     commands.add_parser("code", help="show a code to pair by")
@@ -5514,12 +5575,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = _parser().parse_args(arguments)
     device = Device(hub=args.hub or "", name=args.name, bluetooth=args.bluetooth or "")
     running = device.folder / "running.lock"
-    if args.read_only is not None or args.max_timeout is not None:
+    if args.read_only is not None or args.max_timeout is not None or args.screen is not None:
         limits = device.machine.limits
         if args.read_only is not None:
             limits.read_only = args.read_only
         if args.max_timeout is not None:
             limits.max_timeout = args.max_timeout
+        if args.screen is not None:
+            limits.screen = args.screen
         limits.save(device.folder / "limits.json")
         if args.command is None and FileLock.held(running):
             print("Saved. The program that is running here goes by it from now on.")

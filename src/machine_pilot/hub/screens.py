@@ -473,7 +473,7 @@ _HALTS = {
     "person": "the person there is using the mouse or the keyboard. They come first: wait a little, and look again "
     "before going on",
     "stopped": "the person there has pressed Stop. Nobody sees that screen now, until the user allows it again",
-    "ended": "it was stopped from here",
+    "ended": "the user has stopped it",
     "changed": "something else is at that place now than in the picture. Look again",
     "focus": "another window has come to the front, and the rest would have gone there. Look again",
     "protected": "that window runs as administrator, and Windows lets nothing of other programs through to it. Only "

@@ -484,6 +484,25 @@ def test_new_limits_hold_for_the_next_request(hub, program, monkeypatch, capsys)
     assert caller.ask(3, "job/read", id="job-aaaa-2", wait=30, until="end")["result"]["reason"] == "time"
 
 
+def test_who_waits_is_woken_by_another_thread_and_closes_the_connection_itself(hub):
+    raw = socket.create_connection(("127.0.0.1", hub.port), 10)
+    link, said = device.Connection(raw, "the hub"), []
+
+    def read():
+        with link:
+            try:
+                link.receive(60)
+            except OSError as exc:  # Windows says that the socket is none any more
+                said.append(str(exc))
+
+    reading = threading.Thread(target=read, daemon=True)
+    reading.start()
+    time.sleep(0.3)
+    link.hang_up()
+    reading.join(10)
+    assert not reading.is_alive() and said and raw.fileno() == -1
+
+
 def test_the_hub_hears_of_new_limits(hub, program, watchful):
     Running(program.serve)
     callers = [welcome(hub)[0]]

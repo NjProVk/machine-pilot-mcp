@@ -119,6 +119,15 @@ async def test_a_line_for_a_script_is_the_line_alone(typed, hub, programs):
     assert [row.name for row in hub.machines.rows] == ["server"]
 
 
+async def test_a_line_gives_the_name_and_the_labels_that_were_asked_for(typed, hub, programs):
+    command = typed("pair", "--line", "--name", "attic", "--label", "home", "--label", "test")
+    assert await command.end() == 0
+    await in_thread(programs("some-host").pair, command.out)
+    assert [(row.name, row.labels) for row in hub.machines.rows] == [("attic", ["home", "test"])]
+    command = typed("pair", "--line", "--name", "attic")  # said before a line goes to anybody
+    assert await command.end() == 1 and "attic" in command.err and not command.out
+
+
 async def test_a_code_adds_the_machine_after_a_yes(typed, hub, programs, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     program = programs("phone", hub=hub)

@@ -76,6 +76,8 @@ class _Line:
     key: bytes
     until: int
     by: str
+    name: str
+    labels: list[str]
     tries: int = 0
 
 
@@ -134,9 +136,13 @@ class Pairing:
         self.window_until = 0.0
         self.changed("window")
 
-    def new_line(self, addresses: list[str], by: str) -> tuple[str, int]:
-        """A line for one machine. The one before it stops working."""
-        self._line = _Line(secrets.token_bytes(16), int(time.time() + LINE_SECONDS), by)
+    def new_line(
+        self, addresses: list[str], by: str, name: str = "", labels: list[str] | None = None
+    ) -> tuple[str, int]:
+        """A line for one machine, which gets this name and these labels. The one before it stops working."""
+        wanted = check_name(name, self.machines.names()) if name else ""
+        until = int(time.time() + LINE_SECONDS)
+        self._line = _Line(secrets.token_bytes(16), until, by, wanted, check_labels(labels or []))
         text = device.make_line(
             device.PairingLine(addresses, self.port(), self.identity.fingerprint, self._line.key, self._line.until)
         )
@@ -245,7 +251,8 @@ class Pairing:
             raise WrongSecret(device.PAIRING_REFUSED, "this line does not match")
         self._line = None  # one line, one machine
         self.changed("window")
-        request = Request("", "line", _described(params), stream.address, stream.via, 0, by=line.by)
+        who, address, via = _described(params), stream.address, stream.via
+        request = Request("", "line", who, address, via, 0, name=line.name, labels=line.labels, by=line.by)
         await self._admit(stream, number, request, params)
 
     async def _by_code(self, stream: Stream, number: Any, params: dict[str, Any]) -> None:

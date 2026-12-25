@@ -593,10 +593,14 @@ def command_environment() -> Dict[str, str]:
 def complete_path() -> None:
     """Some versions of the SSH server of Windows leave out the user's own part of PATH, and with it Python, winget,
     npm and most of what people install for themselves. Commands are to find what they find in the user's terminal."""
-    here = [place for place in os.environ.get("PATH", "").split(os.pathsep) if place]
-    known = {os.path.normcase(place.rstrip("\\")) for place in here}
-    more = [place for place in _users_path() if os.path.normcase(place.rstrip("\\")) not in known]
-    os.environ["PATH"] = os.pathsep.join(here + more)
+    places = [place for place in os.environ.get("PATH", "").split(os.pathsep) if place]
+    known = {os.path.normcase(place.rstrip("\\")) for place in places}
+    for place in _users_path():
+        name = os.path.normcase(place.rstrip("\\"))
+        if name not in known:  # in the settings of Windows itself some stand twice
+            known.add(name)
+            places.append(place)
+    os.environ["PATH"] = os.pathsep.join(places)
 
 
 def _users_path() -> List[str]:
@@ -2198,11 +2202,18 @@ class Connection(Wire):
                 return data
             self._fill()
 
-    def close(self) -> None:
+    def hang_up(self) -> None:
+        """For another thread than the one that reads: that one is woken, and closes the connection itself. macOS does
+        not wake who waits for a socket that is closed a moment later."""
         try:
-            self._raw.shutdown(socket.SHUT_RDWR)  # wakes a thread that waits in recv()
+            self._raw.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        if sys.platform == "win32":  # there only this wakes it for certain
+            self._raw.close()
+
+    def close(self) -> None:
+        self.hang_up()
         self._raw.close()
 
     def __enter__(self) -> "Connection":
@@ -5795,7 +5806,7 @@ class Device:
         self._again.set()
         link = self._link
         if link is not None:
-            link.close()
+            link.hang_up()
 
     def forget(self) -> None:
         self.pairing = None

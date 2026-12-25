@@ -513,8 +513,8 @@ class Control:
         await self.hub.close_window()
         return {}
 
-    async def _line(self, client: Client, _: Params) -> dict[str, Any]:
-        return await self.hub.new_line(by=client.name)
+    async def _line(self, client: Client, params: Params) -> dict[str, Any]:
+        return await self.hub.new_line(client.name, params.text("name", ""), params.texts("labels", []))
 
     async def _code(self, client: Client, params: Params) -> dict[str, Any]:
         name, labels = params.text("name", ""), params.texts("labels", [])

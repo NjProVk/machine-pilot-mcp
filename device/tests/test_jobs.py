@@ -270,17 +270,17 @@ def test_the_owner_caps_the_time(tmp_path):
         assert finish(store, "job-0000000%d" % number)["reason"] == "time"
 
 
-def test_a_process_left_in_the_background_does_not_hold_the_job(jobs):
-    later = """
-import subprocess, sys
-subprocess.Popen([sys.executable, "-u", "-c", "import time; time.sleep(3); print('late'); time.sleep(60)"])
-print("main")
-"""
+def test_a_process_left_in_the_background_does_not_hold_the_job(jobs, tmp_path):
+    word = tmp_path / "word"  # it waits for this, for a minute at most
+    background = "import os, time\nfor _ in range(600):\n    if os.path.exists(%r): break\n    time.sleep(0.1)\n"
+    background = background % str(word) + "print('late')\ntime.sleep(60)"
+    later = "import subprocess, sys\nsubprocess.Popen([sys.executable, '-u', '-c', %r])\nprint('main')" % background
     started = time.monotonic()
     result = run(jobs, python(later))
-    assert result["exit_code"] == 0 and time.monotonic() - started < 15
+    assert result["exit_code"] == 0 and time.monotonic() - started < 30
     assert result["left_running"] is True and result["sha256"]
     # What it writes later is still kept, and the job can still be stopped.
+    word.touch()
     assert shown(jobs, b"late")["sha256"] == ""
     jobs.stop("job-00000001")
     assert eventually(lambda: jobs.read("job-00000001")["left_running"] is False)

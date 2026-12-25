@@ -183,11 +183,11 @@ class Hub:
         self.pairing.close_window()
         await self._set_port()
 
-    async def new_line(self, by: str = "") -> dict[str, Any]:
+    async def new_line(self, by: str = "", name: str = "", labels: list[str] | None = None) -> dict[str, Any]:
         addresses = self.network.addresses()
         if not addresses:
             raise PortError("this computer has no address on any network")
-        line, until = self.pairing.new_line(addresses, by)
+        line, until = self.pairing.new_line(addresses, by, name, labels)
         await self._set_port()
         return {"line": line, "until": until, "addresses": addresses, "port": self.config.port}
 

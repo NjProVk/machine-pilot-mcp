@@ -116,7 +116,7 @@ class Asker:
 async def pair(hub: HubClient, args: argparse.Namespace, person: device.Person) -> int:
     asker = Asker(hub, person, args.name, args.label)
     if args.line:
-        made = await hub.call("pair/line")
+        made = await hub.call("pair/line", name=args.name, labels=args.label)
         note("This line adds one machine and is good for 10 minutes. On that machine run, with the line for LINE:")
         note(f"    {guide.commands('pair LINE')[0]}")
         say(made["line"])

@@ -27,10 +27,10 @@ def machine(folder, **options):
 
 
 def rights(path):
-    """Whether Windows gives everybody at a path what they have where it lies, and nothing else."""
+    """Who may do what at a path, as Windows has it."""
     said = subprocess.run(["icacls", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
-    lines = [line for line in said.decode("ascii", "replace").splitlines() if ":(" in line]
-    return lines and all("(I)" in line for line in lines)
+    lines = said.decode("ascii", "replace").splitlines()
+    return [line.replace(str(path), "").strip() for line in lines if ":(" in line]
 
 
 def writing(path, identifier, offset, data, whole=None):
@@ -160,7 +160,9 @@ def test_what_an_administrator_makes_over_ssh_does_not_shut_out_the_same_person_
     one.answer("folder/make", {"path": str(tmp_path / "copy"), "mode": 0o700}, GONE)  # as it had them on Linux
     one.answer("file/write", writing(tmp_path / "file", "write-aaaa-1", 0, b"abc"), GONE)
     for path in (folder, folder / "jobs", folder / "jobs" / "job-aaaa-1", folder / "pieces", tmp_path / "copy"):
-        assert rights(path), path
+        usual = path.parent / "usual"  # made in the ordinary way
+        usual.mkdir(exist_ok=True)
+        assert rights(path) == rights(usual) != [], path
     one.answer("job/read", {"id": "job-aaaa-1", "wait": 30, "until": "end"}, GONE)
 
 
@@ -181,7 +183,7 @@ def test_commands_over_ssh_find_what_the_user_has_installed(monkeypatch):
         assert places[0] == system and {place.rstrip("\\").lower() for place in own.split(os.pathsep) if place} <= {
             place.rstrip("\\").lower() for place in places
         }
-        assert len({os.path.normcase(place.rstrip("\\")) for place in places}) >= len(places) - 1
+        assert len({os.path.normcase(place.rstrip("\\")) for place in places}) == len(places)
 
 
 # The console --------------------------------------------------------------------------------------------

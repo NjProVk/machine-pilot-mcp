@@ -210,6 +210,17 @@ Pictures go to your MCP client and are kept on neither computer. The journal has
 was typed only how long it was. More in
 [Security](https://github.com/NjProVk/machine-pilot-mcp/blob/main/SECURITY.md#screens).
 
+## In Workroom Agent
+
+[Workroom Agent](https://github.com/NjProVk/workroom-agent), a desktop app for AI agents by the same author, brings this
+server along and has a tab for your machines, *Settings → Devices*. A computer is added there by the same six digits, a
+phone by a QR code. Each call shows a card with the exact machines and waits for your yes, until you allow more, and
+what the agent sees of a screen stands in its answer.
+
+![An invoice program on a laptop does not open: the agent looks at its screen, starts the stopped database with a command and presses Retry there](https://raw.githubusercontent.com/NjProVk/workroom-agent/main/docs/media/devices.webp)
+
+The list of machines is the one that your other MCP clients and the terminal have.
+
 ## Options of the server
 
 Written after `machine-pilot-mcp` in the configuration of the client:

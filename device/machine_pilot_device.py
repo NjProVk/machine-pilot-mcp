@@ -1649,7 +1649,7 @@ class Files:
 
     def _remember(self, identifier: str, part: Path) -> None:
         """A note among this program's own files. When nobody finishes the file, the pieces are found by it."""
-        if time.monotonic() - self._swept > SWEEP_EVERY:
+        if time.monotonic() - self._swept >= SWEEP_EVERY:
             self.sweep()
         with open(str(make_private(self.folder) / (identifier + ".at")), "w", encoding="utf-8") as stream:
             stream.write(str(part))
@@ -5348,11 +5348,12 @@ class Helper(Pipes):
     def close(self) -> None:
         """It ends when there is nobody to ask it any more; one that hangs is ended."""
         if self._writes.acquire(timeout=1.0):
+            writing, self._writing = self._writing, -1  # closed once: the number may soon be another file's
             try:
-                os.close(self._writing)
-            except OSError:
-                pass  # it was closed before
-            self._writes.release()
+                if writing >= 0:
+                    os.close(writing)
+            finally:
+                self._writes.release()
         if not self.over.wait(5.0) and self._pid:
             try:
                 os.kill(self._pid, signal.SIGTERM)

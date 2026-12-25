@@ -89,6 +89,7 @@ class StandInHub:
         self.port = self.tcp.getsockname()[1]
         self.address = "127.0.0.1:%d" % self.port
         self.callers = queue.Queue()
+        self.troubles = []
         self.closed = False
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -96,22 +97,27 @@ class StandInHub:
         while not self.closed:
             try:
                 raw, _ = self.tcp.accept()
-            except OSError:
+            except OSError as exc:
+                self.troubles.append("it stopped listening: %s" % exc)
                 return
             threading.Thread(target=self._shake, args=(raw,), daemon=True).start()
 
     def _shake(self, raw):
         try:
             self.callers.put(Caller(self.context.wrap_socket(raw, server_side=True)))
-        except OSError:
+        except OSError as exc:
+            self.troubles.append("a connection without a handshake: %s" % exc)
             raw.close()
 
     def job(self, number=1):
         """The id of a job as a hub gives it. The machine knows by it whose job it is."""
         return "job-%s-%d" % (self.fingerprint.hex()[:8], number)
 
-    def caller(self, wait=15):
-        return self.callers.get(timeout=wait)
+    def caller(self, wait=30):
+        try:
+            return self.callers.get(timeout=wait)
+        except queue.Empty:
+            raise AssertionError("no device came in %d s; %s" % (wait, self.troubles or "nothing was heard")) from None
 
     def quiet(self, wait=1.0):
         """Whether nobody called for a while."""

@@ -233,9 +233,9 @@ class Session(Stream):
             del self._errors[:-8192]
 
     async def _exited(self) -> None:
-        """Until ssh has ended. Before Python 3.13 wait() waits also for whoever else holds its pipes."""
+        """Until ssh has ended. In many versions of Python wait() waits also for whoever else holds its pipes."""
         while self._process.returncode is None:
-            await asyncio.wait({self._exit}, timeout=1.0 if sys.version_info < (3, 13) else None)
+            await asyncio.wait({self._exit}, timeout=1.0)
 
     async def _watch(self) -> None:
         """The end of ssh is the end of the connection, whoever else still holds its pipes."""

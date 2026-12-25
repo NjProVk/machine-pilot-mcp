@@ -12,6 +12,7 @@ import machine_pilot_device as device
 import pytest
 from bench import call, in_thread, paired, until
 from helpers import python
+from painted import Seat
 from people import Running, Someone, thinking
 
 from machine_pilot import cli
@@ -235,6 +236,45 @@ async def test_the_list_and_its_changes(typed, hub, programs):
     assert [row.name for row in hub.machines.rows] == ["db1"]
     command = typed("remove", "front")
     assert await command.end() == 1 and "no machine fits front" in command.err and "Traceback" not in command.err
+
+
+async def test_the_right_to_a_screen(typed, hub, programs, monkeypatch):
+    seats = {}
+    monkeypatch.setattr(device, "Screen", lambda folder, _: seats.setdefault("laptop", Seat(folder)).screen)
+    await paired(hub, programs, "laptop")
+    command = typed("screen", "laptop")
+    assert await command.end() == 0 and command.out == "laptop: nobody sees its screen.\n"
+    # To allow it is for a person. A program could pretend to be one, but none does so by mistake.
+    for right in ("look", "control"):
+        command = typed("screen", "laptop", right)
+        assert await command.end() == 1 and "a person allows it here" in command.err
+    assert hub.machines.rows[0].screen == "off"
+    command = typed("screen", "laptop", "look", person=Someone())
+    assert await command.end() == 0 and command.out == "laptop: agents may look at its screen.\n"
+    await hub.screens.look(["laptop"], client="an agent")
+    command = typed("screen", "laptop")
+    assert await command.end() == 0 and re.search(r"look at its screen\. an agent does so since \d\d:\d\d", command.out)
+    command = typed("list")
+    assert await command.end() == 0 and re.search(r"^laptop +connected .* look, in use$", command.out, re.MULTILINE)
+    command = typed("screen", "laptop", "off")  # which a script may do as well
+    assert await command.end() == 0 and hub.machines.rows[0].screen == "off"
+    command = typed("screen", "laptop", "control", person=Someone())
+    assert await command.end() == 0 and "use its mouse and keyboard" in command.out
+    seats["laptop"].desktop.missing = "it lacks a tool"
+    command = typed("screen", "laptop")
+    assert await command.end() == 0 and "Not all of it now: its system has no way" in command.out
+    assert command.out.endswith("it lacks a tool.\n")
+    steps = [{"tool": "pause", "args": {"ms": 1}}, {"tool": "type_text", "args": {"text": "topsecret"}}]
+    seats["laptop"].desktop.missing = ""
+    await hub.screens.act(["laptop"], steps, client="an agent")
+    command = typed("log")
+    await command.end()
+    lines = [re.sub(r"^\S+ \S+  ", "", line) for line in command.out.splitlines()]
+    assert "look    laptop            the screen  (an agent)" in lines
+    assert "control laptop            wait 1 ms; type 9 characters  (an agent)" in lines
+    assert "screen  laptop            control  (terminal)" in lines and "topsecret" not in command.out
+    command = typed("screen", "nobody", "off")
+    assert await command.end() == 1 and "no machine fits nobody" in command.err
 
 
 async def test_without_machines_the_list_says_how_to_begin(typed):

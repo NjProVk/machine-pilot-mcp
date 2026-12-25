@@ -328,17 +328,8 @@ class Screens:
         picture = self._picture(row, observation_id)
         if len(region) != 4:
             raise steps.StepError("region has x, y, width and height")
-        left, top, width, height = (
-            steps.number(value, name) for value, name in zip(region, ("x", "y", "width", "height"), strict=True)
-        )
-        if width <= 0 or height <= 0:
-            raise steps.StepError("the width and the height of region are more than 0")
-        right, bottom = min(left + width, picture.width) - 1, min(top + height, picture.height) - 1
-        first = steps.place(picture, max(left, 0), max(top, 0))
-        last = steps.place(picture, max(right, max(left, 0)), max(bottom, max(top, 0)))
-        across, down = picture.area[2] / picture.width, picture.area[3] / picture.height
-        size = (max(1, round(last[side] - first[side] + scale)) for side, scale in ((0, across), (1, down)))
-        return [*first, *size]
+        names = ("x", "y", "width", "height")
+        return picture.part(*(steps.number(value, name) for value, name in zip(region, names, strict=True)))
 
     def _picture(self, row: Machine, observation_id: str) -> Picture:
         """The picture whose pixels a caller speaks of. Never a guess: a click beside the mark is worse than none."""

@@ -6,6 +6,8 @@ import time
 
 import machine_pilot_device as device
 
+Screen = device.Screen  # a test may put a seat in its place
+
 
 class Painted(device.Desktop):
     """Each program has a colour of its own, and all that is done with the mouse and the keys is written down."""
@@ -136,7 +138,7 @@ class Seat:
         self.folder = device.make_private(folder)
         self.desktop, self.sign = desktop or Painted(), sign or Board()
         self.operators, self.threads = [], []
-        self.screen = device.Screen(self.folder, lambda: "")
+        self.screen = Screen(self.folder, lambda: "")
         self.screen._start = self._start
         self.screen._look_for_it = lambda: self.desktop.missing
 

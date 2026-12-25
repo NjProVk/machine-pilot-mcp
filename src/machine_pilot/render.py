@@ -337,7 +337,7 @@ def seen(picture: dict[str, Any], mark: str = "") -> str:
 
 def controlled(done: dict[str, Any], mark: str = "") -> str:
     """How the steps with a mouse and a keyboard went."""
-    count, whole = done["done"], done["steps"]
+    mark, count, whole = mark or secrets.token_hex(3), done["done"], done["steps"]
     if count == whole:
         text = f"{done['name']} · {_count(whole, 'step', 'steps')} done"
     else:

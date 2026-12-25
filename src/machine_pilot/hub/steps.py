@@ -102,6 +102,17 @@ class Picture:
         down = top + math.floor((y + 0.5) * height / self.height)
         return min(max(across, left), left + width - 1), min(max(down, top), top + height - 1)
 
+    def part(self, x: float, y: float, width: float, height: float) -> list[int]:
+        """The place on the screen of a part of the picture, as far as it is in it."""
+        right, bottom = min(x + width, self.width), min(y + height, self.height)
+        x, y = max(x, 0), max(y, 0)
+        if right <= x or bottom <= y:
+            raise StepError(f"region is outside of the picture {self.id}, which has {self.width}x{self.height} pixels")
+        across, down = self.area[2] / self.width, self.area[3] / self.height
+        left, top = math.floor(x * across), math.floor(y * down)
+        size = math.ceil(right * across) - left, math.ceil(bottom * down) - top
+        return [self.area[0] + left, self.area[1] + top, *size]
+
     def in_picture(self, area: device.Area) -> device.Area | None:
         """A place of the screen in pixels of the picture, as far as it is in it."""
         shown = device._shared(area, self.area)

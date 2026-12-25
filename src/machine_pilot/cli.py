@@ -243,9 +243,11 @@ def _screen(row: dict[str, Any]) -> str:
     }[row["screen"]]
     use = row["screen_use"]
     now = f". {use['by']} does so since {time.strftime('%H:%M', time.localtime(use['since']))}" if use else ""
-    problem = f". Not now: {row['screen_text']}" if row["screen_text"] and row["screen"] != "off" else ""
-    words = f": {row['screen_words']}" if problem and row["screen_words"] else ""
-    return f"{row['name']}: {may}{now}{problem}{words}."
+    problem = ""
+    if row["screen"] != "off" and row["screen_can"] not in (row["screen"], "control") and row["screen_text"]:
+        problem = f". Not {'all of it ' if row['screen_can'] else ''}now: {row['screen_text']}"
+        problem += f": {row['screen_words']}" if row["screen_words"] else ""
+    return f"{row['name']}: {may}{now}{problem}."
 
 
 async def screen(hub: HubClient, args: argparse.Namespace, person: device.Person) -> int:

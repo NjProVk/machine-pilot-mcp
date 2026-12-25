@@ -1,14 +1,23 @@
 # Changelog
 
+## 0.2.0
+
+- **The screen of a machine.** `machine_screen` shows it, and `machine_control` uses its mouse and keyboard, over SSH as
+  well as with the device program. It is off until you allow it for a machine with `machine-pilot-mcp screen`, and whoever
+  sits there sees a sign with a button that ends it.
+- `list` and `doctor` say how the screens stand, and `machine-pilot-device --screen` lets the owner of a machine set the
+  limit.
+- On Windows a connection over SSH and the program that the same user has started there get along with each other's files.
+- On Windows a command over SSH finds the programs of the user, such as `python` and `winget`.
+- `remove --clean` over SSH leaves the journal of a machine that is paired as well.
+
 ## 0.1.0
 
 The first version.
 
-- Ten tools for an AI model: list, run, follow, read, write, copy, label and add machines, see a screen, and use its
-  mouse and keyboard.
+- Eight tools for an AI model: list, run, follow, read, write, copy, label and add machines.
 - Servers over `ssh` with nothing installed on them; PCs, laptops and phones through `machine-pilot-device`, paired by six
   digits, a line or a code, also over Bluetooth.
 - Commands that survive a broken connection and never run twice.
-- Screens that are off until you allow them, with a sign and a button to stop for whoever sits there.
 - One background hub for all MCP clients and the terminal of a user.
 - `doctor` for connections that do not work, `autostart` for the machines.

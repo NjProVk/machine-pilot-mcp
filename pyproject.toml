@@ -1,6 +1,6 @@
 [project]
 name = "machine-pilot-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server that lets an AI model work on your other machines: servers, PCs, laptops and phones, one at a time or in groups."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "cryptography>=44",
-    "machine-pilot-device==0.1.0",
+    "machine-pilot-device==0.2.0",
     "mcp>=2.3,<3",
 ]
 

@@ -12,6 +12,9 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      # What builds the packages may be old: a newer one is taken anyway where there is one.
+      - dependency-name: hatchling
     groups:
       python:
         patterns: ["*"]
